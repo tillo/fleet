@@ -1,0 +1,504 @@
+## PrometheusRule fed by blackbox probes.
+##
+## probe_success is 1 (probe ok) or 0 (probe failing). We alert when it's
+## been 0 for several minutes — short enough to catch real outages, long
+## enough to ride out single-poll transient failures (15s scrape interval
+## by default).
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-blackbox
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  ## 2026-11-29/30 estate-wide outage condition, ONE definition for every rule that holds
+  ## back on it (fleet!3052 introduced it inline in the two SyntheticProbe* rules below).
+  - name: app-blackbox.widespread
+    rules:
+    ## Present (value = peak count) while >= 10 first-party probes have failed together
+    ## within the last 15m. Measured 11-22..11-29: six such windows (10-49 of 51 probes
+    ## down; ingress VIP .191 taken by Traefik x4, qua NotReady, qui rke2 token); outside
+    ## them the count never passed 9 (the 4-probe rancher-mgmt outage sat at 4 for 7 h).
+    ## Mail is not counted, so a mail-only outage (5 ports) can never start an event
+    ## by itself. Since 2026-12-01 its per-port rule IS held back inside one (see the
+    ## Mail SyntheticProbeFailing below). The selector must stay equal to the first
+    ## line of the non-Mail SyntheticProbeFailing's expr below.
+    - record: estate:widespread_outage:active
+      expr: |
+        max_over_time(count(avg_over_time(probe_success{component!="", component!="Mail", team="mdapi", probe!="dns_external_google", party!="third", alerting!="dedicated"}[5m]) < 0.8)[15m:1m]) >= 10
+    ## The per-WORKLOAD hold-back (2026-11-30): the event plus a 15m tail, because
+    ## workloads recover after the probes do (pods reschedule, a batch job's gauge only
+    ## clears on its next run). Replayed 11-23..11-30: a 15m tail leaves 11+12
+    ## BatchJobLastRunFailed+BatchJobStale episodes, 30m leaves 10+10, none leaves 16+15.
+    ## A workload still failing after the tail pages as before, after its own for:.
+    - record: estate:widespread_outage:holdback
+      expr: |
+        max_over_time(estate:widespread_outage:active[15m])
+    ## The same hold keyed per namespace, for a rule that spans namespace `mail`: Mail is
+    ## priority 1 and never held back (as in fleet!3052, where Mail probes are neither
+    ## counted nor held). No kube_namespace_status_phase = empty hold = the rule pages.
+    - record: estate:widespread_outage:holdback_namespace
+      expr: |
+        group by (namespace) (kube_namespace_status_phase{phase="Active", namespace!="mail"} == 1)
+          and on() estate:widespread_outage:holdback
+    ## Per Windmill batch job, for the same reason: the mail jobs (dovecot_oauth2_guard,
+    ## dmarc_reports_to_o2, mail_auth_health, snds_outlook_audit, rspamd_*, orphaned_maildir_*)
+    ## keep paging through an estate-wide event.
+    - record: estate:widespread_outage:holdback_job
+      expr: |
+        group by (job) ({__name__=~".+_last_run_(success|timestamp_seconds)", job!="", job!~".*(mail|dovecot|dmarc|rspamd|snds).*"})
+          and on() estate:widespread_outage:holdback
+
+  - name: app-blackbox.synthetic
+    rules:
+    - alert: SyntheticProbeFailing
+      ## 2026-07-13 flap fix: was `probe_success == 0 for: 5m`. During
+      ## recovery a SINGLE successful 15s scrape resolved the alert, the
+      ## next failure window re-fired it — 140 firing episodes in 13 days,
+      ## each = 2 priority-1 Pushover messages. avg_over_time gives
+      ## hysteresis on BOTH edges: fires after ~1m hard failure + for:,
+      ## resolves only once the success rate over the last 5m is back
+      ## above 80%.
+      ## dns_external_google is a REFERENCE probe (is the internet broken,
+      ## not us) — split into the info-tier rule below.
+      ##
+      ## 2026-07-23 blip fix (infra-health, user-approved 06:14Z): for:
+      ## 4m -> 8m on everything EXCEPT Mail. Three unattributable sub-6-min
+      ## self-resolved blips in a week (07-16, 07-19, 07-21) each fired
+      ## critical for 1-2min; ≈9m detection rides those out. Known trade:
+      ## a real-but-short outage (07-23 pushgateway OOM, ~5min) no longer
+      ## pages. Mail is priority 1 and keeps the 4m rule below.
+      ##
+      ## 2026-11-04 first/third-party split (infra-3rm.7, user decision 08-31): a
+      ## target labelled `party: third` (someone else's resolver as a vantage, or an
+      ## upstream we depend on) is weather, not work -> the warning-tier
+      ## SyntheticProbeFailing below. A target labelled `alerting: dedicated` has its own rule (Technitium x3,
+      ## statuspage adapter); matching it here too sent two criticals minutes apart.
+      ## The class lives on the Probe target in 10-/17-*.yml, not in a list here.
+      ##
+      ## 2026-11-10 planned-rollout mute for Open WebUI (infra-acu29 / infra-r9mzd.50,
+      ## user-approved): 1 replica, Recreate (RWO + SQLite), and on qui's busy disk a
+      ## Renovate image bump is a 6-9 min 503 (pull + ~4.5 min Python import), which
+      ## paged on 11-08 15:29 and 11-09 03:31. Same mechanism as the Mail rule below,
+      ## scoped by `probe` so nothing else is muted: silent for 10 min after an
+      ## openwebui pod is created; a failure that outlasts it still pages (~18 min).
+      ##
+      ## 2026-11-23 planned-rollout mute for both Nextcloud AIO status.php probes
+      ## (infra-o2iln): every AIO pod-template change (Renovate chart bump) recreates
+      ## all AIO Deployments at once (Recreate, RWO) and status.php is 503/502 for
+      ## 4-10 min (15.1.0 on 11-22 15:37Z paged envuassu; 15.1.1 at 19:35Z did not, by
+      ## seconds). Keyed on a NEW nextcloud-aio-nextcloud ReplicaSet, not a new pod: a
+      ## node drain/NotReady moves the pod under the same ReplicaSet and keeps paging
+      ## (user decision 2026-11-22, infra-r9mzd.80). Per tenant via `instance`.
+      ## Backtest 11-15..11-23: the mute covers the 11-16 chart-upgrade work and both
+      ## 11-22 bumps; node events 11-18, 11-20, 11-21 still page.
+      ##
+      ## 2026-11-29 estate-wide hold-back: while >= 10 first-party probes have failed
+      ## together within the last 15m, this per-target rule stays silent and
+      ## SyntheticProbesWidespreadFailing (below) carries the event per component.
+      ## Measured 11-22..11-29: 345 per-target episodes over 47 targets, all but 7 inside
+      ## six such windows (10-49 of 51 probes down; .191 hijack x4, qua NotReady, qui
+      ## token), each target its own O2 incident and beads row. Outside an event
+      ## count(F) never passed 9 (the 4-probe rancher-mgmt outage sat at 4 for 7 h).
+      ## The condition is the recording rule estate:widespread_outage:active (above).
+      expr: |
+        avg_over_time(probe_success{component!="", component!="Mail", team="mdapi", probe!="dns_external_google", party!="third", alerting!="dedicated"}[5m]) < 0.8
+        unless on(probe) label_replace(time() - max(kube_pod_created{namespace="openwebui", pod=~"openwebui-.*"}) < 600, "probe", "openwebui", "", "")
+        unless on(instance) label_replace(label_replace(
+          time() - max by (namespace) (kube_replicaset_created{namespace=~"envuassu|nextcloud", replicaset=~"nextcloud-aio-nextcloud-.*"}) < 600,
+          "instance", "https://cloud.envuassu.ch/status.php", "namespace", "envuassu"),
+          "instance", "https://cloud.mdapi.ch/status.php", "namespace", "nextcloud")
+        unless on() estate:widespread_outage:active
+      for: 8m
+      labels:
+        service: '{{ or $labels.instance "synthetic-probes" }}'
+        severity: critical
+        statuspage: include
+        team: mdapi
+        # component label is inherited from the Probe target, no need to set
+      annotations:
+        summary: "{{ $labels.component }}: probe {{ if $labels.probe }}{{ $labels.probe }}{{ else }}{{ $labels.instance }}{{ end }} failing"
+        description: |
+          Blackbox probe `{{ $labels.instance }}` (module: {{ $labels.module }})
+          has had <80% success over the last 5m for >8m.
+          Component {{ $labels.component }} on statuspage will go to major_outage.
+          Investigate from a workstation:
+            curl -v {{ $labels.instance }}    (for HTTP probes)
+            dig @{{ reReplaceAll ":53" "" $labels.instance }} mdapi.ch  (for DNS)
+
+    - alert: SyntheticProbesWidespreadFailing
+      ## The other half of the 2026-11-29 hold-back above: one alert per COMPONENT
+      ## while >= 10 first-party probes failed together within 15m. Severity critical and
+      ## statuspage: include keep the public page per component as before (the adapter
+      ## keys on component + severity, never alertname); a fixed `service` makes O2
+      ## correlate the whole event into ONE incident instead of one per target.
+      ## for: 3m (10 probes failing at once is not a blip); keep_firing_for: 15m joins a
+      ## component that drops out and back in during a long event (73 vs 131 episodes
+      ## in the 11-22..11-29 backtest). The count selector must equal the per-target rules' (non-Mail and Mail together).
+      ## Mail is reported here too since 2026-12-01 (infra-r9mzd.101): the selector
+      ## drops only `component!="Mail"`, so a Mail outage inside an event pages
+      ## once as component Mail, and its per-port rule below is held back.
+      expr: |
+        count by (component) (avg_over_time(probe_success{component!="", team="mdapi", probe!="dns_external_google", party!="third", alerting!="dedicated"}[5m]) < 0.8)
+          and on() estate:widespread_outage:active
+      for: 3m
+      keep_firing_for: 15m
+      labels:
+        service: synthetic-probes
+        severity: critical
+        statuspage: include
+        team: mdapi
+      annotations:
+        summary: "{{ $labels.component }}: {{ $value }} probes failing in an estate-wide probe outage (one cause, not {{ $value }} faults)"
+        description: |
+          {{ $value }} probe(s) of component {{ $labels.component }} are failing while at least 10 first-party probes
+          failed together within the last 15m. Per-target SyntheticProbeFailing is held back
+          for the duration: this is ONE estate-wide event (ingress VIP owner, node NotReady,
+          DNS/network), not per-app faults.
+          Check first:
+            ~/bin/vmq.py 'kube_service_spec_type{namespace="kube-system",service="rke2-traefik"}'   # LoadBalancer = .191 hijacked
+            ~/bin/vmq.py 'ingress_vip_owner_hijacked'   # IngressVipWrongCertificate
+            kubectl --context mdapi-prod-direct get nodes
+          Memory: per_target_probe_row_triage_count_probes_down_in_the_same_window_2026_11_29.
+
+    - alert: SyntheticProbeFailing
+      ## Mail split (2026-07-23): mail is priority 1 — keeps the original
+      ## 4m (≈5m detection). Same alertname on purpose: routing, statuspage
+      ## mapping and the SlowResponse inhibition all key on alertname, and
+      ## each probe_success series matches exactly one of the two rules.
+      ##
+      ## 2026-11-04 planned-rollout mute (infra-r9mzd.2): docker-mailserver is
+      ## 1 replica, Recreate, 4 RWO PVCs, so EVERY pod-template change (each
+      ## automerged image digest) blacks out all 5 mail ports for ~2-3 min and
+      ## paged whenever it reached ~3 min. Shared volumes are no way out:
+      ## /var/mail-state holds the Postfix queue, which two instances must not
+      ## share. So the rule is silent for 10 min after a docker-mailserver pod
+      ## is created; a failure still present after that pages as before (the
+      ## `for:` restarts, so ~14 min to page when it began with a pod creation,
+      ## unchanged otherwise). Backtest 10-28..11-04: 6 -> 3 episodes; muted =
+      ## the 3 rollouts (11-01 03:21, 11-03 19:19, 21:53); kept = 11-03 00:17,
+      ## the Dovecot fault (14:16 -> 14:30) and qua NotReady (19:49).
+      ##
+      ## 2026-12-01 estate-wide hold-back (infra-r9mzd.101, o2 infra-riebq, user
+      ## decision): 10 of 11 fires on 11-24..11-30 came during estate-wide events
+      ## (21-76 of 99 probes down: 11-27 Harvester drains, 11-29 qui NotReady,
+      ## 11-30 all-node NotReady flap), and each opened 4-5 per-port O2 incidents. Inside an event
+      ## SyntheticProbesWidespreadFailing pages for component Mail: still critical and
+      ## on the status page, after for: 3m instead of 4m. Outside an event this rule is
+      ## unchanged. Mail does not count towards the event, so a mail-only outage
+      ## always pages here.
+      expr: |
+        avg_over_time(probe_success{component="Mail", team="mdapi"}[5m]) < 0.8
+        unless on() (time() - max(kube_pod_created{namespace="mail", pod=~"docker-mailserver-.*"}) < 600)
+        unless on() estate:widespread_outage:active
+      for: 4m
+      labels:
+        service: '{{ or $labels.instance "synthetic-probes" }}'
+        severity: critical
+        statuspage: include
+        team: mdapi
+      annotations:
+        summary: "{{ $labels.component }}: probe {{ if $labels.probe }}{{ $labels.probe }}{{ else }}{{ $labels.instance }}{{ end }} failing"
+        description: |
+          Blackbox probe `{{ $labels.instance }}` (module: {{ $labels.module }})
+          has had <80% success over the last 5m for >4m.
+          Component {{ $labels.component }} on statuspage will go to major_outage.
+          Investigate from a workstation:
+            curl -v {{ $labels.instance }}    (for HTTP probes)
+            dig @{{ reReplaceAll ":53" "" $labels.instance }} mdapi.ch  (for DNS)
+
+    - alert: SyntheticProbeFailing
+      ## Third-party split (2026-11-04, infra-3rm.7). Same alertname on purpose, as
+      ## the Mail split: routing, statuspage mapping, inhibition and lint key on it;
+      ## severity + statuspage: exclude carry the difference. Each probe_success
+      ## series matches exactly one SyntheticProbeFailing rule.
+      ## Targets labelled `party: third` on the Probe:
+      ## 1.1.1.1 as an outside vantage on our zone, the two NextDNS upstreams. Their
+      ## blips are someone else's weather; a real loss of OUR side is caught by the
+      ## first-party probes (ns_mdapi_ch_*, dns_lan_*). Warning, 20 min.
+      expr: avg_over_time(probe_success{party="third", team="mdapi"}[5m]) < 0.8
+      for: 20m
+      labels:
+        service: '{{ or $labels.instance "synthetic-probes" }}'
+        severity: warning
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "{{ $labels.component }}: third-party probe {{ $labels.probe }} failing"
+        description: |
+          Blackbox probe `{{ $labels.instance }}` (module: {{ $labels.module }}), a
+          third-party vantage or upstream, has had <80% success over 5m for >20m.
+          Not ours to fix unless the first-party probes for {{ $labels.component }}
+          fail too. Check: dig @{{ reReplaceAll ":53" "" $labels.instance }} mdapi.ch
+
+    - alert: SyntheticReferenceProbeFailing
+      ## External reference targets (currently Google public DNS). Failure
+      ## means the upstream internet path is unhealthy — nothing of ours to
+      ## fix, so info tier (badge only), never a priority-1 page. 6 critical
+      ## episodes in the 13d window before 2026-07-13 were pure noise.
+      expr: avg_over_time(probe_success{probe="dns_external_google"}[10m]) < 0.2
+      for: 5m
+      labels:
+        service: '{{ or $labels.instance "synthetic-probes" }}'
+        severity: info
+        team: mdapi
+        ## Overrides the probe target's inherited DNS component: a failing
+        ## external reference means the internet path is sick, not our DNS.
+        component: Internet
+      annotations:
+        summary: "{{ $labels.component }}: external reference probe {{ $labels.probe }} failing (upstream, not ours)"
+        description: |
+          Reference probe `{{ $labels.instance }}` is failing — the upstream
+          internet path is degraded. Cross-check BpiR4/WAN alerts before
+          suspecting any mdapi component.
+
+    - alert: SyntheticProbeSlowResponse
+      expr: probe_duration_seconds{component!="", team="mdapi"} > 5
+      for: 10m
+      labels:
+        service: '{{ or $labels.instance "synthetic-probes" }}'
+        severity: warning
+        statuspage: include
+        team: mdapi
+      annotations:
+        summary: "{{ $labels.component }}: probe {{ if $labels.probe }}{{ $labels.probe }}{{ else }}{{ $labels.instance }}{{ end }} slow ({{ $value }}s)"
+        description: |
+          Probe is succeeding but response time >5s for >10m. Performance degradation
+          incoming. Statuspage component {{ $labels.component }} → degraded_performance.
+
+    - alert: SyntheticProbeTLSExpiringSoon
+      expr: |
+        probe_ssl_earliest_cert_expiry{component!="", team="mdapi"} - time() < 14 * 24 * 3600
+      for: 30m
+      labels:
+        service: '{{ or $labels.instance "synthetic-probes" }}'
+        severity: warning
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "{{ $labels.component }}: TLS cert for {{ $labels.instance }} expires in {{ $value | humanizeDuration }}"
+        description: |
+          cert-manager renews before 30d remaining; if this fires, automation has stalled.
+          Check: kubectl get certificate -A | grep -v True
+
+    - alert: RancherMgmtMemberUnreachable
+      ## One mgmt node's ingress down while the VIP keeps serving: N-1, not an
+      ## outage — but silent N-1 is how a member stayed gone 18h (2026-09-15).
+      expr: avg_over_time(probe_success{probe="rancher-mgmt-member"}[10m]) < 0.5
+      for: 15m
+      labels:
+        service: 'rancher'
+        severity: warning
+        team: mdapi
+        component: Platform
+        statuspage: exclude
+      annotations:
+        summary: "rancher-mgmt member {{ $labels.instance }} unreachable — management plane at N-1"
+        description: |
+          This node's ingress has failed /ping for >15m while rancher-mgmt.home.tillo.ch
+          (kube-vip VIP 192.168.1.30) is served by the others. One more loss breaks etcd quorum.
+          Check: kubectl --context mdapi-rancher get nodes -o wide
+                 kubectl --context mdapi-prod-direct -n rancher-mgmt get vmi   # guest IP vs Node InternalIP
+          Memory: rancher_mgmt_rr_dns_and_windmill_proxy_hop_2026_09_15.
+
+    - alert: RackKioskUnreachable
+      ## The Carnotzet rack display (bone, Pi 3B+). Until 2026-09-01 nothing
+      ## observed it at all, so a dark screen was invisible until someone walked
+      ## into the cellar.
+      ##
+      ## ⛔ An earlier version of this comment claimed bone sits on "the
+      ## un-scraped PoE switch". It does not, and that was an inference from a
+      ## switch that could not be scraped rather than an observation: bone has
+      ## NO cable at all (eth0 down, 0 bytes ever) and reaches the LAN over wifi.
+      ## Host telemetry now comes from f/probe/bone_health, which publishes
+      ## bone_eth_carrier so this stops being a claim anyone has to maintain.
+      ##
+      ## Deliberately NOT the SyntheticProbe* family: those inherit `component`
+      ## from the Probe target and are critical + statuspage-coupled. A status
+      ## display is neither public nor urgent — losing it costs visibility, not
+      ## service. So: severity warning (Pushover priority -1, in-app, 7d repeat)
+      ## and an INTERNAL component so mdapi.statuspage.io never sees it.
+      ##
+      ## avg_over_time gives hysteresis on both edges, same reasoning as the
+      ## 2026-07-13 flap fix above. 10m window + for:15m ≈ 25m to notify, which
+      ## rides out a reboot of the Pi (~2.5 min power-on to dashboard) and any
+      ## lightdm restart without crying wolf.
+      expr: avg_over_time(probe_success{probe="rack-kiosk"}[10m]) < 0.5
+      for: 15m
+      labels:
+        service: 'bone'
+        severity: warning
+        team: mdapi
+        component: Automation
+      annotations:
+        summary: "Rack kiosk (bone) unreachable — the Carnotzet screen is probably dark"
+        description: |
+          ICMP to bone (192.168.1.185) has been mostly failing for >15m, so the
+          rack status display is almost certainly not showing anything.
+          Nothing else depends on bone — this is a visibility loss, not an outage.
+          Check:
+            ssh bone 'journalctl -t rack-kiosk --no-pager | tail'
+            ssh bone 'vcgencmd get_throttled'   # 0x...8 = under-voltage history
+          The screen plays a Grafana playlist; the launcher self-relaunches up to
+          4x on the dropped-navigation fault. Memory:
+          rack_status_screen_kiosk_bone_reflash_2026_08_28.
+
+  - name: app-blackbox.waf-edges
+    ## WAF canary for every NON-nginx edge (bead infra-qwet.7). The nginx edge keeps
+    ## app-blackbox.waf; every other edge (Envoy Gateway PoC today, the production
+    ## Envoy Gateway edge during the migration) carries an `edge` label on its
+    ## two probes, so one rule watches all of them and a new edge is a Probe, not
+    ## a rule. Same contract as WafNotEnforcing: the canary got a 2xx/3xx while
+    ## the control on the same edge succeeded. A dead edge (control fails) is not
+    ## a WAF fault and stays silent here.
+    ## severity info while the edge is a PoC; raise it when the edge takes traffic.
+    rules:
+    - alert: EdgeWafNotEnforcing
+      expr: |
+        max by (edge) (max_over_time(probe_http_status_code{edge!="",probe=~".+-waf-canary"}[12m])) < 400
+          and min by (edge) (min_over_time(probe_http_status_code{edge!="",probe=~".+-waf-canary"}[12m])) >= 200
+          and on(edge) min by (edge) (min_over_time(probe_success{edge!="",probe=~".+-waf-canary-control"}[12m])) == 1
+      for: 5m
+      labels:
+        service: 'envoy-gateway'
+        namespace: eg-poc
+        severity: info
+        component: Platform
+        subsystem: waf
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "WAF on edge {{ $labels.edge }} is not enforcing: the CRS canary got HTTP {{ $value }} instead of 403"
+        description: |
+          The eg-waf-canary probe sends the estate canary payload through the
+          {{ $labels.edge }} edge and it was answered 2xx/3xx for >15m while the control
+          request on the same edge succeeds. Likely: the wasm WAF policy is Invalid
+          (image fetch, Lua/feature gate, missing CRS Includes) or detached from the route.
+          Check:
+            kubectl --context mdapi-prod-direct -n eg-poc get envoyextensionpolicy -o wide
+            DOM=eg.mdapi.ch VIP=192.168.1.67 ~/kgw-poc/matrix.sh
+          Memory: envoy_gateway_v110_lua_off_oom_wasm_via_vip_2026_11_30.
+
+    - alert: EdgeWafCanaryBlind
+      ## EdgeWafNotEnforcing cannot fire without inputs: a probe that stopped being
+      ## scraped (absent), or a canary failing for a reason other than a
+      ## pass-through (timeout, 5xx) while its control is up. Per edge.
+      expr: |
+        absent_over_time(probe_success{probe="eg-waf-canary",edge="envoy-gateway"}[30m])
+          or absent_over_time(probe_success{probe="eg-waf-canary-control",edge="envoy-gateway"}[30m])
+          or (
+            max by (edge) (max_over_time(probe_success{edge!="",probe=~".+-waf-canary"}[1h])) == 0
+              unless on(edge) (
+                max by (edge) (max_over_time(probe_http_status_code{edge!="",probe=~".+-waf-canary"}[1h])) < 400
+                  and min by (edge) (min_over_time(probe_http_status_code{edge!="",probe=~".+-waf-canary"}[1h])) >= 200
+              )
+          )
+      for: 10m
+      labels:
+        service: 'envoy-gateway'
+        namespace: eg-poc
+        severity: info
+        component: Platform
+        subsystem: waf
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "WAF canary on an edge is blind: enforcement is not being checked"
+        description: |
+          A canary probe of a non-nginx edge is absent or keeps failing for a
+          reason other than a pass-through (timeout, 5xx, 000). EdgeWafNotEnforcing
+          cannot fire meanwhile. Probes: monitoring-rules/10-blackbox-probes.yml
+          (eg-waf-canary, eg-waf-canary-control).
+
+  - name: app-blackbox.waf
+    ## WAF enforcement canary (infra-dg5l, 2026-10-27). Probes `waf-canary`
+    ## (CRS payload, expects 403) and `waf-canary-control` (same host, harmless
+    ## query, expects 200) live in 10-blackbox-probes.yml and run every 5m, so
+    ## each window below covers 2–3 samples.
+    ## ⚠️ Every expression aggregates `by (probe)`. A target edit starts a new
+    ## series (`instance` is the URL) while the old one stays in the lookback
+    ## windows; judged per series, the retired 400 series fired WafCanaryBlind
+    ## for ~1h after fleet !1470 (2026-10-27 19:06Z) although the new one got 403.
+    rules:
+    - alert: WafNotEnforcing
+      ## Every canary sample in 12m got through (a 2xx/3xx answer) while every
+      ## control sample succeeded: the edge serves www.mdapi.ch but no longer
+      ## blocks an attack payload. Notifies ~15–20 min after enforcement stops.
+      ## The control gate keeps a site outage from reading as a WAF fault.
+      ## ⚠️ Keyed on the status code, not on probe_success == 0: any other
+      ## failure (a 400, a 5xx, a timeout) proves nothing about the WAF, and
+      ## the first version fired on exactly that — an nginx 400 for a malformed
+      ## canary URL (2026-10-27). Those go to WafCanaryBlind.
+      expr: |
+        max by (probe) (max_over_time(probe_http_status_code{probe="waf-canary"}[12m])) < 400
+          and min by (probe) (min_over_time(probe_http_status_code{probe="waf-canary"}[12m])) >= 200
+          and on() min(min_over_time(probe_success{probe="waf-canary-control"}[12m])) == 1
+      for: 5m
+      labels:
+        service: 'rke2-ingress-nginx-controller'
+        namespace: kube-system
+        severity: warning
+        component: Platform
+        subsystem: waf
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "WAF is not enforcing: a CRS attack payload to www.mdapi.ch got HTTP {{ $value }} instead of 403"
+        description: |
+          The waf-canary probe sends a command-injection payload (CRS anomaly score
+          20, threshold 10) and for >15m it has been answered 2xx/3xx instead of 403,
+          while the control request to the same host succeeds. ModSecurity still logs,
+          so nothing else notices: likely SecRuleEngine DetectionOnly, a removed CRS
+          include, a HelmChartConfig regression, or ingress-nginx replaced by another edge.
+          Check:
+            curl -sk -o /dev/null -w '%{http_code}\n' 'https://www.mdapi.ch/?mdapi_waf_canary=$(cat/etc/passwd)'   # want 403
+            kubectl --context mdapi-prod-direct -n kube-system get cm ingress-modsec-global -o yaml | grep -n SecRuleEngine
+            kubectl --context mdapi-prod-direct -n kube-system get helmchartconfig rke2-ingress-nginx -o yaml | grep -n -i modsecurity
+            ~/bin/pre-reboot-guard.sh   # check 6: the 99-traefik.yaml ingress pin on every node
+          Source: fleet rke2-ingress-nginx-config/. Memory:
+          harvester_19_ingress_nginx_to_traefik_switch_2026_10_24.
+
+    - alert: WafCanaryBlind
+      ## WafNotEnforcing cannot fire when its inputs are missing: a Probe that
+      ## never became a VMProbe, a renamed `probe` label, a control that keeps
+      ## failing, or a canary that keeps failing for a reason other than a
+      ## pass-through (a 400 for a malformed URL, a 5xx, a timeout). Each of those
+      ## would leave the WAF unwatched without a sound.
+      ## absent_over_time keeps the `probe` label, so the alert names the series.
+      ## for: 10m because at rollout the rule can load before the first 5m scrape.
+      expr: |
+        absent_over_time(probe_success{probe="waf-canary"}[30m])
+          or absent_over_time(probe_success{probe="waf-canary-control"}[30m])
+          or max by (probe) (max_over_time(probe_success{probe="waf-canary-control"}[1h])) == 0
+          or (
+            max by (probe) (max_over_time(probe_success{probe="waf-canary"}[1h])) == 0
+              unless on() (
+                max(max_over_time(probe_http_status_code{probe="waf-canary"}[1h])) < 400
+                  and min(min_over_time(probe_http_status_code{probe="waf-canary"}[1h])) >= 200
+              )
+          )
+      for: 10m
+      labels:
+        service: 'rke2-ingress-nginx-controller'
+        namespace: kube-system
+        severity: warning
+        component: Platform
+        subsystem: waf
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "WAF canary is blind ({{ $labels.probe }}): WAF enforcement is not being checked"
+        description: |
+          One of: a canary series has had no samples for 30m; the control request to
+          https://www.mdapi.ch/?mdapi_waf_canary=control has failed for 1h; or the
+          canary has failed for 1h with neither a 403 nor a pass-through. Nothing
+          else probes www.mdapi.ch, so a failing control is also the site being down.
+          Check:
+            kubectl --context mdapi-prod-direct -n monitoring get probe,vmprobe | grep waf-canary
+            curl -sk -o /dev/null -w '%{http_code}\n' 'https://www.mdapi.ch/?mdapi_waf_canary=control'   # want 200
+            # canary status: probe_http_status_code{probe="waf-canary"}. A 400 with an empty
+            # request_uri in the nginx log means the target URL is malformed (keep it free of % and &)
+          Probes: fleet monitoring-rules/10-blackbox-probes.yml (waf-canary*).

@@ -1,0 +1,230 @@
+# IngressVipWrongCertificate is about the NAME in the served certificate, not TLS success:
+# a hijack serves a valid cert for the wrong name, so every ordinary health check passes
+# (infra-qo56.3 item c). IngressVipNotAnswering is the DARK case. IngressVipProbeSilent
+# exists because pushgateway keeps the last pushed value: the gauge never goes absent, so
+# liveness is read from push_time_seconds instead.
+#
+# A hijack can last less than two probe intervals: on 2026-11-29T14:10Z the certificate was
+# Harvester's for one sample and correct again at 14:15Z. The rule's `for` is 1m so that a
+# single sample pages rather than expiring.
+rule_files:
+- monitoring-rules/batch-jobs/14-ingress-vip-owner.yml
+evaluation_interval: 1m
+tests:
+- name: probe-never-pushed-pages
+  interval: 1m
+  input_series:
+  - series: ingress_vip_owner_hijacked
+    values: 0+0x40
+  alert_rule_test:
+  - eval_time: 5m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipProbeSilent
+    exp_alerts:
+    - exp_labels:
+        service: ingress
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+        job: ingress_vip_owner
+      exp_annotations:
+        summary: the .191 certificate probe has stopped reporting
+        description: 'push_time_seconds for job ingress_vip_owner is missing or older than
+
+          15 minutes, so IngressVipWrongCertificate is blind — a hijack would
+
+          go unseen.
+
+
+          Check f/probe/ingress_vip_owner''s schedule and its last job in
+
+          Windmill. The gauges it last pushed stay readable for hours, so a
+
+          stale certificate value is not evidence that the VIP is healthy.
+
+          '
+  - eval_time: 13m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipNotAnswering
+    exp_alerts: []
+- name: healthy-vip-is-quiet
+  interval: 1m
+  input_series:
+  - series: ingress_vip_owner_tls_ok
+    values: 1+0x40
+  - series: ingress_vip_owner_hijacked
+    values: 0+0x40
+  - series: push_time_seconds{job="ingress_vip_owner"}
+    values: 946684800+60x40
+  alert_rule_test:
+  - eval_time: 12m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipWrongCertificate
+    exp_alerts: []
+  - eval_time: 12m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipNotAnswering
+    exp_alerts: []
+  - eval_time: 12m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipProbeSilent
+    exp_alerts: []
+- name: hijacked-certificate-pages
+  interval: 1m
+  input_series:
+  - series: ingress_vip_owner_tls_ok
+    values: 1+0x40
+  - series: ingress_vip_owner_hijacked
+    values: 0+0x2 1+0x38
+  - series: push_time_seconds{job="ingress_vip_owner"}
+    values: 946684800+60x40
+  alert_rule_test:
+  - eval_time: 2m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipWrongCertificate
+    exp_alerts: []
+  - eval_time: 5m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipWrongCertificate
+    exp_alerts:
+    - exp_labels:
+        service: ingress
+        severity: critical
+        component: Platform
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: 192.168.1.191 is serving a certificate for harvester.mdapi.ch
+        description: "The ingress VIP answered with Harvester's certificate, which means\nsomething other than rke2-ingress-nginx has claimed it — historically\nkube-vip / rke2-traefik after a node reboot. Every *.mdapi.ch host\nfails TLS until this is cleared, and every pipeline fails at\nget_sources.\n\nCheck, in this order:\n  kubectl -n kube-system get svc rke2-traefik                                 # must be NotFound (infra-cfpax)\n  kubectl -n kube-system get helmchartconfig rke2-traefik -o yaml          # service.enabled: false\n  kubectl -n kube-system get svc ingress-expose                            # must own .191\nFix: restore `service: {enabled: false}` in that HelmChartConfig, delete\njob helm-install-rke2-traefik so the chart re-renders, and confirm\ningress-expose exists (Harvester deletes it while rke2-traefik does);\nthen confirm this alert clears within one probe interval.\n"
+- name: dark-vip-pages
+  interval: 1m
+  input_series:
+  - series: ingress_vip_owner_tls_ok
+    values: 0+0x40
+  - series: ingress_vip_owner_hijacked
+    values: 0+0x40
+  - series: push_time_seconds{job="ingress_vip_owner"}
+    values: 946684800+60x40
+  alert_rule_test:
+  - eval_time: 9m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipNotAnswering
+    exp_alerts: []
+  - eval_time: 13m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipNotAnswering
+    exp_alerts:
+    - exp_labels:
+        service: ingress
+        severity: warning
+        component: Platform
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: 192.168.1.191 is not answering TLS
+        description: 'The probe could not complete a TLS handshake with the ingress VIP for
+
+          10 minutes — either the VIP is dark (no kube-vip/MetalLB owner) or
+
+          nothing is listening on 443. This is the DARK case, not the hijack
+
+          case: IngressVipWrongCertificate covers a certificate for the wrong
+
+          name.
+
+
+          A dead probe is NOT this alert: pushgateway keeps the last value, so
+
+          ingress_vip_owner_tls_ok never goes absent. IngressVipProbeSilent
+
+          covers that case.
+
+          '
+- name: silent-probe-pages-on-a-stale-push-stamp
+  interval: 1m
+  input_series:
+  - series: ingress_vip_owner_tls_ok
+    values: 1+0x40
+  - series: ingress_vip_owner_hijacked
+    values: 0+0x40
+  - series: push_time_seconds{job="ingress_vip_owner"}
+    values: 946684800+0x40
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipProbeSilent
+    exp_alerts: []
+  - eval_time: 18m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipProbeSilent
+    exp_alerts:
+    - exp_labels:
+        service: ingress
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+        job: ingress_vip_owner
+      exp_annotations:
+        summary: the .191 certificate probe has stopped reporting
+        description: 'push_time_seconds for job ingress_vip_owner is missing or older than
+
+          15 minutes, so IngressVipWrongCertificate is blind — a hijack would
+
+          go unseen.
+
+
+          Check f/probe/ingress_vip_owner''s schedule and its last job in
+
+          Windmill. The gauges it last pushed stay readable for hours, so a
+
+          stale certificate value is not evidence that the VIP is healthy.
+
+          '
+  - eval_time: 18m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipNotAnswering
+    exp_alerts: []
+# The source of every .191 takeover (infra-cfpax): Harvester v1.9.1's rancher controller,
+# while a Service kube-system/rke2-traefik EXISTS, deletes ingress-expose and puts the VIP on
+# traefik (at every Harvester pod start and every traefik DaemonSet event). The fix removes
+# that Service; this is the guard for it coming back (a Harvester upgrade rewriting the chart
+# config, a CloudInit not yet rolled out on a node).
+- name: traefik-service-reappearing-warns-before-a-takeover
+  interval: 1m
+  input_series:
+  - series: 'kube_service_info{namespace="kube-system",service="rke2-traefik",job="kube-state-metrics"}'
+    values: _x5 1+0x30
+  - series: 'kube_service_info{namespace="kube-system",service="ingress-expose",job="kube-state-metrics"}'
+    values: 1+0x40
+  alert_rule_test:
+  - eval_time: 5m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipTraefikServicePresent
+    exp_alerts: []
+  - eval_time: 25m
+    groupname: app-batch-jobs.ingress-vip-owner
+    alertname: IngressVipTraefikServicePresent
+    exp_alerts:
+    - exp_labels:
+        service: ingress
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: Service kube-system/rke2-traefik exists, so the next Harvester restart moves .191 to traefik
+        description: |
+          Harvester v1.9.1 (pkg/controller/master/rancher/register.go, registerExposeService)
+          treats the EXISTENCE of kube-system/rke2-traefik as "traefik is the ingress": at every
+          Harvester pod start and every rke2-traefik DaemonSet event it deletes
+          kube-system/ingress-expose and patches rke2-traefik to LoadBalancer on 192.168.1.191.
+          The guard is `service.enabled: false` in HelmChartConfig kube-system/rke2-traefik,
+          written at boot by CloudInit mdapi-traefik-service-off (fleet harvester-node-config).
+
+          Check:
+            kubectl -n kube-system get helmchartconfig rke2-traefik -o jsonpath='{.spec.valuesContent}'
+            kubectl get cloudinit mdapi-traefik-service-off -o jsonpath='{.status.rollouts}'
+          Fix: restore `service: {enabled: false}` in the HelmChartConfig, then
+          `kubectl -n kube-system delete job helm-install-rke2-traefik` so the chart re-renders.

@@ -1,0 +1,33 @@
+## Envoy Gateway WAF denials -> am-relay (bead infra-qwet.7).
+##
+## ingress-nginx's ModSecurity blocks reach ModSecBlockLikelyFalsePositive through
+## flow-ingress-nginx.yml. The Envoy Gateway edge runs Coraza as a wasm filter in
+## the Envoy proxy pods, which log a block as
+##   "wasm log coraza ... Coraza: Access denied (phase N) ..."
+## The relay parses that dialect (tests/test_am_relay_parses_coraza_denials.py).
+##
+## Selected by the label Envoy Gateway puts on every proxy pod it manages, in any
+## namespace (the PoC deploys proxies into the Gateway's own namespace). Only the
+## deny lines leave the pod: per-rule "Coraza: Warning." lines and access logs
+## stay behind, so this flow adds one line per BLOCK, not per request.
+apiVersion: logging.banzaicloud.io/v1beta1
+kind: ClusterFlow
+metadata:
+  name: envoy-gateway-waf
+  namespace: cattle-logging-system
+spec:
+  match:
+  - select:
+      labels:
+        app.kubernetes.io/managed-by: envoy-gateway
+      container_names:
+      - envoy
+  filters:
+  ## ⚠️ key `message`, not `log`: fluent-bit's stock cri parser writes the line
+  ## there; a grep on `log` matched nothing (0 of 20 records, 2026-11-30).
+  - grep:
+      regexp:
+      - key: message
+        pattern: 'Coraza: Access denied'
+  globalOutputRefs:
+  - am-relay

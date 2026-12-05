@@ -1,0 +1,65 @@
+## Supply chain (infra-yo6x7.5): every image names a version — a tag other than `latest`,
+## or a digest. A missing tag IS `latest`. A floating tag deploys whatever was pushed last,
+## so nothing reviewed what runs, Renovate cannot track it, and a rollback cannot name
+## the version it returns to.
+##
+## AUDIT ONLY. Measured on the day it was written: zero violations outside the platform
+## namespaces — the first candidate for Enforce, after 14 quiet days, as its own MR.
+##
+## Same scope and autogen as require-zot-registry (pinned by tests/test_kyverno_policies.py).
+## Tests: tests/kyverno/disallow-latest-tag/.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: disallow-latest-tag
+  annotations:
+    policies.kyverno.io/title: Images name a version, never latest
+    policies.kyverno.io/category: Supply chain
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Every container, init container and ephemeral container image carries a tag other
+      than latest, or a digest.
+spec:
+  validationActions: [Audit]
+  # Each policy gets its own webhook, which ignores kyverno's --webhookTimeout=3 and
+  # defaulted to 10 s (measured 2026-12-04). Ignore still waits the full timeout.
+  webhookConfiguration:
+    timeoutSeconds: 3
+  evaluation:
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local, longhorn-system, rook-ceph, metallb-system]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: >-
+        !object.metadata.namespace.startsWith('cattle-') &&
+        !object.metadata.namespace.startsWith('harvester-') &&
+        !object.metadata.namespace.startsWith('fleet-') &&
+        !object.metadata.namespace.startsWith('cluster-fleet-')
+  variables:
+    - name: images
+      expression: >-
+        object.spec.containers.map(c, c.image)
+        + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])
+        + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, c.image) : [])
+    # The last path segment carries the tag; a registry port (zot.mdapi.ch:443/x) does not count.
+    - name: unversioned
+      expression: >-
+        variables.images.filter(i, !i.contains('@') &&
+          (!i.split('/')[size(i.split('/')) - 1].contains(':') || i.endsWith(':latest')))
+  validations:
+    - expression: size(variables.unversioned) == 0
+      messageExpression: "'images without a version (no tag, or :latest): ' + variables.unversioned.join(', ')"

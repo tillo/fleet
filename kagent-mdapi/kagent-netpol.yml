@@ -1,0 +1,56 @@
+# Ingress policy for ns kagent. INGRESS ONLY: agents must reach LiteLLM and the
+# MCP gateway, and those two enforce their own caller lists.
+#
+# The namespace-wide rule EXCLUDES the CNPG instances of kagent-pg
+# (kagent-pg.yml; they carry component=database AND cnpg.io/cluster): the operator
+# in cnpg-system must reach each instance's manager (:8000) and the monitoring
+# stack its metrics, which a same-namespace-only rule would cut. They stay
+# unselected, like every other CNPG cluster on the estate; their owner password
+# is CNPG-generated, not a public constant.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kagent-same-namespace
+  namespace: kagent
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values: [database]
+      - key: cnpg.io/cluster
+        operator: DoesNotExist
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kagent-ui-from-ingress
+  namespace: kagent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: kagent
+      app.kubernetes.io/component: ui
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rke2-ingress-nginx
+        # Blackbox probe of the in-cluster UI (monitoring-rules/77-kagent.yml).
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus-blackbox-exporter
+      ports:
+        - protocol: TCP
+          port: 8080

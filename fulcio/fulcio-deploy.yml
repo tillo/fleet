@@ -1,0 +1,101 @@
+## Fulcio — la CA che firma i certificati effimeri per cosign keyless.
+##
+## La chiave privata non esiste in chiaro, né qui né come Secret: è un keyset
+## Tink sigillato con la KEK `fulcio-ca-kek` in CipherTrust Manager. A ogni
+## avvio il client decifra il keyset via REST e lo tiene in memoria.
+##
+## Nessun log di trasparenza finché Rekor non esiste (P7.4): il certificato
+## vive pochi minuti e la verifica in Kyverno (P7.6) riposerà sulla radice TUF.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fulcio
+  namespace: sigstore
+  annotations:
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: fulcio
+  template:
+    metadata:
+      labels:
+        app: fulcio
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: zot-pull
+      priorityClassName: mdapi-critical
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fulcio
+          ## CORSIA dell'immagine — pinnata + Renovate (targhetta 1.10.3-mdapi.N).
+          image: zot.mdapi.ch/mdapi/fulcio:1.10.3-mdapi.10
+          args:
+            - serve
+            - --ca=tinkca
+            - --tink-kms-resource=ciphertrust://cm.mdapi.ch/fulcio-ca-kek
+            - --tink-keyset-path=/etc/fulcio/ca/enc-keyset.json
+            - --tink-cert-chain-path=/etc/fulcio/ca/chain.pem
+            # Vuoto = nessun log di trasparenza.
+            - --ct-log-url=
+            - --config-path=/etc/fulcio/config/fulcio-config.yaml
+            - --host=0.0.0.0
+            - --port=8080
+            - --grpc-host=0.0.0.0
+            - --grpc-port=8081
+            - --metrics-port=2112
+            - --log_type=prod
+          envFrom:
+            - secretRef:
+                name: fulcio-ciphertrust
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 8081}
+            - {name: metrics, containerPort: 2112}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: ca, mountPath: /etc/fulcio/ca, readOnly: true}
+            - {name: config, mountPath: /etc/fulcio/config, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: ca
+          secret: {secretName: fulcio-ca}
+        - name: config
+          configMap: {name: fulcio-config}
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fulcio
+  namespace: sigstore
+  labels:
+    app: fulcio
+spec:
+  selector:
+    app: fulcio
+  ports:
+    - {name: http, port: 80, targetPort: http}
+    - {name: grpc, port: 8081, targetPort: grpc}
+    - {name: metrics, port: 2112, targetPort: metrics}

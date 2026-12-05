@@ -1,0 +1,107 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openldap
+  namespace: openldap
+spec:
+  selector:
+    matchLabels:
+      app: openldap
+  replicas: 1
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: openldap
+    spec:
+      # infra-p6q07.6: the SA has no RBAC binding and the app has no Kubernetes client.
+      automountServiceAccountToken: false
+      priorityClassName: mdapi-critical
+      containers:
+      - name: openldap
+        image: nfrastack/openldap:latest@sha256:a3aec73c1a8375f65edd337b62ab3ce1953fe0b10a04db43dd5abfc3d464b59e
+        imagePullPolicy: IfNotPresent
+        resources: {}
+        ports:
+        - containerPort: 389
+        env:
+        - name: TZ
+          value: Europe/Zurich
+        - name: DOMAIN
+          value: mdapi.ch
+        - name: BASE_DN
+          value: dc=mdapi,dc=ch
+        - name: ORGANIZATION
+          value: MDAPI
+        - name: BACKUP_RETENTION
+          value: '43200'
+        - name: ENABLE_TLS
+          value: 'false'
+        # Image default is 1024, which client connection leaks can exhaust
+        # (2026-07-02: Joplin LDAP SSO leaked ~1000 sockets -> postfix 451s).
+        - name: ULIMIT_N
+          value: '8192'
+        envFrom:
+          - secretRef:
+              name: openldap-env-secret
+        volumeMounts:
+        - name: openldap-data
+          mountPath: /data
+        - name: openldap-import
+          mountPath: /container/data/openldap/config/bootstrap/import/import.ldif
+          subPath: import.ldif
+        - name: svc-acl
+          mountPath: /container/data/openldap/config/bootstrap/import/svc-acl.ldif
+          subPath: svc-acl.ldif
+        # The bootstrap entries and the ou=Services ACLs (infra-r1xf.2.1.1) are
+        # applied HERE, not via CONTAINER_INIT_POST_COMMAND: that runs during
+        # container init, BEFORE liftoff starts slapd, so it got "Can't contact
+        # LDAP server (-1)" on every start and never applied anything.
+        # The hook waits for the image's first-start marker (touched only after
+        # its temporary init slapd is gone) AND the real slapd on ldapi:///, so
+        # it cannot race the image's own bootstrap. Both steps are idempotent
+        # The import seeds an EMPTY directory only (base + cn=admin, i.e. a
+        # fresh PVC): import.ldif is an old snapshot (57 of its 142 entries are
+        # gone from the live tree on 2026-12-01), and replaying it on every
+        # start would resurrect deleted accounts. The ACL file replaces the
+        # same values, so it runs on every start. It always exits 0 — a failing postStart kills the container
+        # and would take the directory down — and logs only counts, never DNs,
+        # to the container log. ldapmodify uses peercred: cn=config accepts ONLY
+        # ldapi:/// EXTERNAL as root; the mdb denies peercred writes, so the
+        # import binds as cn=admin.
+        lifecycle:
+          postStart:
+            exec:
+              command:
+              - sh
+              - -c
+              - |
+                log() { echo "[poststart] $*" > /proc/1/fd/1; }
+                imp=/container/data/openldap/config/bootstrap/import
+                n=0
+                until [ -e /container/state/slapd-first-start-done ] && ldapsearch -Q -Y EXTERNAL -H ldapi:/// -s base -b "$BASE_DN" dn >/dev/null 2>&1; do
+                  n=$((n+1)); [ "$n" -ge 150 ] && { log "slapd not ready after 300s, import/ACL NOT applied"; exit 0; }
+                  sleep 2
+                done
+                entries=$(ldapsearch -x -LLL -H ldapi:/// -D "cn=admin,$BASE_DN" -w "$ADMIN_PASS" -b "$BASE_DN" dn 2>/dev/null | grep -c '^dn:')
+                if [ "$entries" -le 2 ]; then
+                  out=$(ldapadd -c -H ldapi:/// -D "cn=admin,$BASE_DN" -w "$ADMIN_PASS" -f "$imp/import.ldif" 2>&1)
+                  tried=$(echo "$out" | grep -c '^adding new entry'); exists=$(echo "$out" | grep -c 'Already exists (68)')
+                  failed=$(echo "$out" | grep -E '^ldap_(add|bind|sasl)' | grep -vc 'Already exists (68)')
+                  log "import: tried=$tried added=$((tried-exists-failed)) exists=$exists failed=$failed"
+                else
+                  log "import: skipped, directory holds $entries entries"
+                fi
+                if ldapmodify -Q -Y EXTERNAL -H ldapi:/// -f "$imp/svc-acl.ldif" >/dev/null 2>&1; then log "svc-acl: applied"; else log "svc-acl: FAILED rc=$?"; fi
+                exit 0
+      volumes:
+      - name: openldap-data
+        persistentVolumeClaim:
+          claimName: openldap-data
+      - name: openldap-import
+        secret:
+          secretName: openldap-import
+      - name: svc-acl
+        configMap:
+          name: openldap-svc-acl

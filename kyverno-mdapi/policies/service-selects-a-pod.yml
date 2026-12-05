@@ -1,0 +1,65 @@
+## Cross-object (infra-yo6x7.5, user decision 2026-12-04): a Service with a selector matches
+## at least one pod in its namespace. One that matches none has no endpoints and answers every
+## client with a connection refused or a 503, typically after a label rename.
+##
+## AUDIT ONLY, background scan only (see `evaluation`): a chart creates the Service before its
+## pods. Measured on the day it was written: 3 Services outside the platform namespaces match
+## no pod (a switched-off VM's VNC Service, and OpenBao's active/standby Services, whose
+## role label moves between pods). Services without a selector (hand-managed endpoints) and
+## ExternalName Services are not judged. Tests: tests/kyverno/service-selects-a-pod/.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: service-selects-a-pod
+  annotations:
+    policies.kyverno.io/title: Services select at least one pod
+    policies.kyverno.io/category: Cross-object
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      A Service with a selector matches at least one pod in its namespace.
+spec:
+  validationActions: [Audit]
+  # Each policy gets its own webhook, which ignores kyverno's --webhookTimeout=3 and
+  # defaulted to 10 s (measured 2026-12-04). Ignore still waits the full timeout.
+  webhookConfiguration:
+    timeoutSeconds: 3
+  # BACKGROUND ONLY: a lookup at admission would add an API round trip to every matched
+  # request, and judges objects mid-install (a Service before its pods, a pod before the
+  # Secret External Secrets writes for it). The hourly background scan sees the settled state.
+  evaluation:
+    admission:
+      enabled: false
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [services]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local, longhorn-system, rook-ceph, metallb-system]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: >-
+        !object.metadata.namespace.startsWith('cattle-') &&
+        !object.metadata.namespace.startsWith('harvester-') &&
+        !object.metadata.namespace.startsWith('fleet-') &&
+        !object.metadata.namespace.startsWith('cluster-fleet-')
+  variables:
+    - name: sel
+      expression: "has(object.spec.selector) ? object.spec.selector : {}"
+    - name: matching
+      expression: >-
+        dyn(resource.list('v1', 'pods', object.metadata.namespace)).items.filter(p,
+          has(p.metadata.labels) && variables.sel.all(k, k in p.metadata.labels && p.metadata.labels[k] == variables.sel[k]))
+  validations:
+    - expression: >-
+        size(variables.sel) == 0 || (has(object.spec.type) && object.spec.type == 'ExternalName') ||
+        size(variables.matching) > 0
+      messageExpression: >-
+        'no pod in ' + object.metadata.namespace + ' matches the selector ' +
+        variables.sel.map(k, k + '=' + variables.sel[k]).join(',')

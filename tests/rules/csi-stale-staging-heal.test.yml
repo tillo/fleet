@@ -1,0 +1,45 @@
+# CsiStaleStagingHealFailed (infra-avlng). The heal pushes csi_stale_staging_heal_failed per
+# 5-min tick; one failed tick must stay visible for 30 min, a clean run must stay quiet.
+rule_files:
+- monitoring-rules/batch-jobs/15-csi-stale-staging-heal.yml
+evaluation_interval: 1m
+tests:
+- name: one-failed-tick-fires-and-holds
+  interval: 1m
+  input_series:
+  - series: csi_stale_staging_heal_failed{job="csi_stale_staging_heal"}
+    values: '0x9 1x4 0x60'
+  alert_rule_test:
+  - eval_time: 8m
+    groupname: app-batch-jobs.csi-stale-staging-heal
+    alertname: CsiStaleStagingHealFailed
+    exp_alerts: []
+  - eval_time: 35m
+    groupname: app-batch-jobs.csi-stale-staging-heal
+    alertname: CsiStaleStagingHealFailed
+    exp_alerts:
+    - exp_labels:
+        job: csi_stale_staging_heal
+        service: windmill
+        namespace: windmill
+        severity: warning
+        component: Automation
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Stale CSI staging heal failed on a node: a block-volume VM may stay stranded"
+        description: "f/heal/csi_stale_staging_heal found a stale staging entry but could not clear it\n(umount or rm failed, or its node Job left no report). The job log names the node\nand volume (\"<node>: report {...}\"). Manual fix, from a privileged hostPID pod on\nthat node: nsenter -t 1 -m -- umount + rm\n/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/staging/<vol>/<vol>\nafter checking stat -c %t,%T against /dev/longhorn/<vol>, then delete the launcher\npod. Memory: stale_csi_staging_after_node_reboot.\n"
+  - eval_time: 50m
+    groupname: app-batch-jobs.csi-stale-staging-heal
+    alertname: CsiStaleStagingHealFailed
+    exp_alerts: []
+- name: clean-runs-stay-quiet
+  interval: 1m
+  input_series:
+  - series: csi_stale_staging_heal_failed{job="csi_stale_staging_heal"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-batch-jobs.csi-stale-staging-heal
+    alertname: CsiStaleStagingHealFailed
+    exp_alerts: []

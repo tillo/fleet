@@ -1,0 +1,138 @@
+# The monthly DOM XSS check (infra-7rog.31.29). ZAP's active rule 40026 (DOM
+# XSS) starts one browser per scan thread; on a JS-heavy UI four of them took
+# the weekly scan past its memory limit and the OOM kill lost every target
+# after it, so service-dast turns the rule off (fleet !3296). Here it runs
+# alone, monthly, with ONE thread, against the sites built from our own code:
+# upstream's UI is covered by version and CVE tracking, and a DOM XSS there is
+# upstream's bug. Which apps are reached is decided by the egress fence
+# (dast/netpol.yml, dom-dast-egress) -- enrolling one is one rule there.
+#
+# Targets come from the same discovery as the weekly scan; the apps below are
+# the reviewed set (tests/test_dom_dast_scan.py). A missing one fails the run
+# loudly instead of quietly scanning three.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: dom-dast
+  namespace: dast
+spec:
+  schedule: "17 13 1 * *"          # monthly, first of the month; clear of the weekly 03:17 and the 06:30 sync
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  startingDeadlineSeconds: 3600
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      # 4 apps x (2 min spider + 8 min active + start-up) is under an hour at
+      # worst; 2 h leaves room for a slow site without hiding a hang forever.
+      activeDeadlineSeconds: 7200
+      ttlSecondsAfterFinished: 172800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: dom-dast
+            monitoring.mdapi.ch/cpu-throttle-exempt: "true"
+        spec:
+          restartPolicy: Never
+          serviceAccountName: edge-dast
+          automountServiceAccountToken: false
+          imagePullSecrets:
+            - name: zot-pull
+          enableServiceLinks: false
+          priorityClassName: mdapi-low
+          securityContext:
+            runAsNonRoot: true
+            fsGroup: 1000
+            seccompProfile: {type: RuntimeDefault}
+          volumes:
+            - name: targets
+              emptyDir: {sizeLimit: 1Mi}
+            - name: discover
+              configMap: {name: dast-service-discover}
+            - name: api-token
+              projected:
+                sources:
+                  - serviceAccountToken: {path: token, expirationSeconds: 3600}
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items: [{key: ca.crt, path: ca.crt}]
+            - name: zap-wrk
+              emptyDir: {sizeLimit: 512Mi}
+          initContainers:
+            - name: discover
+              image: docker.io/library/python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                runAsUser: 65534
+                runAsGroup: 65534
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {cpu: 200m, memory: 128Mi}
+              volumeMounts:
+                - {name: discover, mountPath: /discover, readOnly: true}
+                - {name: api-token, mountPath: /var/run/secrets/dast, readOnly: true}
+                - {name: targets, mountPath: /targets}
+              command: ["python3", "-I", "/discover/service-discover.py"]
+          containers:
+            - name: zap
+              image: docker.io/zaproxy/zap-stable:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                runAsUser: 1000
+                allowPrivilegeEscalation: false
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 250m, memory: 1Gi}
+                limits: {cpu: "1", memory: 3Gi}
+              volumeMounts:
+                - {name: targets, mountPath: /targets, readOnly: true}
+                - {name: zap-wrk, mountPath: /zap/wrk}
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -u
+                  # The sites built from our own code (tests/test_dom_dast_scan.py).
+                  WANT="bussola.bussola showcase.showcase tillo-pages.tillo rum-assets.rum-assets"
+                  RC=0
+                  # The file holds `<name> <url> [openapi]`; discovery's `scan <name> <url>`
+                  # lines are its stdout log, not the file (the first run grepped for that
+                  # prefix and every target read as missing).
+                  for n in $WANT; do
+                    awk -v n="$n" '$1 == n {found=1} END {exit !found}' /targets/targets \
+                      || { echo "dom: no target for $n"; RC=1; }
+                  done
+                  [ "$RC" -eq 0 ] || exit 1
+                  # Same fixed port as the weekly scan: below the kernel's ephemeral
+                  # range, so nothing else in the pod's netns can be holding it.
+                  ZAP_PORT=8090
+                  for name in $WANT; do
+                    url=$(awk -v n="$name" '$1 == n {print $2}' /targets/targets)
+                    # ZAP's shutdown is asynchronous: the old JVM frees the port before it
+                    # releases the lock on /home/zap/.ZAP, and a new ZAP started in that gap
+                    # exits silently (the proof run lost the third site this way on
+                    # 2026-12-05). Wait for the JVM to be gone, as the weekly scan does.
+                    for _ in $(seq 120); do
+                      pgrep -f 'zap-[0-9.]*[.]jar' >/dev/null || break
+                      sleep 1
+                    done
+                    # No -c rules file: rule 40026 is on by default, and this is the
+                    # only run that wants it.
+                    f="/zap/wrk/zap-$name.xml"
+                    # One thread, so one browser at a time: the probe on a JS-heavy UI
+                    # (2026-12-04) peaked near 3 GiB with three threads and 1.1 GiB for
+                    # the largest single content process.
+                    ua="-Xmx1g -config scanner.threadPerHost=1 -config connection.defaultUserAgent=mdapi-dast/zap-dom -config scanner.maxScanDurationInMins=8"
+                    r=0
+                    zap-full-scan.py -t "$url" -m 2 -P "$ZAP_PORT" -z "$ua" -x "$f" </dev/null || r=$?
+                    if [ "$r" -ge 3 ] || [ ! -s "$f" ]; then
+                      echo "dom: no report for $name (exit $r)"; RC=1; continue
+                    fi
+                    echo "-----BEGIN DAST REPORT zap-dom $name-----"
+                    gzip -c "$f" | base64
+                    echo "-----END DAST REPORT zap-dom $name-----"
+                  done
+                  exit $RC

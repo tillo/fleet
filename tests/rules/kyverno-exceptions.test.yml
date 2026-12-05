@@ -1,0 +1,135 @@
+# Kyverno exception register (infra-yo6x7.4). An exception stops applying at
+# kyverno_exception_expires_timestamp_seconds (00:00 UTC the day after its expires date),
+# pushed daily by f/security/kyverno_exception_register, which also opens the MR that
+# removes it. Warn 14 days ahead; complain if one is still live a day after it stopped
+# counting (the removal MR did not land). Clock origin 2000-01-01T00:00:00Z = 946684800.
+rule_files:
+- monitoring-rules/96-kyverno-exceptions.yml
+evaluation_interval: 1m
+tests:
+- name: fourteen-days-ahead-warns-fifteen-does-not
+  interval: 1m
+  input_series:
+  # stops at origin + 14 d (946684800 + 1209600), so it is inside the window from t=0
+  - series: kyverno_exception_expires_timestamp_seconds{job="kyverno_exception_register",namespace="monitoring",name="allow-a",bead="infra-yo6x7.4"}
+    values: "947894400x30"
+  # stops at origin + 15 d: outside the window
+  - series: kyverno_exception_expires_timestamp_seconds{job="kyverno_exception_register",namespace="monitoring",name="allow-b",bead="infra-yo6x7.4"}
+    values: "947980800x30"
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-security.kyverno-exceptions
+    alertname: KyvernoExceptionExpiresSoon
+    exp_alerts:
+    - exp_labels:
+        alertname: KyvernoExceptionExpiresSoon
+        name: allow-a
+        bead: infra-yo6x7.4
+        job: kyverno_exception_register
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      exp_annotations:
+        summary: "Kyverno exception allow-a stops applying within 14 days (infra-yo6x7.4)"
+        description: |
+          Renew it with a new MR in fleet kyverno-mdapi/exceptions/allow-a.yml (new granted and
+          expires, at most 180 days), or let it lapse: on the day after its expires date
+          f/security/kyverno_exception_register opens the MR that deletes it.
+
+- name: still-live-a-day-after-it-stopped-counting
+  interval: 1h
+  input_series:
+  # stopped at origin + 1 h; the job keeps reporting it as live
+  - series: kyverno_exception_expires_timestamp_seconds{job="kyverno_exception_register",namespace="monitoring",name="allow-c",bead="infra-yo6x7.4"}
+    values: "946688400x40"
+  alert_rule_test:
+  - eval_time: 20h
+    groupname: app-security.kyverno-exceptions
+    alertname: KyvernoExceptionExpiredStillLive
+    exp_alerts: []
+  - eval_time: 30h
+    groupname: app-security.kyverno-exceptions
+    alertname: KyvernoExceptionExpiredStillLive
+    exp_alerts:
+    - exp_labels:
+        alertname: KyvernoExceptionExpiredStillLive
+        name: allow-c
+        bead: infra-yo6x7.4
+        job: kyverno_exception_register
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      exp_annotations:
+        summary: "Kyverno exception allow-c expired but is still applied"
+        description: |
+          Its removal MR has not landed. Find it in fleet (branch kyverno-exception-expiry/...)
+          and the last run of f/security/kyverno_exception_register; merge it, or renew the
+          exception by MR.
+  # the expiring one must NOT also raise ExpiresSoon once it is past
+  - eval_time: 30h
+    groupname: app-security.kyverno-exceptions
+    alertname: KyvernoExceptionExpiresSoon
+    exp_alerts: []
+
+- name: an-exception-applied-by-hand
+  interval: 1m
+  input_series:
+  - series: kyverno_exception_invalid{job="kyverno_exception_register",namespace="monitoring",name="quick-fix"}
+    values: "1x90"
+  alert_rule_test:
+  - eval_time: 50m
+    groupname: app-security.kyverno-exceptions
+    alertname: KyvernoExceptionNotRegistered
+    exp_alerts: []
+  - eval_time: 70m
+    groupname: app-security.kyverno-exceptions
+    alertname: KyvernoExceptionNotRegistered
+    exp_alerts:
+    - exp_labels:
+        alertname: KyvernoExceptionNotRegistered
+        name: quick-fix
+        job: kyverno_exception_register
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      exp_annotations:
+        summary: "Kyverno exception quick-fix is live without the register's annotations"
+        description: |
+          No readable mdapi.ch/exception-expires: it was applied by hand, never granted by an
+          MR, and nothing will ever expire it. Delete it, or grant it properly in fleet
+          kyverno-mdapi/exceptions/quick-fix.yml.
+
+- name: register-unreadable
+  interval: 1m
+  input_series:
+  - series: kyverno_exception_register_check_ok{job="kyverno_exception_register",namespace="monitoring"}
+    values: "1x5 0x60"
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-security.kyverno-exceptions
+    alertname: KyvernoExceptionRegisterBroken
+    exp_alerts: []
+  - eval_time: 40m
+    groupname: app-security.kyverno-exceptions
+    alertname: KyvernoExceptionRegisterBroken
+    exp_alerts:
+    - exp_labels:
+        alertname: KyvernoExceptionRegisterBroken
+        job: kyverno_exception_register
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      exp_annotations:
+        summary: "Kyverno exception register could not be read"
+        description: |
+          f/security/kyverno_exception_register failed to list the PolicyExceptions or the
+          fleet register: expiry is not being enforced and the expiry gauges are absent, not
+          zero. Read the job's last run in Windmill.

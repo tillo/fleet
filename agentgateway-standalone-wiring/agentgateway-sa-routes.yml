@@ -1,0 +1,265 @@
+## The jump seat reaches MCP with its pod's own token, not a static key (infra-qo96q.2).
+##
+## Each server the seat is granted gets a twin route /sa/<server>/ that accepts only
+## the jump pod's projected ServiceAccount token (audience mcp.mdapi.ch, about an
+## hour, rotated by the kubelet): no long-lived secret on the seat's PVC.
+##
+## agentgateway checks those tokens against the cluster's signing keys. The API
+## server runs with --anonymous-auth=false, so the gateway cannot fetch the keys by
+## URL; they sit INLINE in each route, as a JSON string (`{"inline": ...}` is refused
+## with 422, measured 2026-12-04). This job keeps them current: it derives each twin
+## from the server's own API-key route (same backend, rewrite and tool rules), writes
+## the live keys in, deletes twins whose grant is gone, and pushes how many routes it
+## changed. Rerunning it changes nothing.
+##
+## Its account has NO RBAC: /openid/v1/jwks is readable by every ServiceAccount
+## (system:service-account-issuer-discovery). It reaches the unauthenticated admin
+## API on :4001, so agentgateway-netpol.yml admits this job's pods there by label.
+## Tests: tests/test_agentgateway_sa_routes.py. Alerts: 77c-agentgateway-sa-routes.yml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentgateway-sa-routes
+  namespace: agentgateway
+  labels:
+    app.kubernetes.io/name: agentgateway-sa-routes
+data:
+  sync.py: |
+    """Keep the /sa/<server>/ twin routes in step with the grants and the cluster's keys."""
+    import base64
+    import copy
+    import json
+    import os
+    import ssl
+    import time
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+
+    ADMIN = os.environ.get("ADMIN_URL", "http://agentgateway-ui.agentgateway.svc.cluster.local:4001")
+    PUSH = os.environ.get("PUSHGATEWAY_URL", "http://vmauth-pushgateway.monitoring.svc.cluster.local:8427")
+    JOB = "agentgateway_sa_routes"
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+    ISSUER = "https://kubernetes.default.svc.cluster.local"
+    AUDIENCE = "mcp.mdapi.ch"
+    TWIN = "mcp-sa-"
+
+
+    def server_of(value):
+        """The path prefix that names the server on this route, or None (an OAuth row)."""
+        for match in value.get("matches") or []:
+            prefix = (match.get("path") or {}).get("pathPrefix")
+            if prefix:
+                return prefix.strip("/")
+        return None
+
+
+    def _routes(rs):
+        return [r for r in rs if r.get("kind") == "traffic.route"]
+
+
+    def _grants_seat(route, server, seat):
+        keys = (((route.get("value") or {}).get("policies") or {}).get("apiKey") or {}).get("keys") or []
+        return any((k.get("metadata") or {}).get("client") == seat
+                   and server in ((k.get("metadata") or {}).get("servers") or []) for k in keys)
+
+
+    def _sources(rs, seat):
+        """{server: its API-key route}, for each server whose OWN route grants the seat."""
+        out = {}
+        for r in _routes(rs):
+            server = server_of(r.get("value") or {})
+            if server and not r["id"].startswith(TWIN) and _grants_seat(r, server, seat):
+                out[server] = r
+        return out
+
+
+    def granted(rs, seat):
+        return sorted(_sources(rs, seat))
+
+
+    def canonical(jwks):
+        """The signing keys as the compact, key-sorted JSON string the route stores."""
+        keys = (jwks or {}).get("keys")
+        if not isinstance(keys, list) or not keys:
+            raise ValueError("no signing keys in the JWKS document")
+        return json.dumps({"keys": keys}, sort_keys=True, separators=(",", ":"))
+
+
+    def sa_route(source, jwks_text, subject):
+        """The twin of an API-key route: same backend and rewrite, the pod token instead of keys."""
+        value = source["value"]
+        server = server_of(value)
+        policies = {"jwtAuth": {"mode": "strict", "issuer": ISSUER, "audiences": [AUDIENCE],
+                                "jwks": jwks_text},
+                    "authorization": {"rules": [{"allow": 'jwt.sub == "%s"' % subject}]}}
+        if "urlRewrite" in (value.get("policies") or {}):
+            policies["urlRewrite"] = copy.deepcopy(value["policies"]["urlRewrite"])
+        name = TWIN + server
+        return {"kind": "traffic.route", "id": name, "value": {
+            "name": name, "matches": [{"path": {"pathPrefix": "/sa/%s/" % server}}],
+            "backends": copy.deepcopy(value.get("backends") or []), "gateways": value.get("gateways"),
+            "policies": policies}}
+
+
+    def _comparable(route):
+        """A route value with its key set parsed, so formatting is never drift."""
+        value = copy.deepcopy((route or {}).get("value") or {})
+        jwt = (value.get("policies") or {}).get("jwtAuth") or {}
+        if isinstance(jwt.get("jwks"), str):
+            jwt["jwks"] = json.loads(jwt["jwks"])
+        return value
+
+
+    def plan(rs, jwks_text, seat, subject):
+        """(twin routes to PUT, twin ids to DELETE) that bring the gateway to the desired state."""
+        live = {r["id"]: r for r in _routes(rs) if r["id"].startswith(TWIN)}
+        want = {t["id"]: t for t in (sa_route(s, jwks_text, subject)
+                                     for _, s in sorted(_sources(rs, seat).items()))}
+        puts = [t for i, t in sorted(want.items()) if _comparable(live.get(i)) != _comparable(t)]
+        return puts, sorted(set(live) - set(want))
+
+
+    def metrics_text(granted=0, changed=0, deleted=0, keys=0, success=1, now=None):
+        """The Pushgateway body. On failure: success 0 and nothing else, so no stale count lingers."""
+        stamp = int(time.time()) if now is None else now
+        lines = ["# TYPE agentgateway_sa_routes_last_run_timestamp_seconds gauge",
+                 "agentgateway_sa_routes_last_run_timestamp_seconds %d" % stamp,
+                 "# TYPE agentgateway_sa_routes_probe_success gauge",
+                 "agentgateway_sa_routes_probe_success %d" % (1 if success else 0)]
+        if success:
+            for name, value in (("granted", granted), ("changed", changed),
+                                ("deleted", deleted), ("jwks_keys", keys)):
+                lines += ["# TYPE agentgateway_sa_routes_%s gauge" % name,
+                          "agentgateway_sa_routes_%s %d" % (name, value)]
+        return "\n".join(lines) + "\n"
+
+
+    def pushgw_auth():
+        """Basic auth for the write front: user pg-writer, password from Secret pushgw-writer."""
+        pair = "pg-writer:" + os.environ.get("PUSHGW_WRITER_PASSWORD", "")
+        return {"Authorization": "Basic " + base64.b64encode(pair.encode()).decode()}
+
+
+    def push(text, base=None, job=None):
+        """Replace the job's whole group: a group is only ever additive on PUT."""
+        url = "%s/metrics/job/%s" % ((base or PUSH).rstrip("/"), job or JOB)
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, method="DELETE", headers=pushgw_auth()),
+                                   timeout=20).read()
+        except urllib.error.HTTPError as e:
+            if e.code >= 500:
+                raise
+        urllib.request.urlopen(urllib.request.Request(url, data=text.encode(), method="PUT",
+                                                      headers=pushgw_auth()), timeout=20).read()
+
+
+    def admin(method, path, body=None):
+        req = urllib.request.Request(ADMIN.rstrip("/") + path, method=method,
+                                     data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+        return json.loads(raw) if raw.strip() else {}
+
+
+    def live_jwks():
+        token = open(SA + "/token").read().strip()
+        ctx = ssl.create_default_context(cafile=SA + "/ca.crt")
+        host, port = os.environ["KUBERNETES_SERVICE_HOST"], os.environ["KUBERNETES_SERVICE_PORT"]
+        req = urllib.request.Request("https://%s:%s/openid/v1/jwks" % (host, port),
+                                     headers={"Authorization": "Bearer " + token})
+        return json.load(urllib.request.urlopen(req, context=ctx, timeout=20))
+
+
+    def main():
+        seat, subject = os.environ["SEAT"], os.environ["SUBJECT"]
+        try:
+            jwks_text = canonical(live_jwks())
+            rs = admin("GET", "/api/config/resources").get("resources") or []
+            puts, deletes = plan(rs, jwks_text, seat, subject)
+            if puts:
+                admin("PUT", "/api/config/resources/traffic.route", {"resources": puts})
+            for rid in deletes:
+                admin("DELETE", "/api/config/resources/traffic.route/" + urllib.parse.quote(rid, safe=""))
+        except Exception:
+            push(metrics_text(success=0))
+            raise
+        push(metrics_text(granted=len(granted(rs, seat)), changed=len(puts), deleted=len(deletes),
+                          keys=len(json.loads(jwks_text)["keys"])))
+        print(json.dumps({"seat": seat, "put": [p["id"] for p in puts], "deleted": deletes}))
+
+
+    if __name__ == "__main__":
+        main()
+---
+## No Role, no RoleBinding: the only API call is /openid/v1/jwks, which every
+## ServiceAccount may read. The token is mounted for that call alone.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentgateway-sa-routes
+  namespace: agentgateway
+  labels:
+    app.kubernetes.io/name: agentgateway-sa-routes
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: agentgateway-sa-routes
+  namespace: agentgateway
+  labels:
+    app.kubernetes.io/name: agentgateway-sa-routes
+spec:
+  ## daily: the keys change only when the cluster's service-account key is rotated
+  schedule: "17 5 * * *"
+  timeZone: Europe/Zurich
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 300
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: agentgateway-sa-routes
+        spec:
+          serviceAccountName: agentgateway-sa-routes
+          restartPolicy: Never
+          enableServiceLinks: false
+          priorityClassName: mdapi-low
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: sync
+              image: docker.io/library/python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "/sync/sync.py"]
+              env:
+                - name: SEAT
+                  value: seat-jump
+                - name: SUBJECT
+                  value: system:serviceaccount:jump:jump-seat-mcp
+                - name: PUSHGW_WRITER_PASSWORD
+                  valueFrom: {secretKeyRef: {name: pushgw-writer, key: password}}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {memory: 128Mi}
+              volumeMounts:
+                - name: sync
+                  mountPath: /sync
+                  readOnly: true
+          volumes:
+            - name: sync
+              configMap: {name: agentgateway-sa-routes}

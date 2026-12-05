@@ -1,0 +1,87 @@
+# FluentbitShipperFrozen (infra-3lb8l). On 2026-11-29 13:26Z quarto's root fluent-bit logged three
+# 'could not write forward entries' and went silent: the process stayed up with 0 restarts, tail kept
+# counting new lines, and forward.0's proc_records went flat for 23.6 h. O2 lost every quarto pod log
+# in that window and no alert fired: nothing scraped fluent-bit at all.
+#
+# The rule reads the two counters fluent-bit's own :2020 endpoint already exposes, per pod (= per
+# node). Frozen = tail.0 still reads lines while forward.0 ships none. A node that is simply quiet
+# (input flat too) must not page, and neither must a short forward outage that recovers by itself
+# (quo had 23 'could not write forward' errors in 24 h and caught up every time).
+rule_files:
+- monitoring-rules/15b-logging-pipeline-freshness.yml
+evaluation_interval: 1m
+tests:
+- name: input-reads-output-flat-pages-after-15m
+  interval: 1m
+  input_series:
+  # quarto: shipping for 10 min, then forward.0 freezes while tail keeps reading
+  - series: fluentbit_input_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-n9kk4",node="quarto",name="tail.0"}
+    values: '0+600x60'
+  - series: fluentbit_output_proc_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-n9kk4",node="quarto",name="forward.0"}
+    values: '0+600x10 6000x50'
+  # quo: idle node, nothing read and nothing shipped: must stay quiet
+  - series: fluentbit_input_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-77b9v",node="quo",name="tail.0"}
+    values: '500x60'
+  - series: fluentbit_output_proc_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-77b9v",node="quo",name="forward.0"}
+    values: '500x60'
+  # qua: a 5-minute forward stall that catches up by itself: must stay quiet
+  - series: fluentbit_input_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-b8b8x",node="qua",name="tail.0"}
+    values: '0+600x60'
+  - series: fluentbit_output_proc_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-b8b8x",node="qua",name="forward.0"}
+    values: '0+600x10 6000x5 9600+600x45'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-logging-freshness.fluentbit
+    alertname: FluentbitShipperFrozen
+    exp_alerts: []
+  - eval_time: 40m
+    groupname: app-logging-freshness.fluentbit
+    alertname: FluentbitShipperFrozen
+    exp_alerts:
+    - exp_labels:
+        namespace: cattle-logging-system
+        pod: rancher-logging-root-fluentbit-n9kk4
+        node: quarto
+        service: rancher-logging-root-fluentbit
+        severity: warning
+        component: Logging
+        team: mdapi
+      exp_annotations:
+        summary: "fluent-bit on quarto reads logs but ships none: its pod logs are not reaching OpenObserve"
+        description: |
+          fluent-bit's tail input on quarto keeps reading new lines, but its forward output to
+          fluentd has shipped nothing for 15 minutes. The process is alive, so no restart or crash
+          alert fires, and every pod log from this node, plus every log-derived alert (WAF,
+          pod I/O, postfix, Redis BGSAVE), is lost until it recovers. On 2026-11-29 this went 23.6 h
+          unseen (infra-3lb8l).
+
+          Check its last lines for 'could not write forward entries', then restart that one pod
+          (the DaemonSet recreates it):
+            kubectl -n cattle-logging-system logs rancher-logging-root-fluentbit-n9kk4 --tail=20
+            kubectl -n cattle-logging-system delete pod rancher-logging-root-fluentbit-n9kk4
+          Lines read while it was frozen are lost: the tail position DB is an emptyDir.
+- name: scrape-gone-is-covered
+  interval: 1m
+  input_series:
+  - series: up{job="rancher-logging-root-fluentbit-monitor",namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-n9kk4",node="quarto"}
+    values: '0x40'
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-logging-freshness.fluentbit
+    alertname: FluentbitShipperUnscraped
+    exp_alerts:
+    - exp_labels:
+        job: rancher-logging-root-fluentbit-monitor
+        namespace: cattle-logging-system
+        pod: rancher-logging-root-fluentbit-n9kk4
+        node: quarto
+        service: rancher-logging-root-fluentbit
+        severity: warning
+        component: Logging
+        team: mdapi
+      exp_annotations:
+        summary: "fluent-bit on quarto cannot be scraped, so FluentbitShipperFrozen is blind there"
+        description: |
+          VictoriaMetrics has not scraped fluent-bit's :2020 endpoint on quarto for 15 minutes. Without
+          that, a frozen shipper on this node goes unseen (infra-3lb8l). Check the pod and the
+          ServiceMonitor fluentbit-root-metrics in cattle-logging-system.

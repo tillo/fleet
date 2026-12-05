@@ -1,0 +1,39 @@
+# kube-apiserver memory request 1Gi -> 6Gi, control-plane nodes only (infra-du3up).
+#
+# The apiservers run at 5.4-5.9 GiB p95 (7 days, max 6.3) but rke2's static-pod default
+# requests 1Gi, so the scheduler sees ~5 GiB per server as free. Together with other
+# under-requested pods this let qua be packed to ~12 GiB available and thrash-wedge on
+# 2026-12-01. The CPU request keeps rke2's default 250m (the flag replaces the whole set).
+# quarto runs no apiserver, hence the control-plane selector.
+#
+# ROLLOUT: rke2 renders the static pod at rke2-server start. The CloudInit writes the drop-in
+# only at BOOT, so the same file is also placed by hand on qui/qua/quo; it then applies at each
+# server's next rke2-server restart. Check per node:
+#   grep -A3 'requests:' /var/lib/rancher/rke2/agent/pod-manifests/kube-apiserver.yaml
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-apiserver-memory-request
+spec:
+  matchSelector:
+    node-role.kubernetes.io/control-plane: "true"
+  filename: 99_mdapi_apiserver_memory_request.yaml
+  contents: |
+    # Managed by CloudInit mdapi-apiserver-memory-request (fleet harvester-node-config/apiserver-memory-request.yml).
+    # harvester-node-manager reverts local edits: change it in git.
+    name: "mdapi kube-apiserver memory request 6Gi (fleet harvester-node-config, infra-du3up)"
+    stages:
+      initramfs:
+        - name: "rke2 drop-in 99-zz-mdapi-apiserver-memory-request.yaml"
+          files:
+            - path: /etc/rancher/rke2/config.yaml.d/99-zz-mdapi-apiserver-memory-request.yaml
+              permissions: 384
+              owner: 0
+              group: 0
+              content: |
+                # Written at every boot from /oem/99_mdapi_apiserver_memory_request.yaml
+                # (CloudInit mdapi-apiserver-memory-request, fleet harvester-node-config).
+                # Local edits are lost at the next boot.
+                control-plane-resource-requests:
+                  - kube-apiserver-cpu=250m
+                  - kube-apiserver-memory=6Gi

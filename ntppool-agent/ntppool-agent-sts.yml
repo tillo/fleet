@@ -1,0 +1,73 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ntppool-agent
+  namespace: ntppool-agent
+spec:
+  replicas: 1
+  serviceName: ntppool-agent
+  selector:
+    matchLabels:
+      app: ntppool-agent
+  template:
+    metadata:
+      labels:
+        app: ntppool-agent
+    spec:
+      # infra-p6q07.6: the SA has no RBAC binding and the app has no Kubernetes client.
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 1000
+      containers:
+      - name: ntppool-agent
+        image: zot.mdapi.ch/mdapi/ntppool-agent:latest@sha256:8d90a5f7084ecc3017985050d57fc537711c5cab2001b6356f05991e9508b73b
+        imagePullPolicy: IfNotPresent
+        # The agent has no creds on first deploy until `setup` has been
+        # run once (interactively, via kubectl exec — see below). This
+        # wrapper keeps the pod alive idling until state appears, then
+        # exec's into the monitor loop. Once state is in the PVC, the
+        # restart path goes straight to monitor.
+        #
+        # First-time setup (one-off):
+        #   kubectl -n ntppool-agent exec -it ntppool-agent-0 -- \
+        #     /usr/local/bin/ntppool-agent --env prod setup
+        # Follow the printed URL to claim the agent at manage.ntppool.org.
+        command: ["/bin/sh", "-c"]
+        args:
+          - |
+            set -e
+            while [ -z "$(ls -A "$MONITOR_STATE_DIR" 2>/dev/null)" ]; do
+              echo "[wrapper] $MONITOR_STATE_DIR is empty — awaiting one-off setup."
+              echo "[wrapper] run: kubectl -n ntppool-agent exec -it ntppool-agent-0 -- /usr/local/bin/ntppool-agent --env prod setup"
+              sleep 60
+            done
+            echo "[wrapper] state present, starting monitor"
+            # --no-ipv6 because the pod network is IPv4-only; the agent
+            # explicitly dials tcp6 without fallback when this flag is unset.
+            exec /usr/local/bin/ntppool-agent --env prod --no-ipv6 monitor
+        env:
+        - name: TZ
+          value: Europe/Zurich
+        - name: MONITOR_STATE_DIR
+          value: /var/lib/ntppool-agent
+        volumeMounts:
+        - name: state
+          mountPath: /var/lib/ntppool-agent
+        resources:
+          requests:
+            memory: 32Mi
+            cpu: 20m
+          limits:
+            memory: 256Mi
+            cpu: 500m
+      imagePullSecrets:
+      - name: zot-pull
+  volumeClaimTemplates:
+  - metadata:
+      name: state
+    spec:
+      accessModes: [ReadWriteOnce]
+      storageClassName: harvester-longhorn-2replicas
+      resources:
+        requests:
+          storage: 1Gi

@@ -1,0 +1,212 @@
+# In-cluster SSH/mosh bastion.
+# Secrets (jump-hostkeys, jump-authorized-keys) and the entrypoint ConfigMap
+# (jump-entrypoint) are created imperatively by apply.sh so no key material lives
+# in this file. This manifest is the parts safe to keep in Git / a Fleet bundle.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jump-bastion
+  namespace: jump
+  labels: { app: jump-bastion }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }        # RWO PVC — single attach
+  selector:
+    matchLabels: { app: jump-bastion }
+  template:
+    metadata:
+      labels:
+        app: jump-bastion
+        # The 8-core lid below is the deliberate brake on batch fan-out (agent
+        # batches, parallel gates), which protects quo's VMs. Those batches peg
+        # it by design, so ContainerCpuThrottling cannot ask for a fix here
+        # (infra-r9mzd.55: it fired twice in the week after the 4->8 raise;
+        # seat p50 0.2 / p99 5.0 / max 8.0 cores). The image wrapper sizes
+        # the gates' workers to the quota. Exempt per pod via the KSM label
+        # allowlist, see monitoring-rules/18-cpu-throttling.yml.
+        monitoring.mdapi.ch/cpu-throttle-exempt: "true"
+    spec:
+      hostname: jump                       # short prompt/title on phone-width terminals
+      # The seat's MCP identity (infra-qo96q.2): a token good for the gateway's
+      # audience and nothing else, mounted below. No legacy token: the pod is a
+      # network bastion, NOT a cluster console.
+      serviceAccountName: jump-seat-mcp
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # ClusterFirst keeps CoreDNS (10.53.0.10) first; bpi-r4 dnsmasq is the
+      # cluster-independent second nameserver, so the seat of last resort keeps
+      # external and split-horizon names when CoreDNS has no ready replica
+      # (2026-10-25: 10.53.0.10 refused every query while .254 answered).
+      # timeout:2 shortens glibc's wait before it tries .254.
+      dnsConfig:
+        nameservers: ["192.168.1.254"]
+        options:
+          - { name: timeout, value: "2" }
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        seccompProfile: { type: RuntimeDefault }
+        # The MCP token below is written by the kubelet 0600 root:root (projected
+        # serviceAccountToken sources ignore defaultMode), while sessions run as
+        # tillo. fsGroup makes it group-readable in place, so the file the kubelet
+        # rotates every hour is the one the seat reads (proved on a throwaway pod
+        # 2026-12-05: uid 1000 read a 1072-byte token). OnRootMismatch keeps a pod
+        # start from walking /home/tillo.
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      imagePullSecrets:
+        - name: zot-pull                  # zot-pull-secrets bundle (infra-8f4.54)
+      containers:
+        - name: bastion
+          # Pre-baked image (mdapi/jump-bastion) — replaced the interim
+          # debian:trixie-slim + apt-at-entrypoint on 2026-07-26; the entrypoint's
+          # apt step is a no-op on it.
+          #
+          # Bumped .106 -> .287 on 2026-09-03 to pick up skopeo (needed by the
+          # Windmill job f/gitlab/upgrade_mirror_zot, which had no way to run
+          # without it) plus ~181 pipelines of accumulated base-image patching.
+          #
+          # Bumped .529 -> .652 on 2026-10-19: the seat-tools contract
+          # (mdapi/jump-bastion!45). /etc/seat-tools.list is baked in and asserted
+          # at build (node, gh, skopeo, PyYAML, …); `seat-sync.sh verify` checks it.
+          # ⛔ Changing this line is a POD TEMPLATE change: with strategy Recreate
+          # the push IS the roll and the live session dies. See
+          # ~/jump-roll-procedure.md before touching it.
+          image: zot.mdapi.ch/mdapi/jump-bastion:2.1.4-mdapi.1308@sha256:ebc634024a0b6393d4cdb83f3f1abe77996bbd6cf40b51cc78e609c6f398af2c
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "/opt/entrypoint/entrypoint.sh"]
+          env:
+            - { name: TLS_BACKEND, value: "ingress-expose.kube-system.svc.cluster.local:443" }
+            # sslh demuxes OpenVPN off the same public 443 (2026-09-02).
+            - { name: OVPN_BACKEND, value: "openvpn.jump.svc.cluster.local:1194" }
+            - { name: MOSH_PORT,   value: "443" }
+            - { name: SSLH_PORT,   value: "4443" }
+            # Public traffic leaves through the egress proxy (infra-qo96q.3 phase 2a),
+            # whose log is where the host allow-list comes from. NO_PROXY is the part
+            # that matters: cluster DNS and services, the LAN and BMCs, and the
+            # estate's own split-horizon names must never depend on a proxy that runs
+            # inside the cluster this seat exists to survive.
+            - { name: HTTPS_PROXY, value: "http://egress-proxy.egress-proxy.svc.cluster.local:3128" }
+            - { name: HTTP_PROXY,  value: "http://egress-proxy.egress-proxy.svc.cluster.local:3128" }
+            - { name: NO_PROXY,    value: "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.169.254,.svc,.cluster.local,.local,.home.tillo.ch,.mdapi.ch,.mdapi.org,.tillo.ch" }
+          securityContext:
+            runAsUser: 0                     # sshd needs root
+            allowPrivilegeEscalation: true   # setcap on mosh-server; su to tillo
+            capabilities:
+              drop: ["ALL"]
+              # NET_BIND_SERVICE: sslh/sshd/mosh bind low ports.
+              # SETFCAP: entrypoint setcap's mosh-server so non-root tillo binds udp/443.
+              # SYS_CHROOT: OpenSSH pre-auth privsep child chroots to /run/sshd (mandatory).
+              # SETUID/SETGID: sshd privsep + su to tillo. CHOWN/DAC_OVERRIDE/FOWNER: home/key setup.
+              # AUDIT_WRITE: sshd writes a login audit record when allocating a PTY —
+              # without it, interactive shells open then immediately close (no shell).
+              add: ["NET_BIND_SERVICE", "SETFCAP", "SYS_CHROOT", "SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER", "AUDIT_WRITE"]
+          ports:
+            - { name: sslh, containerPort: 4443, protocol: TCP }
+            - { name: mosh, containerPort: 443,  protocol: UDP }
+          readinessProbe:
+            tcpSocket: { port: 4443 }
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: 4443 }
+            initialDelaySeconds: 120
+            periodSeconds: 30
+          # 10Gi (was 6Gi): the container runs with memory.oom.group=1, so ONE tool command
+          # that crosses the limit kills every process in it - sslh (PID 1), sshd, every
+          # Claude session - and the container restarts. ~2-2.4 GB is Claude Code baseline;
+          # 2026-09-25 saw two such restarts in 23 min (3.9 GB and 4.3 GB commands). Per-
+          # command containment is ~/.local/bin/claude-memcap (soft RLIMIT_DATA, 3 GiB);
+          # this is the headroom behind it. qua had ~27 GiB free when raised.
+          #
+          # cpu limit 4 -> 8 (2026-11-04, ContainerCpuThrottling on bastion, infra-ieu3k):
+          # parallel agent sessions pin the seat AT its lid - 7d p99 of the 5m CPU rate
+          # is 4.00 cores (the cap itself, so true demand is unmeasured), 7d throttle
+          # ratio 7.8%, and the alert fired for hours on 10-28..10-30 and 11-03. The
+          # interactive seat is what gets slow. The request (what placement reserves)
+          # is unchanged, so this costs no node headroom; under contention CFS shares
+          # still rank the seat by its 200m request.
+          #
+          # memory request 512Mi -> 6Gi (2026-12-01, infra-du3up): the seat runs at 4.2 GiB
+          # steady and peaked at 8.4 GiB, but placement only reserved 512Mi, so the scheduler
+          # packed it onto qua with ~12 GiB available; its +4 GiB burst tipped qua into a
+          # memory-thrash wedge (journald, rke2-server, the cm VM and osd.10 killed). The
+          # request now covers the steady working set; tests/test_jump_seat_memory_request_is_honest.py.
+          # ⛔ Pod template change: with strategy Recreate the merge IS the roll.
+          resources:
+            requests: { cpu: "200m", memory: "6Gi" }
+            limits:   { cpu: "8",    memory: "10Gi" }
+          volumeMounts:
+            - { name: entrypoint, mountPath: /opt/entrypoint, readOnly: true }
+            - { name: hostkeys,   mountPath: /etc/ssh/keys, readOnly: true }
+            - { name: authkeys,   mountPath: /etc/ssh/authorized_keys.d, readOnly: true }
+            - { name: home,       mountPath: /home/tillo }
+            - { name: mcp-token,  mountPath: /home/tillo/.config/jump/mcp-token, readOnly: true }
+            # Regenerable caches, split onto jump-cache so they stay OUT of the
+            # hourly restic snapshot (see jump/cache-pvc.yml). Per-directory
+            # subPaths, NOT a mount of ~/.local/share or ~/.local/opt: those also
+            # hold ~/.local/share/claude and ~/.local/opt/wmill-cli, which must
+            # stay on jump-home (as must ~/.local/lib/node_modules: dsh, wmill).
+            # The entrypoint's `chown -R tillo:tillo /home/tillo` covers these
+            # mounts, so no extra ownership handling is needed.
+            - { name: cache, mountPath: /home/tillo/.cache,             subPath: cache }
+            - { name: cache, mountPath: /home/tillo/.npm,               subPath: npm }
+            - { name: cache, mountPath: /home/tillo/.kube/cache,        subPath: kube-cache }
+            - { name: cache, mountPath: /home/tillo/.local/share/pnpm,  subPath: pnpm }
+            - { name: cache, mountPath: /home/tillo/.venvs,             subPath: venvs }
+      volumes:
+        - name: entrypoint
+          configMap: { name: jump-entrypoint, defaultMode: 0555 }
+        - name: hostkeys
+          secret: { secretName: jump-hostkeys, defaultMode: 0600 }
+        - name: authkeys
+          secret: { secretName: jump-authorized-keys, defaultMode: 0644 }
+        # Flipped to jump-home-ceph 2026-09-02 (mbptillo retirement). The old 8Gi
+        # Longhorn jump-home PVC was kept unmounted as the rollback path and is
+        # RETIRED 2026-09-03: the new home has since survived a full pod roll
+        # (image .106 -> .287) plus a day of hourly restic snapshots, and a
+        # single-file restore was verified against sha256. Rolling back now would
+        # mean going back to a pre-migration home, which is not a thing we want.
+        - name: home
+          persistentVolumeClaim: { claimName: jump-home-ceph }
+        # Deliberately has NO VolSync ReplicationSource — see jump/cache-pvc.yml.
+        - name: cache
+          persistentVolumeClaim: { claimName: jump-cache }
+        # Short-lived MCP credential (infra-qo96q.2): agentgateway checks it against
+        # the cluster's signing keys in the /sa/<server>/ routes. One hour, rotated by
+        # the kubelet, on tmpfs, so it never reaches the home PVC or its backups.
+        # The file inside is `token`; it is 0600 root:root whatever the mode says, which
+        # is why the pod sets fsGroup (above).
+        - name: mcp-token
+          projected:
+            sources:
+              - serviceAccountToken: { audience: mcp.mdapi.ch, expirationSeconds: 3600, path: token }
+---
+# Single mixed-protocol LB service (tcp/443 sslh + udp/443 mosh), pinned via
+# spec.loadBalancerIP — the convention every working LB service here uses (cf.
+# technitium-dns), which this MetalLB build honors over the newer annotation.
+apiVersion: v1
+kind: Service
+metadata:
+  name: jump
+  namespace: jump
+  labels: { app: jump-bastion }
+spec:
+  type: LoadBalancer
+  loadBalancerIP: 192.168.1.62
+  externalTrafficPolicy: Cluster
+  selector: { app: jump-bastion }
+  ports:
+    - { name: sslh, port: 443, targetPort: 4443, protocol: TCP }
+    - { name: mosh, port: 443, targetPort: 443,  protocol: UDP }
+
+---
+# The MCP-only identity of the seat (infra-qo96q.2): referenced by the Deployment and
+# by agentgateway-sa-routes.yml's SUBJECT. It has NO RBAC on purpose; its token is
+# good for the audience mcp.mdapi.ch alone. Do not add bindings without reading
+# tests/test_jump_seat_mcp_token.py, which fails if RBAC is granted to it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jump-seat-mcp
+  namespace: jump

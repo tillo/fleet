@@ -1,0 +1,72 @@
+## Cross-object (infra-yo6x7.5, user decision 2026-12-04): no two Ingresses of the same
+## class claim the same host and path. ingress-nginx merges them without an error, so traffic
+## for that path goes to whichever backend the controller picked, and nothing reports it.
+## The class of an Ingress without spec.ingressClassName counts as "" (the default class).
+##
+## AUDIT ONLY, background scan only (see `evaluation`). Measured on the day it was written:
+## zero collisions outside the platform namespaces. Lists every Ingress in the cluster per
+## evaluated Ingress, which the background scan does once an hour.
+## Tests: tests/kyverno/unique-ingress-host-path/.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: unique-ingress-host-path
+  annotations:
+    policies.kyverno.io/title: No two Ingresses claim one host and path
+    policies.kyverno.io/category: Cross-object
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      An Ingress host and path is served by exactly one Ingress of its class.
+spec:
+  validationActions: [Audit]
+  # Each policy gets its own webhook, which ignores kyverno's --webhookTimeout=3 and
+  # defaulted to 10 s (measured 2026-12-04). Ignore still waits the full timeout.
+  webhookConfiguration:
+    timeoutSeconds: 3
+  # BACKGROUND ONLY: a lookup at admission would add an API round trip to every matched
+  # request, and judges objects mid-install (a Service before its pods, a pod before the
+  # Secret External Secrets writes for it). The hourly background scan sees the settled state.
+  evaluation:
+    admission:
+      enabled: false
+    background:
+      enabled: true
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["networking.k8s.io"]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [ingresses]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local, longhorn-system, rook-ceph, metallb-system]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: >-
+        !object.metadata.namespace.startsWith('cattle-') &&
+        !object.metadata.namespace.startsWith('harvester-') &&
+        !object.metadata.namespace.startsWith('fleet-') &&
+        !object.metadata.namespace.startsWith('cluster-fleet-')
+  variables:
+    - name: cls
+      expression: "has(object.spec.ingressClassName) ? object.spec.ingressClassName : ''"
+    - name: mine
+      expression: >-
+        has(object.spec.rules) ? object.spec.rules : []
+    # Other Ingresses of the same class with any host+path in common with this one.
+    - name: clashing
+      expression: >-
+        dyn(resource.list('networking.k8s.io/v1', 'ingresses', '')).items.filter(o,
+          !(o.metadata.namespace == object.metadata.namespace && o.metadata.name == object.metadata.name) &&
+          (has(o.spec.ingressClassName) ? o.spec.ingressClassName : '') == variables.cls &&
+          has(o.spec.rules) && o.spec.rules.exists(r2, has(r2.http) &&
+            variables.mine.exists(r, has(r.http) &&
+              (has(r.host) ? r.host : '') == (has(r2.host) ? r2.host : '') &&
+              r.http.paths.exists(p, r2.http.paths.exists(p2,
+                (has(p.path) ? p.path : '/') == (has(p2.path) ? p2.path : '/'))))))
+        .map(o, o.metadata.namespace + '/' + o.metadata.name)
+  validations:
+    - expression: size(variables.clashing) == 0
+      messageExpression: "'a host and path of this Ingress is also claimed by: ' + variables.clashing.join(', ')"

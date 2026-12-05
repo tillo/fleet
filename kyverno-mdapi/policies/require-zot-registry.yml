@@ -1,0 +1,67 @@
+## Supply chain (infra-yo6x7.5, user decision 2026-12-04): every image comes from the
+## estate's own registry, zot.mdapi.ch — the pull-through cache for upstream images and
+## the home of mdapi/* images — and from nothing else. A direct pull bypasses the cache's
+## prefix allow-list, its retention and its scans.
+##
+## AUDIT ONLY. Measured on the day it was written: ~560 containers in 389 pods outside
+## the platform namespaces pull directly (ghcr.io 193, docker.io 219, quay.io 52, ...).
+## Each is a finding in DefectDojo (engagement kyverno), fixed by moving the image to
+## zot or accepted by an exception in kyverno-mdapi/exceptions/. Enforce only after 14
+## days with zero unexplained violations, as its own MR.
+##
+## Platform namespaces are out of scope (the same list in every estate policy, pinned by
+## tests/test_kyverno_policies.py). Autogen reports on the controllers (Deployment,
+## StatefulSet, DaemonSet, Job, CronJob), so a finding names the workload, not a pod.
+## Tests: tests/kyverno/require-zot-registry/.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-zot-registry
+  annotations:
+    policies.kyverno.io/title: Images come from zot.mdapi.ch
+    policies.kyverno.io/category: Supply chain
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Every container, init container and ephemeral container image is pulled from
+      zot.mdapi.ch, the estate's registry and pull-through cache.
+spec:
+  validationActions: [Audit]
+  # Each policy gets its own webhook, which ignores kyverno's --webhookTimeout=3 and
+  # defaulted to 10 s (measured 2026-12-04). Ignore still waits the full timeout.
+  webhookConfiguration:
+    timeoutSeconds: 3
+  evaluation:
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local, longhorn-system, rook-ceph, metallb-system]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: >-
+        !object.metadata.namespace.startsWith('cattle-') &&
+        !object.metadata.namespace.startsWith('harvester-') &&
+        !object.metadata.namespace.startsWith('fleet-') &&
+        !object.metadata.namespace.startsWith('cluster-fleet-')
+  variables:
+    - name: images
+      expression: >-
+        object.spec.containers.map(c, c.image)
+        + (has(object.spec.initContainers) ? object.spec.initContainers.map(c, c.image) : [])
+        + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers.map(c, c.image) : [])
+    - name: foreign
+      expression: variables.images.filter(i, !i.startsWith('zot.mdapi.ch/'))
+  validations:
+    - expression: size(variables.foreign) == 0
+      messageExpression: "'images not pulled from zot.mdapi.ch: ' + variables.foreign.join(', ')"

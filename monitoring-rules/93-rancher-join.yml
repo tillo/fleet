@@ -1,0 +1,51 @@
+## The Rancher join path for a node install (infra-8f4.73).
+##
+## Since Harvester 1.9.1 (11-27) the Harvester controller keeps
+## cattle-system/rancher-expose on ingressClassName traefik. traefik has no Service and
+## serves only on hostPort 8443, so https://192.168.1.191/ (:443, owned by nginx)
+## returns 404 for /cacerts, /ping and the Harvester API. That 404 is wanted: it closed
+## the IP-literal exposure (infra-ibzvo). A LAN-only nginx route back is NOT safe while
+## nginx sees Envoy pod IPs instead of client IPs.
+## So a node install joins with server_url https://192.168.1.191:8443 (config-file
+## install; the reinstall plan in infra-qo56.2 says so). This watches that the path
+## still serves the CA bundle. Probe `rancher-join-8443` in 10-blackbox-probes.yml.
+## No `component` on the probe target: this rule is its only alert.
+## Test: tests/rules/rancher-join-path.test.yml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: rancher-join
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: platform.rancher-join
+    rules:
+    - alert: RancherJoinPathDown
+      ## Latent until a node install, so a warning that tolerates long blips:
+      ## under half the probes good over 30 min, held for 30 min. An absent probe
+      ## (blackbox or the Probe object gone) fires too, or the guard is inert.
+      expr: |
+        (avg_over_time(probe_success{probe="rancher-join-8443"}[30m]) < 0.5)
+        or
+        absent_over_time(probe_success{probe="rancher-join-8443"}[30m])
+      for: 30m
+      labels:
+        severity: warning
+        service: rancher
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+        namespace: cattle-system
+      annotations:
+        summary: "A node install could not join: https://192.168.1.191:8443/cacerts is not serving"
+        description: |
+          Harvester 1.9.1 serves Rancher on the VIP only through traefik's hostPort
+          8443 (rancher-expose is class traefik, and :443 returns 404). A node
+          install or reinstall joins with server_url https://192.168.1.191:8443, so
+          until this path answers 200 with a certificate, no node can join.
+          Check:
+            curl -sk https://192.168.1.191:8443/cacerts | head -2
+            kubectl --context mdapi-prod-direct -n cattle-system get ingress rancher-expose
+          and the traefik pods in kube-system. Bead infra-8f4.73.

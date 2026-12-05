@@ -1,0 +1,57 @@
+## Workload hygiene (infra-yo6x7.5, user decision 2026-12-04): every container sets a memory
+## limit. Without one a leaking container grows until the node's kernel kills something,
+## and the something is chosen by the node, not by the container's owner.
+##
+## AUDIT ONLY. Measured on the day it was written: 75 of 232 workloads outside the platform
+## namespaces have a container without a memory limit. Init containers are not judged.
+## Same scope, autogen and webhook timeout as every estate policy (tests/test_kyverno_policies.py).
+## Tests: tests/kyverno/require-memory-limit/.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-memory-limit
+  annotations:
+    policies.kyverno.io/title: Containers set a memory limit
+    policies.kyverno.io/category: Workload hygiene
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Every container sets resources.limits.memory.
+spec:
+  validationActions: [Audit]
+  # Each policy gets its own webhook, which ignores kyverno's --webhookTimeout=3 and
+  # defaulted to 10 s (measured 2026-12-04). Ignore still waits the full timeout.
+  webhookConfiguration:
+    timeoutSeconds: 3
+  evaluation:
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local, longhorn-system, rook-ceph, metallb-system]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: >-
+        !object.metadata.namespace.startsWith('cattle-') &&
+        !object.metadata.namespace.startsWith('harvester-') &&
+        !object.metadata.namespace.startsWith('fleet-') &&
+        !object.metadata.namespace.startsWith('cluster-fleet-')
+  variables:
+    - name: missing
+      expression: >-
+        object.spec.containers.filter(c,
+          !has(c.resources) || !has(c.resources.limits) || !('memory' in c.resources.limits)
+        ).map(c, c.name)
+  validations:
+    - expression: size(variables.missing) == 0
+      messageExpression: "'containers without a memory limit: ' + variables.missing.join(', ')"
