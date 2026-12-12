@@ -1,0 +1,197 @@
+## The `spot` runner on Exoscale (infra-22b4a.10): the primary while the Exoscale credits
+## last (user decision 2026-12-09), then ../hetzner again unless the prices converge.
+##
+## Same shape as ../hetzner: only the MANAGER runs, at home. Group runner 1116 (tag `spot`,
+## run_untagged=false, created PAUSED) uses the docker-autoscaler executor and our own
+## fleeting plugin (mdapi/fleeting-plugin-exoscale), which resizes the pre-built Instance
+## Pool gitlab-spot in ch-gva-2 and evicts members by ID. Neither the runner token nor the
+## Exoscale key leaves this pod.
+##
+## The pool (~/src/exoscale-ci): Debian 13, standard.large (4 vCPU / 8 GB), 50 GB, docker.io
+## via cloud-init, security group gitlab-spot letting SSH in from 31.3.128.48/28 only, SSH key
+## gitlab-spot whose private half is mounted below. The API key's IAM role allows only the
+## plugin's six operations, and only from 31.3.128.62.
+##
+## Live test 2026-12-09: member running 22 s after the scale-up, SSH as root and as debian
+## both work, Docker usable by both. Exoscale bills by the second, so idle servers go after
+## 10 min (Hetzner keeps 50 min for its hourly billing).
+
+image:
+  registry: registry.gitlab.com
+  image: gitlab-org/gitlab-runner
+  tag: alpine-v18.11.3
+
+gitlabUrl: https://gitlab.mdapi.ch/
+
+## Global config.toml settings are chart values; `runners.config` is only the
+## [[runners]] template and ignores them (see ../values.yml).
+concurrent: 8
+checkInterval: 3
+
+## Graceful stop (infra-4h19): SIGQUIT lets in-flight jobs finish and the autoscaler
+## remove its servers; the kubelet's SIGTERM would abort them and leave servers billing.
+deploymentLifecycle:
+  preStop:
+    exec:
+      command: ["/bin/sh", "-c", "kill -QUIT 1; while kill -0 1 2>/dev/null; do sleep 5; done"]
+terminationGracePeriodSeconds: 3600
+
+## The plugin comes from our own project's package registry (private), pinned by version
+## and by the sha256 its release pipeline published. The deploy token (read_package_registry
+## on that one project) is read from a file, so it never sits in the runner's environment,
+## which the plugin inherits.
+preEntrypointScript: |
+  set -e
+  url=https://gitlab.mdapi.ch/api/v4/projects/675/packages/generic/releases/v0.1.1/fleeting-plugin-exoscale-linux-amd64
+  wget -q --header "Deploy-Token: $(cat /opt/exoscale-secrets/deploy-token)" -O /opt/fleeting/fleeting-plugin-exoscale "$url"
+  echo "23e88131d58ef6d77b95c6fef7f39a177baede0a3c9aee78335c68314db275ea  /opt/fleeting/fleeting-plugin-exoscale" | sha256sum -c -
+  chmod 0755 /opt/fleeting/fleeting-plugin-exoscale
+
+volumes:
+  - name: fleeting
+    emptyDir:
+      sizeLimit: 128Mi
+  ## fsGroup 65533 (chart default) makes 0440 readable by the runner (uid 100) only.
+  - name: exoscale-secrets
+    secret:
+      secretName: exoscale-ci-files
+      defaultMode: 0440
+volumeMounts:
+  - name: fleeting
+    mountPath: /opt/fleeting
+  - name: exoscale-secrets
+    mountPath: /opt/exoscale-secrets
+    readOnly: true
+
+## The plugin reads EXOSCALE_API_KEY / EXOSCALE_API_SECRET from its environment.
+extraEnvFrom:
+  EXOSCALE_API_KEY:
+    secretKeyRef:
+      name: exoscale-ci-api
+      key: key
+  EXOSCALE_API_SECRET:
+    secretKeyRef:
+      name: exoscale-ci-api
+      key: secret
+
+runners:
+  ## The chart registers with RUNNER_EXECUTOR from this value (default "kubernetes"),
+  ## and that wins over the executor line in `config` below (see ../hetzner, !3640).
+  executor: docker-autoscaler
+  secret: gitlab-runner-exoscale-token
+  config: |
+    [[runners]]
+      executor = "docker-autoscaler"
+      environment = ["FF_USE_FASTZIP=true"]
+      [runners.docker]
+        image = "alpine"
+        privileged = false
+      [runners.autoscaler]
+        plugin = "/opt/fleeting/fleeting-plugin-exoscale"
+        capacity_per_instance = 1
+        max_instances = 8
+        max_use_count = 20
+        update_interval = "1m"
+        update_interval_when_expecting = "5s"
+        instance_ready_command = "cloud-init status --wait || test $? -eq 2"
+        [runners.autoscaler.plugin_config]
+          name = "gitlab-spot"
+          zone = "ch-gva-2"
+          max_size = 8
+        [runners.autoscaler.connector_config]
+          ## root works too; debian reaches Docker through the docker group set by the
+          ## pool's user-data, so job sessions do not run as root.
+          username = "debian"
+          key_path = "/opt/exoscale-secrets/ssh-key"
+          use_external_addr = true
+        [[runners.autoscaler.policy]]
+          idle_count = 0
+          idle_time = "10m"
+
+  ## Token-based registration (glrt-…) from the ExternalSecret below. Runner 1116 was
+  ## created on group mdapi, tag `spot`, run_untagged=false, PAUSED until a canary passes.
+  tags: "spot"
+  runUntagged: false
+  privileged: false
+
+## The docker-autoscaler executor creates no Kubernetes objects.
+rbac:
+  create: false
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+metrics:
+  enabled: true
+
+## NOTE: this chart renders extraObjects as `tpl (toYaml .)`, so entries must be
+## MAPPINGS and ESO/Go-template braces must be tpl-escaped as below.
+extraObjects:
+  - apiVersion: external-secrets.io/v1
+    kind: ExternalSecret
+    metadata:
+      name: gitlab-runner-exoscale-token
+      namespace: gitlab-runner-builder
+    spec:
+      refreshInterval: 5m0s
+      secretStoreRef:
+        kind: SecretStore
+        name: akeyless
+      target:
+        name: gitlab-runner-exoscale-token
+        creationPolicy: Owner
+        template:
+          engineVersion: v2
+          data:
+            runner-registration-token: ''
+            runner-token: '{{ "{{ .token }}" }}'
+      data:
+      - remoteRef:
+          key: /mdapi/gitlab-runner-builder/runner-exoscale-token
+        secretKey: token
+  - apiVersion: external-secrets.io/v1
+    kind: ExternalSecret
+    metadata:
+      name: exoscale-ci-api
+      namespace: gitlab-runner-builder
+    spec:
+      refreshInterval: 5m0s
+      secretStoreRef:
+        kind: SecretStore
+        name: akeyless
+      target:
+        name: exoscale-ci-api
+        creationPolicy: Owner
+      data:
+      - remoteRef:
+          key: /mdapi/exoscale/ci-runner-key
+        secretKey: key
+      - remoteRef:
+          key: /mdapi/exoscale/ci-runner-secret
+        secretKey: secret
+  ## The PEM key comes back from Akeyless without its final newline; the runner parses it
+  ## with Go's crypto/ssh, which accepts that (checked 2026-12-09 on the escrowed key).
+  - apiVersion: external-secrets.io/v1
+    kind: ExternalSecret
+    metadata:
+      name: exoscale-ci-files
+      namespace: gitlab-runner-builder
+    spec:
+      refreshInterval: 5m0s
+      secretStoreRef:
+        kind: SecretStore
+        name: akeyless
+      target:
+        name: exoscale-ci-files
+        creationPolicy: Owner
+      data:
+      - remoteRef:
+          key: /mdapi/gitlab-runner-builder/exoscale-ci-ssh-key
+        secretKey: ssh-key
+      - remoteRef:
+          key: /mdapi/gitlab-runner-builder/exoscale-plugin-deploy-token
+        secretKey: deploy-token

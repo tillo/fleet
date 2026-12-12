@@ -1,0 +1,139 @@
+## Kyverno — policy engine (bundles kyverno*, epic infra-yo6x7). Is the ENGINE doing
+## its job? Never "a policy found a violation": user decision 2026-12-03, violations
+## live in DefectDojo (the record) and Grafana (the numbers), and are never paged —
+## the same role split as DefectDojo itself (78-defectdojo.yml).
+##
+## While every Kyverno webhook is failurePolicy Ignore (values.yml
+## features.forceFailurePolicyIgnore, phase 1-4), an engine failure refuses NOTHING:
+## it silently stops applying policies. That is why these are warnings. Raise
+## KyvernoAdmissionUnavailable and KyvernoWebhookBypassed to critical in the same MR
+## as the first Enforce policy (infra-yo6x7.5).
+##
+## Tests: tests/rules/kyverno-engine-health.test.yml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kyverno
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-security.kyverno
+    rules:
+
+    ## A controller short of replicas for 15 min. A rolling restart lasts ~1-2 min.
+    - alert: KyvernoControllerDegraded
+      expr: |
+        ( kube_deployment_spec_replicas{namespace="kyverno", deployment=~"kyverno-.+"}
+          - kube_deployment_status_replicas_available{namespace="kyverno", deployment=~"kyverno-.+"}
+        ) > 0
+      for: 15m
+      labels:
+        service: '{{ $labels.deployment }}'
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "kyverno/{{ $labels.deployment }}: {{ $value }} replica(s) unavailable"
+        description: |
+          A Kyverno controller has had fewer available replicas than desired for 15 minutes.
+          kubectl --context mdapi-prod-direct -n kyverno get pods -o wide
+          kubectl --context mdapi-prod-direct -n kyverno describe deploy {{ $labels.deployment }}
+
+    ## No admission replica at all: the webhook has no endpoint.
+    - alert: KyvernoAdmissionUnavailable
+      expr: |
+        kube_deployment_status_replicas_available{namespace="kyverno", deployment="kyverno-admission-controller"} == 0
+      for: 5m
+      labels:
+        service: kyverno-admission-controller
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "Kyverno admission controller has no available replica: policies are not applied"
+        description: |
+          Every Kyverno webhook is failurePolicy Ignore, so the API server admits everything
+          unchecked while this lasts, and Audit results stop. Nothing is refused.
+          kubectl --context mdapi-prod-direct -n kyverno get pods -o wide
+
+    ## The API server's own record that it let a request through WITHOUT Kyverno
+    ## (timeout or unreachable under failurePolicy Ignore). The only place this is
+    ## visible: Kyverno never saw the request, so its metrics cannot show it.
+    ## `name` is the webhook name; other components' fail-opens are not ours.
+    ## monitor-webhooks.kyverno.svc is excluded: it only sees Kyverno's own heartbeat
+    ## Lease writes, so its bypass skips no policy check (seen 2026-12-03 19:20Z when
+    ## the leader replica stalled under node load ~45 on qui and restarted itself;
+    ## KyvernoControllerDegraded covers a replica that stays down).
+    ## THRESHOLD > 2 per 15 min (user decision 2026-12-07, infra-r9mzd.138): while every
+    ## policy is Audit, a stray call past the 3 s timeout skips nothing in effect (12
+    ## episodes in 7 days, p99 0.35 s); only a run of them is a stall worth a page. The
+    ## first Enforce MR returns this to `> 0`, raises it to critical, and gives the
+    ## image-signature policy (registry calls at admission) a longer timeoutSeconds.
+    - alert: KyvernoWebhookBypassed
+      expr: |
+        sum by (name) (increase(apiserver_admission_webhook_fail_open_count{name=~".*kyverno.*", name!="monitor-webhooks.kyverno.svc"}[15m])) > 2
+      labels:
+        namespace: kyverno
+        service: kyverno-admission-controller
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "API server admitted requests without Kyverno ({{ $labels.name }})"
+        description: |
+          The webhook timed out or was unreachable and failurePolicy Ignore let the request
+          through: policies were silently not evaluated for it (no Audit result either).
+          Check admission latency (KyvernoAdmissionSlow) and the admission controller pods.
+
+    ## p99 approaching the 3 s webhook timeout (values.yml --webhookTimeout=3).
+    - alert: KyvernoAdmissionSlow
+      expr: |
+        histogram_quantile(0.99, sum by (le) (rate(kyverno_admission_review_duration_seconds_bucket{namespace="kyverno"}[10m]))) > 2
+      for: 15m
+      labels:
+        namespace: kyverno
+        service: kyverno-admission-controller
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "Kyverno admission p99 above 2 s (timeout is 3 s)"
+        description: |
+          Past 3 s the API server ignores Kyverno and admits unchecked (KyvernoWebhookBypassed).
+          Usually a policy doing API or registry lookups, or a replica on a struggling node.
+
+    ## A controller gave up on work items after its retries.
+    - alert: KyvernoControllerDroppingWork
+      expr: |
+        sum by (controller_name) (increase(kyverno_controller_drop_total{namespace="kyverno"}[15m])) > 0
+      labels:
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "Kyverno controller {{ $labels.controller_name }} dropped work items"
+        description: |
+          A Kyverno controller gave up on items after its retries: reports or generated
+          resources are now incomplete. Logs:
+          kubectl --context mdapi-prod-direct -n kyverno logs -l app.kubernetes.io/part-of=kyverno --since=1h | grep -i drop
+
+    ## Deadman for the metrics every rule above reads.
+    - alert: KyvernoMetricsMissing
+      expr: |
+        absent(up{job="kyverno-svc-metrics", namespace="kyverno"} == 1)
+      for: 15m
+      labels:
+        namespace: kyverno
+        service: kyverno-admission-controller
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "No Kyverno admission controller is being scraped"
+        description: |
+          Every other Kyverno alert reads these metrics, so they are all blind while this
+          fires. Check the ServiceMonitor kyverno-svc-metrics and the pods.

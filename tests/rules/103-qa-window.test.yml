@@ -1,0 +1,88 @@
+# QaWindowNodeUpTooLong / QaWindowProbeFailing (infra-22b4a.12).
+#
+# WHY (2026-12-10, the QA rebuild itself): the QA SKS platform is not always-on.
+# f/heal/qa_window scales the pool 0 -> 1 at 06:00 and back at 08:30 Europe/Zurich and
+# pushes two gauges. Measured on the first day: the pool stayed at 1 node for 14 h
+# because the down schedule was (deliberately) still disabled, and nothing said so.
+# The two rules cover the two silent failures: a missed scale-down (money, no incident)
+# and a job that cannot read Exoscale or scale the pool (a lost night of IAST/DAST).
+#
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/103-qa-window.yml
+evaluation_interval: 1m
+tests:
+# The designed shape: 0, up for 2.5 h, back to 0. Neither rule may fire.
+- name: normal-window-stays-quiet
+  interval: 1m
+  input_series:
+  - series: qa_window_nodes
+    values: '0x300 1x150 0x300'
+  - series: qa_window_probe_success
+    values: '1x750'
+  alert_rule_test:
+  - eval_time: 600m
+    groupname: qa-window.rules
+    alertname: QaWindowNodeUpTooLong
+    exp_alerts: []
+  - eval_time: 600m
+    groupname: qa-window.rules
+    alertname: QaWindowProbeFailing
+    exp_alerts: []
+
+# A missed scale-down: node up from t=0. Pending under 12 h, firing just after.
+- name: missed-scale-down-fires-after-12h
+  interval: 1m
+  input_series:
+  - series: qa_window_nodes
+    values: '1x800'
+  alert_rule_test:
+  - eval_time: 700m
+    groupname: qa-window.rules
+    alertname: QaWindowNodeUpTooLong
+    exp_alerts: []
+  - eval_time: 721m
+    groupname: qa-window.rules
+    alertname: QaWindowNodeUpTooLong
+    exp_alerts:
+    - exp_labels:
+        service: qa-window
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "QA SKS pool has had a node for >12h"
+        description: |
+          qa_window_nodes has been >0 for 12h. The nightly window should leave
+          the pool at 0 nodes; a missed scale-down costs ~CHF 0.20/h.
+            wmill schedule get f/heal/qa_window_down
+            python3 ~/src/qa-window/qa_window.py down
+
+# The job cannot read Exoscale / cannot scale: it pushes 0 and never recovers.
+- name: failing-probe-fires-after-30m
+  interval: 1m
+  input_series:
+  - series: qa_window_probe_success
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: qa-window.rules
+    alertname: QaWindowProbeFailing
+    exp_alerts: []
+  - eval_time: 31m
+    groupname: qa-window.rules
+    alertname: QaWindowProbeFailing
+    exp_alerts:
+    - exp_labels:
+        service: qa-window
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "f/heal/qa_window cannot read or scale the QA pool"
+        description: |
+          The QA window job reported qa_window_probe_success=0: Exoscale did
+          not answer, or the pool would not scale. Tonight's IAST/DAST run
+          will not happen.
+            kubectl -n jump exec deploy/jump-bastion -- wmill schedule get f/heal/qa_window
+            # key scope: ~/src/exoscale-qa/cmd/keycheck, item /mdapi/exoscale/qa-sks-key

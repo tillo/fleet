@@ -1,0 +1,149 @@
+## Image signatures (Kyverno P7.6, epic infra-yo6x7): every zot.mdapi.ch/mdapi/* image
+## running here was signed by a GitLab pipeline of an mdapi/* project, on its main branch.
+##
+## Since P7.5 (mdapi/ci-templates !39) every image pipeline signs keyless: GitLab OIDC ->
+## Fulcio (fulcio.mdapi.ch) -> CT log (ctlog.mdapi.ch) -> Rekor (rekor.mdapi.ch). This
+## policy checks the signature, the certificate chain, the SCT and the Rekor entry
+## against the estate's trust root, served by TUF at
+## https://tuf.mdapi.ch/targets/trusted_root.json and inlined below.
+##
+## ⚠️ The trust root is a COPY: when the TUF repository changes it (Fulcio CA rotation,
+## a new Rekor or CT key), replace it here in the same change. test_kyverno_policies.py
+## pins it to the served one.
+##
+## AUDIT ONLY, as every estate policy starts: images built before signing existed
+## (2026-12-07) report as unsigned until their next build. Enforce after 14 days with zero
+## unexplained violations, in its own MR. That MR also removes allow_failure from
+## mdapi/ci-templates sign.yml, so pipelines fail closed the day signing becomes
+## mandatory (user decision 2026-12-07).
+##
+## Scope: zot.mdapi.ch/mdapi/* only (upstream images in the pull-through cache carry
+## no signature of ours). Platform namespaces are out, as in every estate policy.
+## Tests: tests/kyverno/verify-mdapi-image-signatures/.
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: verify-mdapi-image-signatures
+  annotations:
+    policies.kyverno.io/title: mdapi images are signed by their GitLab pipeline
+    policies.kyverno.io/category: Supply chain
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Every zot.mdapi.ch/mdapi/* image carries a keyless cosign signature from a GitLab
+      main-branch pipeline of an mdapi/* project, verified against the estate trust root
+      (Fulcio CA, CT log, Rekor).
+spec:
+  validationActions: [Audit]
+  # Verify only, never rewrite: Kyverno's default mutateDigest: true turns every
+  # tag into tag@digest at admission, so Fleet sees each mdapi workload differ
+  # from git and parks its bundle on Modified (sigstore/tuf-refresh, 2026-12-07).
+  # Digest pinning stays in git, done by Renovate (user decision 2026-12-07).
+  validationConfigurations:
+    mutateDigest: false
+    verifyDigest: true
+    required: true
+  # Each policy gets its own webhook, which ignores kyverno's --webhookTimeout=3.
+  webhookConfiguration:
+    timeoutSeconds: 3
+  evaluation:
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local, longhorn-system, rook-ceph, metallb-system]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: >-
+        !object.metadata.namespace.startsWith('cattle-') &&
+        !object.metadata.namespace.startsWith('harvester-') &&
+        !object.metadata.namespace.startsWith('fleet-') &&
+        !object.metadata.namespace.startsWith('cluster-fleet-')
+  matchImageReferences:
+    - glob: "zot.mdapi.ch/mdapi/*"
+  # zot keeps its pull credential in the kyverno namespace (kyverno-mdapi/zot-pull-es.yml).
+  credentials:
+    secrets: [zot-pull]
+  attestors:
+    - name: gitlab
+      cosign:
+        trustedRoot:
+          value: |
+            {
+              "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+              "certificateAuthorities": [
+                {
+                  "subject": {
+                    "organization": "mdapi",
+                    "commonName": "MDAPI Sigstore CA"
+                  },
+                  "certChain": {
+                    "certificates": [
+                      {
+                        "rawBytes": "MIICIzCCAaqgAwIBAgIQJsupxRmGZXEnl2MAUNh5szAKBggqhkjOPQQDAzA1MQswCQYDVQQGEwJDSDEOMAwGA1UECgwFbWRhcGkxFjAUBgNVBAMMDU1EQVBJIFJvb3QgQ0EwHhcNMjYxMjA1MDkzNzUxWhcNMzExMjA1MDkzNzUxWjA5MQswCQYDVQQGEwJDSDEOMAwGA1UECgwFbWRhcGkxGjAYBgNVBAMMEU1EQVBJIFNpZ3N0b3JlIENBMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEcAj1RILVCYdgO2xYCjmBaZf7nPpJHjAEBQhQyrYmdyFqP7XgBjQ3B4EaH9LqZrG+b+wtheVQTsRR2qRC6sUljPUkd6ZH3X2wGMdyyv34qOPIuhViybIjv1bSiuYwNhyFo3sweTASBgNVHRMBAf8ECDAGAQH/AgEAMB0GA1UdDgQWBBSnZFxyO+5QFgbyxi7rmrYqog2PBzAfBgNVHSMEGDAWgBSVs3WoiNa8c6P1tbB8kyq8pBy0qjAOBgNVHQ8BAf8EBAMCAYYwEwYDVR0lBAwwCgYIKwYBBQUHAwMwCgYIKoZIzj0EAwMDZwAwZAIwXgFJW1I3Z4k1qubhNgXxQTjFdkF/JBlzTn0FcCuWOT0B0IO4SGOqhlvVufCNtLijAjA0Jjhpjpn/fkUyrU8/ngHORYlXwhaLRoAzQMtjV9CiV7MLDUqhC0q+cIy7QO0c6rs="
+                      },
+                      {
+                        "rawBytes": "MIICDDCCAZGgAwIBAgIQc7+JgwH+dvxbrq/xr/l6KjAKBggqhkjOPQQDAzA1MQswCQYDVQQGEwJDSDEOMAwGA1UECgwFbWRhcGkxFjAUBgNVBAMMDU1EQVBJIFJvb3QgQ0EwHhcNMjYwNjE5MDQ1OTAxWhcNMzYwNjE2MDQ1OTAxWjA1MQswCQYDVQQGEwJDSDEOMAwGA1UECgwFbWRhcGkxFjAUBgNVBAMMDU1EQVBJIFJvb3QgQ0EwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAR1xDazV3lhbxfV8ihouX9s7jekFCEzFGL9gTV1gOQ6n97AfwjfIjTyz13KvyQv6mdmQDacQPciOBZcaeA2vztfE83MFXeZbXnyFsMqvld2Mzsue+vEYF5I6b+68CAMMoajZjBkMBIGA1UdEwEB/wQIMAYBAf8CAQEwHQYDVR0OBBYEFJWzdaiI1rxzo/W1sHyTKrykHLSqMB8GA1UdIwQYMBaAFJWzdaiI1rxzo/W1sHyTKrykHLSqMA4GA1UdDwEB/wQEAwIBBjAKBggqhkjOPQQDAwNpADBmAjEAqnm2InKpu+JijKJjgegwgP97tqMyJtqBtQ7XiO5gLrAYBbF5ODvLmqvCfrOYDOYJAjEAt5nFrJb4nFUefDRZ4GybHOSb6GO0PpjFoF/xrwlX4t6kTjuLOZxz9CpgdjzHlriJ"
+                      }
+                    ]
+                  },
+                  "validFor": {
+                    "start": "2026-12-06T21:03:29Z"
+                  }
+                }
+              ],
+              "tlogs": [
+                {
+                  "baseUrl": "https://rekor.mdapi.ch",
+                  "hashAlgorithm": "SHA2_256",
+                  "publicKey": {
+                    "rawBytes": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEgoLEQrizgGXvVdKQFzRkP3s6JPZerqczADgHE23jfbLKVBFInzgDkC0O9ozs2givLEgLSKZCXvoLG4ibICO3Rg==",
+                    "keyDetails": "PKIX_ECDSA_P256_SHA_256",
+                    "validFor": {
+                      "start": "2026-12-06T21:03:29Z"
+                    }
+                  },
+                  "logId": {
+                    "keyId": "mvff4BMdQ0hn91sopHJHSPjbICCOf0wymGe2w2nyOcQ="
+                  },
+                  "checkpointKeyId": {
+                    "keyId": "mvff4BMdQ0hn91sopHJHSPjbICCOf0wymGe2w2nyOcQ="
+                  }
+                }
+              ],
+              "ctlogs": [
+                {
+                  "baseUrl": "https://ctlog.mdapi.ch/mdapict",
+                  "hashAlgorithm": "SHA2_256",
+                  "publicKey": {
+                    "rawBytes": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAELMjPVK542cFxwZ2V27IEFSG2aIgP8gmtx49YMyBtaY/nm8JmiWcgvO4PTrSxJbcOocNMjd2RuxjQBBc1jh1WVw==",
+                    "keyDetails": "PKIX_ECDSA_P256_SHA_256",
+                    "validFor": {
+                      "start": "2026-12-06T00:00:00Z"
+                    }
+                  },
+                  "logId": {
+                    "keyId": "XiWJKSJ3yfdUp8QWE1CGGTS2Sh4ZPV65RgPirnmdUQI="
+                  }
+                }
+              ],
+              "timestampAuthorities": []
+            }
+        keyless:
+          identities:
+            - issuer: https://gitlab.mdapi.ch
+              subjectRegExp: '^https://gitlab\.mdapi\.ch/mdapi/[a-z0-9_.-]+//\.gitlab-ci\.yml@refs/heads/main$'
+  validations:
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image, [attestors.gitlab])).all(e, e > 0)
+      message: image is not signed by a GitLab main-branch pipeline of an mdapi/* project

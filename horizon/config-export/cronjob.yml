@@ -1,0 +1,152 @@
+## Daily export of Horizon's MongoDB (infra-b2bz6.4, infra-ydify.1; postmortem action 4).
+##
+## On 2026-12-06 a deleted Fleet bundle wiped the database, and Horizon's configuration
+## lived only there. User decision 2026-12-08: mongodump of the horizon database without
+## the two event collections (events, discovery_events) -- the exact shape the 12-07 restore
+## used and verified (0 mismatches). Restore: mongorestore --gzip --archive=<file> --drop
+## into the replica set, then restart horizon-0 (~/incidents/horizon-wipe-2026-12-06/).
+## The CA keys are in CipherTrust and the vault keyset in Akeyless, never in this dump.
+##
+## Template for the other in-namespace exporters (export steering rule 1, infra-ydify.3):
+##   dump   (initContainer, the replica set's own mongo image) writes the archive to an
+##          emptyDir and checks it: gzip stream intact, dumped certificate count == live
+##          count. It never fails the pod; it records ok/failed for the next step.
+##   upload (rclone, same pin as Home Assistant's sidecar; the SHARED upload script, see
+##          tests/exporter_contract.py) copies a good archive to the bucket of this
+##          namespace's OBC over TLS, then ALWAYS pushes the outcome:
+##          horizon_config_export_last_run_success 0|1 -> BatchJobLastRunFailed;
+##          the push time -> PushgatewayGroupStale (2d, 12-batch-jobs.yml).
+## Retention: dated objects; the job deletes its own objects older than 30 days.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: horizon-config-export
+  namespace: horizon
+  labels:
+    app.kubernetes.io/name: horizon-config-export
+spec:
+  schedule: "40 2 * * *"
+  timeZone: Europe/Zurich
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: horizon-config-export
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          priorityClassName: mdapi-low
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            fsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            - name: dump
+              image: mongo:8.0@sha256:a41c17abd625b1417858c7c316906cf295f219a8d2fa19340b96be04b3233908
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -u
+                  W=${WORK:-/work}
+                  uri="mongodb://horizon-mongodb.horizon.svc.cluster.local:27017/?replicaSet=rs0"
+                  out="$W/horizon-$(date -u +%Y%m%dT%H%MZ).archive.gz"
+                  run() {
+                    # last line only: mongosh can print warnings on stdout before the result
+                    live=$(mongosh --quiet "$uri" --eval 'db.getSiblingDB("horizon").certificates.countDocuments()' | tail -1) || return 1
+                    case "$live" in ''|*[!0-9]*) echo "live count unreadable: $live"; return 1;; esac
+                    mongodump --uri "$uri" --db horizon \
+                      --excludeCollection events --excludeCollection discovery_events \
+                      --gzip --archive="$out" 2> $W/dump.log || return 1
+                    gzip -t "$out" || return 1
+                    dumped=$(grep -o 'done dumping .horizon.certificates. ([0-9]* documents)' $W/dump.log | grep -o '[0-9]*' | tail -1)
+                    echo "certificates live=$live dumped=${dumped:-none}"
+                    [ -n "$dumped" ] && [ "$dumped" -ge "$live" ]
+                  }
+                  if run; then echo ok > $W/status; echo "$out" > $W/file; basename "$out" > $W/key
+                  else echo failed > $W/status; tail -5 $W/dump.log 2>/dev/null; fi
+                  cat $W/status
+              env:
+                # the mongo image's HOME is /data/db, read-only here; mongosh needs a writable one
+                - {name: HOME, value: /tmp}
+              resources:
+                requests: {cpu: 50m, memory: 128Mi}
+                limits: {memory: 512Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: work, mountPath: /work}
+                - {name: tmp, mountPath: /tmp}
+          containers:
+            - name: upload
+              image: docker.io/rclone/rclone:latest@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -u
+                  # Shared by every in-namespace exporter (tests/exporter_contract.py keeps the copies equal).
+                  # EXPORT_JOB, EXPORT_METRIC, EXPORT_RETAIN come from env; the fetch step left
+                  # $W/status (ok|failed), $W/file and $W/key.
+                  W=${WORK:-/work}; T=${TMPDIR:-/tmp}
+                  ok=0; size=0
+                  if [ "$(cat "$W/status")" = ok ]; then
+                    f=$(cat "$W/file"); key=$(cat "$W/key")
+                    if rclone copyto --s3-no-check-bucket "$f" "rgw:${BUCKET_NAME}/$key" \
+                       && rclone delete --min-age "$EXPORT_RETAIN" "rgw:${BUCKET_NAME}/"; then
+                      ok=1; size=$(wc -c < "$f"); echo "uploaded $key ($size bytes)"
+                    fi
+                  fi
+                  m=$EXPORT_METRIC
+                  printf '# TYPE %s_last_run_success gauge\n%s_last_run_success %s\n# TYPE %s_last_run_timestamp_seconds gauge\n%s_last_run_timestamp_seconds %s\n# TYPE %s_size_bytes gauge\n%s_size_bytes %s\n' \
+                    "$m" "$m" "$ok" "$m" "$m" "$(date +%s)" "$m" "$m" "$size" > "$T/metrics"
+                  auth=$(printf 'pg-writer:%s' "$PUSHGW_WRITER_PASSWORD" | base64 | tr -d '\n')
+                  wget -q -O- --header "Authorization: Basic $auth" --post-file "$T/metrics" \
+                    "http://vmauth-pushgateway.monitoring.svc.cluster.local:8427/metrics/job/$EXPORT_JOB"
+                  echo "success=$ok"
+                  [ "$ok" = 1 ]
+              envFrom:
+                - secretRef: {name: horizon-config-export}
+                - configMapRef: {name: horizon-config-export}
+              env:
+                - {name: EXPORT_JOB, value: horizon_config_export}
+                - {name: EXPORT_METRIC, value: horizon_config_export}
+                - {name: EXPORT_RETAIN, value: 30d}
+                - {name: RCLONE_CONFIG_RGW_TYPE, value: s3}
+                - {name: RCLONE_CONFIG_RGW_PROVIDER, value: Ceph}
+                - {name: RCLONE_CONFIG_RGW_ENDPOINT, value: "https://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:443"}
+                - {name: RCLONE_CONFIG_RGW_REGION, value: us-east-1}
+                - {name: RCLONE_CONFIG_RGW_ENV_AUTH, value: "true"}
+                - {name: RCLONE_CA_CERT, value: /trust/ca-bundle.crt}
+                - {name: RCLONE_CONFIG, value: /tmp/rclone.conf}
+                - {name: HOME, value: /tmp}
+                - name: PUSHGW_WRITER_PASSWORD
+                  valueFrom: {secretKeyRef: {name: pushgw-writer, key: password}}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 256Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: work, mountPath: /work, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+                - {name: trust, mountPath: /trust, readOnly: true}
+          volumes:
+            - {name: work, emptyDir: {sizeLimit: 256Mi}}
+            - {name: tmp, emptyDir: {sizeLimit: 16Mi}}
+            - {name: trust, configMap: {name: mdapi-trust-bundle}}

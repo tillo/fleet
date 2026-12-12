@@ -1,0 +1,60 @@
+## Workload hygiene (infra-yo6x7.5, user decision 2026-12-04): every container requests
+## CPU and memory. Requests are what the scheduler places pods by; a pod without them is
+## placed as if it needed nothing, so a node fills past what it can carry. The node wedges
+## of 2026-12-02/03 were memory pressure.
+##
+## AUDIT ONLY. Measured on the day it was written: 47 of 232 workloads outside the platform
+## namespaces miss a memory request, 54 a CPU request. Init containers are not judged: they
+## run to completion before the app starts and charts rarely size them.
+## Same scope, autogen and webhook timeout as every estate policy (tests/test_kyverno_policies.py).
+## Tests: tests/kyverno/require-resource-requests/.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-resource-requests
+  annotations:
+    policies.kyverno.io/title: Containers request CPU and memory
+    policies.kyverno.io/category: Workload hygiene
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Every container sets resources.requests.cpu and resources.requests.memory.
+spec:
+  validationActions: [Audit]
+  # Each policy gets its own webhook, which ignores kyverno's --webhookTimeout=3 and
+  # defaulted to 10 s (measured 2026-12-04). Ignore still waits the full timeout.
+  webhookConfiguration:
+    timeoutSeconds: 3
+  evaluation:
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local, longhorn-system, rook-ceph, metallb-system]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: >-
+        !object.metadata.namespace.startsWith('cattle-') &&
+        !object.metadata.namespace.startsWith('harvester-') &&
+        !object.metadata.namespace.startsWith('fleet-') &&
+        !object.metadata.namespace.startsWith('cluster-fleet-')
+  variables:
+    - name: missing
+      expression: >-
+        object.spec.containers.filter(c,
+          !has(c.resources) || !has(c.resources.requests) ||
+          !('cpu' in c.resources.requests) || !('memory' in c.resources.requests)
+        ).map(c, c.name)
+  validations:
+    - expression: size(variables.missing) == 0
+      messageExpression: "'containers without a CPU or memory request: ' + variables.missing.join(', ')"

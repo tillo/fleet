@@ -1,0 +1,63 @@
+# JumpBastionMemoryNearLimit (2026-12-07): the pre-OOM warning for the seat of last
+# resort. 90% of the limit held for 15m fires; a steady 85% never does. The
+# denominator is the KSM limit series the cluster actually scrapes (cAdvisor's
+# container_spec_memory_limit_bytes is absent here).
+rule_files:
+- monitoring-rules/18b-jump-bastion-memory-near-limit.yml
+evaluation_interval: 1m
+tests:
+- name: above-90-percent-held-for-15m-fires
+  interval: 1m
+  input_series:
+  - series: container_memory_working_set_bytes{namespace="jump",pod="jump-bastion-x",container="bastion"}
+    values: '9500000000x30'
+  - series: kube_pod_container_resource_limits{namespace="jump",pod="jump-bastion-x",container="bastion",resource="memory"}
+    values: '10000000000x30'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: jump-bastion-memory.near-limit
+    alertname: JumpBastionMemoryNearLimit
+    exp_alerts: []
+  - eval_time: 20m
+    groupname: jump-bastion-memory.near-limit
+    alertname: JumpBastionMemoryNearLimit
+    exp_alerts:
+    - exp_labels:
+        namespace: jump
+        pod: jump-bastion-x
+        container: bastion
+        service: jump-bastion
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "Jump bastion jump-bastion-x above 90% of its memory limit for 15m"
+        description: |
+          The jump bastion container has held above 90% of its memory limit for
+          15 minutes. With memory.oom.group=1 set, the next large command kills
+          every process in the pod (sslh, sshd, every session), and SSH stops
+          answering until the container restarts.
+
+          Working set vs cap:
+            max by (pod) (container_memory_working_set_bytes{namespace="jump", container="bastion"})
+            max by (pod) (kube_pod_container_resource_limits{namespace="jump", container="bastion", resource="memory"})
+          Which processes hold it:
+            kubectl -n jump exec deploy/jump-bastion -c bastion -- ps -eo pid,rss,args --sort=-rss | head
+          Past kills and why:
+            kubectl -n jump get pod -l app=jump-bastion -o jsonpath='{range .items[*].status.containerStatuses[*]}{.restartCount}{" "}{.lastState.terminated.reason}{"\n"}{end}'
+
+          A working set that sits just under the cap is a sizing problem (raise
+          limits in jump/bastion.yml); one that grows without bound is a leak.
+- name: a-steady-85-percent-never-fires
+  interval: 1m
+  input_series:
+  - series: container_memory_working_set_bytes{namespace="jump",pod="jump-bastion-x",container="bastion"}
+    values: '8500000000x40'
+  - series: kube_pod_container_resource_limits{namespace="jump",pod="jump-bastion-x",container="bastion",resource="memory"}
+    values: '10000000000x40'
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: jump-bastion-memory.near-limit
+    alertname: JumpBastionMemoryNearLimit
+    exp_alerts: []

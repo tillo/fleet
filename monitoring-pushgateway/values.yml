@@ -1,0 +1,199 @@
+## prometheus-pushgateway values
+##
+## Receives metrics pushed by short-lived jobs (Windmill scripts, GitLab CI
+## tasks, cron jobs) and exposes them for the rancher-monitoring Prometheus
+## to scrape. Lives in `monitoring` ns alongside other supplemental
+## observability bits.
+
+fullnameOverride: pushgateway
+
+## Neither Pushgateway nor the write-auth sidecar talks to the Kubernetes API and the
+## SA has no RBAC binding, so the pod gets no token (infra-p6q07.6). The chart sets the
+## same field on the ServiceAccount and the pod.
+automountServiceAccountToken: false
+
+resources:
+  requests:
+    cpu: 5m
+    memory: 16Mi
+  limits:
+    ## Working set grows ~4Mi/day from pushed-series accumulation; 64Mi
+    ## was a ~10-day OOM fuse (exit-137 rolls 07-28, 08-16). Persistence
+    ## makes the restart itself harmless, but each OOM still fails the
+    ## scheduled pushes in flight for ~1h. 128Mi stretches the fuse well
+    ## past the pod's natural roll cadence (chart bumps). 2026-08-18,
+    ## user-approved.
+    memory: 128Mi
+
+## Persist pushed metrics across pod restarts (small PVC).
+## Without this, every pod restart loses all currently-stored values.
+## Backup class `none` (ephemeral metric staging), declared at definition time
+## via the chart's top-level persistentVolumeLabels (PVC template only). `none`
+## is MEMBERSHIP of the `nobackup` group; the set matches what
+## f/heal/backup_label_enforcer derives, so it patches nothing.
+persistentVolumeLabels:
+  mdapi.ch/backup-class: none
+  recurring-job.longhorn.io/source: enabled
+  recurring-job-group.longhorn.io/nobackup: enabled
+persistentVolume:
+  enabled: true
+  storageClass: longhorn
+  size: 1Gi
+  accessModes:
+    - ReadWriteOnce
+
+## The chart mounts the PVC at /data but does NOT pass the persistence
+## flag by itself — without it pushgateway stays purely in-memory and the
+## volume is dead weight. Found 2026-07-30 (user-approved fix): the five
+## pod generations of 07-28/29 each wiped every pushed metric, causing an
+## alert cascade + dead-series false positives (FleetBundlesNotReady,
+## NamespaceWithCriticalCves flapping "resolved").
+## The interval bounds the loss window on a hard kill (OOM, node death, Longhorn EIO on the
+## final flush) to one flush. 1m since 2026-12-04 (infra-r9mzd.111 / o2 infra-jv96o): the 6
+## PushgatewayRestartRevertedPushes episodes of 11-20..12-02 lost pushes made 1-4.5 min after
+## the last 5m flush; backtest: 1m saves all of 12-02 + 11-27 12:08, the rest shrink to the
+## pod's final minute. Cost: one ~1.4 MB file write per minute on a 1Gi Longhorn PVC.
+##
+## --web.listen-address: LOOPBACK ONLY since infra-o4i3m.5.2 step 4 (2026-11-30). The
+## write-auth sidecar below owns :9091 (the Service port, the probes, the scrape) and is
+## the only way in, so no pod can reach Pushgateway around it.
+extraArgs:
+  - --persistence.file=/data/pushgateway.data
+  - --persistence.interval=1m
+  - --web.listen-address=127.0.0.1:9092
+
+## WRITES NEED THE pg-writer LOGIN; reads stay anonymous (infra-o4i3m.5.2 step 4,
+## 2026-11-30; tests/test_pushgateway_writes_require_the_writer_login.py).
+## Writers already push through the vmauth-pushgateway front (monitoring-vm/
+## vmauth-pushgateway.yml), which forwards their Authorization header here unchanged.
+## Not Pushgateway's own web.config: that gates EVERY path, so the scrape, the chart's
+## HTTP probes and every /api/v1/metrics reader would need the login too.
+## -httpInternalListenAddr keeps vmauth's own /metrics and /-/healthy off :9091, where
+## they would otherwise shadow Pushgateway's and the scrape would lose every pushed series.
+## Password: the front's Secret vmauth-pg-writer, so one Akeyless rotation reaches both;
+## Reloader restarts the pod when it changes (deploymentAnnotations).
+## Rollback: revert this change; Pushgateway returns to :9091 with no auth.
+extraContainers:
+  - name: write-auth
+    ## Same version the operator runs for the front; Docker Hub, as vmauth-pushgateway.yml explains.
+    image: victoriametrics/vmauth:v1.158.0@sha256:40858d99ad669061db5ef48863f78d13e02edce45c53dcad0e4101ca8a7b3661
+    imagePullPolicy: IfNotPresent
+    args:
+      - -auth.config=/etc/vmauth/auth.yml
+      - -httpListenAddr=:9091
+      - -httpInternalListenAddr=127.0.0.1:8426
+    env:
+      - name: PG_WRITER_PASSWORD
+        valueFrom: {secretKeyRef: {name: vmauth-pg-writer, key: password}}
+    resources:
+      requests:
+        cpu: 5m
+        memory: 16Mi
+      limits:
+        memory: 64Mi
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+    volumeMounts:
+      - name: write-auth
+        mountPath: /etc/vmauth
+        readOnly: true
+
+extraVolumes:
+  - name: write-auth
+    configMap:
+      name: pushgateway-write-auth
+
+## vmauth matches src_paths as anchored regexes. Every path not listed here is refused,
+## which is how /api/v1/admin/wipe stays closed too.
+extraManifests:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: pushgateway-write-auth
+    data:
+      ## "/?": vmauth hands the UI root over as an EMPTY path, so a bare "/" never matches.
+      auth.yml: |
+        unauthorized_user:
+          url_map:
+            - &reads
+              src_paths: ["/?", "/status", "/static/.+", "/metrics", "/api/v1/metrics", "/api/v1/status", "/-/healthy", "/-/ready"]
+              url_prefix: "http://127.0.0.1:9092"
+        users:
+          - username: pg-writer
+            password: "%{PG_WRITER_PASSWORD}"
+            url_map:
+              - src_paths: ["/metrics/job/.+"]
+                url_prefix: "http://127.0.0.1:9092"
+              - *reads
+
+## `kubectl exec deploy/pushgateway` must land in Pushgateway, not in the sidecar the chart
+## lists first (~/bin/backup-readiness-report.py wgets 127.0.0.1:9091/metrics in there).
+podAnnotations:
+  kubectl.kubernetes.io/default-container: pushgateway
+deploymentAnnotations:
+  secret.reloader.stakater.com/reload: vmauth-pg-writer
+
+## Tell rancher-monitoring's Prometheus to scrape us.
+serviceMonitor:
+  enabled: true
+  ## Default selector ({}) on the Prometheus CRD picks any SM. No release
+  ## label needed.
+  ##
+  ## Drop pod-identity target labels from everything scraped off the
+  ## pushgateway. Pushed series describe their SOURCE (bpi_r4, storage
+  ## probes, batch jobs), not the pushgateway pod that happens to relay
+  ## them — but the scrape attaches pod/container/endpoint, so every pod
+  ## replacement (chart bump, OOM, node move) turned each pushed series
+  ## into a "new" series and increase()/changes() counted its first value
+  ## as a delta-from-0. 2026-08-03 03:28Z: a Renovate chart-bump roll
+  ## fired six false BpiR4 alerts (crash/WAN-drop/PPPoE) that way; the
+  ## 07-28/29 OOM rolls did the same. instance/job already come from the
+  ## push (honorLabels), so after this drop series identity is fully
+  ## pod-independent. Applies to pushgateway self-metrics too (single
+  ## replica; the service label still identifies it).
+  metricRelabelings:
+    - action: labeldrop
+      regex: "pod|container|endpoint"
+
+## Expose Pushgateway to off-cluster pushers (BPI-R4 router, future devices)
+## via an internal-only ingress. Hostname is LAN-resolved via BPI-R4 dnsmasq
+## (list address '/pushgateway.mdapi.ch/192.168.1.191') so it never leaves
+## the home network. Source range whitelist enforces that at the ingress:
+## the home LAN (the router pushes from 192.168.1.254) and LAN IPv6 clients
+## via NAT64 (192.168.164.3; .2 is the WAN IPv6 pool, so never
+## 192.168.0.0/16). Deliberately NO pod range: in-cluster pushers and readers
+## use the Service (pushgateway.monitoring.svc.cluster.local:9091), and the
+## scrape goes to the Service too. 2026-10-30 (infra-oayy): the URL is NOT
+## blackbox-probed any more — an in-cluster probe can only ever see this
+## allowlist's 403, and `http_any_redirect` counted that as success. Probe the
+## Service's /-/healthy instead if availability cover is wanted.
+##
+## WRITES DO NOT LAND HERE any more (infra-o4i3m.5.2.1, 2026-11-22): a second
+## Ingress on this same host, `monitoring-vm/vmauth-pushgateway.yml` ->
+## `pushgateway-write`, takes `/metrics/job` to the authenticated vmauth front.
+## This one keeps `/` (LAN reads such as GET /api/v1/metrics) and remains the
+## ONLY cert-manager owner of the TLS Secret, which the write Ingress mounts.
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/whitelist-source-range: "192.168.1.0/24,192.168.164.3/32"
+    nginx.ingress.kubernetes.io/proxy-body-size: "10m"
+  hosts:
+    - pushgateway.mdapi.ch
+  path: /
+  pathType: Prefix
+  tls:
+    - hosts:
+        - pushgateway.mdapi.ch
+      secretName: pushgateway-mdapi-ch-tls
+
+## NetworkPolicy is intentionally NOT set. The chart's template renders
+## a NetworkPolicy whenever `.Values.networkPolicy` is truthy in Go-template
+## terms — i.e., a non-empty dict. The chart's default is `{}` which is
+## falsy, so leaving the key absent here lets the chart skip NP rendering.
+## Setting `networkPolicy.enabled: false` would actually ENABLE the
+## template (dict has one key → truthy) and then fail because neither
+## `allowAll` nor `customSelectors` is set. Counter-intuitive, hence this note.

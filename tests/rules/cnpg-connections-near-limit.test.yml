@@ -1,0 +1,76 @@
+# CnpgConnectionsNearLimit (infra-m08j4.6): openfga-pg ran at up to 96 % of
+# max_connections (50) and spent ~10 h of 7 days above 90 %; at 100 % Postgres
+# refuses new connections and OpenFGA authz checks fail. Only the PRIMARY counts:
+# a standby's backends are read-only sessions and its max_connections mirrors the
+# primary's. The 30 min hold keeps a rolling restart (three app pods for a minute)
+# quiet.
+rule_files:
+- monitoring-rules/52c-cnpg-connections.yml
+evaluation_interval: 1m
+tests:
+- name: primary-above-90-percent-for-30m-warns
+  interval: 1m
+  input_series:
+  - series: cnpg_backends_total{namespace="openfga",pod="openfga-pg-2",usename="openfga",state="idle"}
+    values: '40x10 47x40'
+  - series: cnpg_backends_total{namespace="openfga",pod="openfga-pg-2",usename="postgres",state="active"}
+    values: '1x50'
+  - series: cnpg_pg_settings_setting{namespace="openfga",pod="openfga-pg-2",name="max_connections"}
+    values: '50x50'
+  - series: cnpg_pg_replication_in_recovery{namespace="openfga",pod="openfga-pg-2"}
+    values: '0x50'
+  - series: cnpg_collector_up{namespace="openfga",pod="openfga-pg-2",cluster="openfga-pg"}
+    values: '1x50'
+  alert_rule_test:
+  - eval_time: 35m
+    groupname: cnpg-connections.saturation
+    alertname: CnpgConnectionsNearLimit
+    exp_alerts: []
+  - eval_time: 45m
+    groupname: cnpg-connections.saturation
+    alertname: CnpgConnectionsNearLimit
+    exp_alerts:
+    - exp_labels:
+        namespace: openfga
+        pod: openfga-pg-2
+        cluster: openfga-pg
+        service: openfga-pg
+        severity: warning
+        component: Storage
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "CNPG openfga/openfga-pg: the primary uses 96% of max_connections"
+        description: "The primary openfga/openfga-pg-2 holds 96% of max_connections. At 100% Postgres\nrefuses new connections with \"too many clients already\", and the application fails\nwhatever it was doing. See who holds them:\n  kubectl -n openfga exec openfga-pg-2 -c postgres -- psql -c \"select usename, application_name, state, count(*) from pg_stat_activity group by 1,2,3 order by 4 desc\"\nFix the side that grew: cap the application's connection pool below the limit\n(per replica, counting a rollout's extra pod), or raise max_connections in the\nCluster's postgresql.parameters (a restart, done by CNPG with a switchover).\n"
+- name: a-busy-standby-is-not-the-limit
+  interval: 1m
+  input_series:
+  - series: cnpg_backends_total{namespace="openfga",pod="openfga-pg-1",usename="openfga",state="idle"}
+    values: '48x50'
+  - series: cnpg_pg_settings_setting{namespace="openfga",pod="openfga-pg-1",name="max_connections"}
+    values: '50x50'
+  - series: cnpg_pg_replication_in_recovery{namespace="openfga",pod="openfga-pg-1"}
+    values: '1x50'
+  - series: cnpg_collector_up{namespace="openfga",pod="openfga-pg-1",cluster="openfga-pg"}
+    values: '1x50'
+  alert_rule_test:
+  - eval_time: 45m
+    groupname: cnpg-connections.saturation
+    alertname: CnpgConnectionsNearLimit
+    exp_alerts: []
+- name: a-short-burst-stays-quiet
+  interval: 1m
+  input_series:
+  - series: cnpg_backends_total{namespace="openfga",pod="openfga-pg-2",usename="openfga",state="idle"}
+    values: '30x10 48x20 30x20'
+  - series: cnpg_pg_settings_setting{namespace="openfga",pod="openfga-pg-2",name="max_connections"}
+    values: '50x50'
+  - series: cnpg_pg_replication_in_recovery{namespace="openfga",pod="openfga-pg-2"}
+    values: '0x50'
+  - series: cnpg_collector_up{namespace="openfga",pod="openfga-pg-2",cluster="openfga-pg"}
+    values: '1x50'
+  alert_rule_test:
+  - eval_time: 45m
+    groupname: cnpg-connections.saturation
+    alertname: CnpgConnectionsNearLimit
+    exp_alerts: []

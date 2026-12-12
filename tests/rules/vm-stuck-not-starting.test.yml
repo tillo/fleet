@@ -1,0 +1,90 @@
+# VmStuckNotStarting (infra-avlng): a VM asked to run that has not reached Running in 30m.
+# Shapes are taken from the 2026-11-29 outage (ciphertrust/cm and rancher-mgmt-1, 146 min
+# in "starting" after quo rebooted) and from the longest NORMAL recovery in the 30 days
+# before it (26 min). Generated from the rule so the annotations match byte-for-byte.
+rule_files:
+- monitoring-rules/60-harvester-vm-cdi.yml
+evaluation_interval: 1m
+tests:
+- name: stuck-ciphertrust-vm-pages-across-a-crashloop-flip
+  interval: 1m
+  input_series:
+  - series: kubevirt_vm_info{namespace="ciphertrust",name="cm",status="running",status_group="running"}
+    values: 1x9 _x60
+  - series: kubevirt_vm_info{namespace="ciphertrust",name="cm",status="starting",status_group="starting"}
+    values: _x9 1x14 _x3 1x42
+  - series: kubevirt_vm_info{namespace="ciphertrust",name="cm",status="crashloopbackoff",status_group="error"}
+    values: _x24 1x2 _x43
+  alert_rule_test:
+  - eval_time: 38m
+    groupname: app-kubevirt.vm-availability
+    alertname: VmStuckNotStarting
+    exp_alerts: []
+  - eval_time: 42m
+    groupname: app-kubevirt.vm-availability
+    alertname: VmStuckNotStarting
+    exp_alerts:
+    - exp_labels:
+        service: kubevirt
+        severity: critical
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+        namespace: ciphertrust
+        name: cm
+      exp_annotations:
+        summary: VM ciphertrust/cm has not reached Running for 30 minutes
+        description: "ciphertrust/cm has been in status_group\n\"starting\" or \"error\" for 30 minutes. Normal recovery after a node event\ntakes under 26 minutes here; this one is stuck.\n\nCheck: kubectl --context mdapi-prod-direct -n ciphertrust get vm,vmi,pods -o wide\n       kubectl --context mdapi-prod-direct -n ciphertrust get events --sort-by=.lastTimestamp | tail\n\nKnown cause — FailedMapVolume \"mount system call failed: No such file or\ndirectory\" after a node reboot: kubelet kept a stale device node in\n/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/staging/<vol>/<vol>\nwhose major/minor no longer matches /dev/longhorn/<vol>. From a pod with\nprivileged: true and hostPID on that node:\n  nsenter -t 1 -m -- umount <staging>/<vol>/<vol>; rm -f <staging>/<vol>/<vol>\nthen delete the virt-launcher pod. `kubectl debug node/` is NOT privileged\nand cannot do it. Memory: stale_csi_staging_after_node_reboot.\n"
+- name: stuck-rancher-mgmt-vm-pages-where-the-old-rule-was-blind
+  interval: 1m
+  input_series:
+  - series: kubevirt_vm_info{namespace="rancher-mgmt",name="rancher-mgmt-1",status="starting",status_group="starting"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 29m
+    groupname: app-kubevirt.vm-availability
+    alertname: VmStuckNotStarting
+    exp_alerts: []
+  - eval_time: 31m
+    groupname: app-kubevirt.vm-availability
+    alertname: VmStuckNotStarting
+    exp_alerts:
+    - exp_labels:
+        service: kubevirt
+        severity: critical
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+        namespace: rancher-mgmt
+        name: rancher-mgmt-1
+      exp_annotations:
+        summary: VM rancher-mgmt/rancher-mgmt-1 has not reached Running for 30 minutes
+        description: "rancher-mgmt/rancher-mgmt-1 has been in status_group\n\"starting\" or \"error\" for 30 minutes. Normal recovery after a node event\ntakes under 26 minutes here; this one is stuck.\n\nCheck: kubectl --context mdapi-prod-direct -n rancher-mgmt get vm,vmi,pods -o wide\n       kubectl --context mdapi-prod-direct -n rancher-mgmt get events --sort-by=.lastTimestamp | tail\n\nKnown cause — FailedMapVolume \"mount system call failed: No such file or\ndirectory\" after a node reboot: kubelet kept a stale device node in\n/var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/staging/<vol>/<vol>\nwhose major/minor no longer matches /dev/longhorn/<vol>. From a pod with\nprivileged: true and hostPID on that node:\n  nsenter -t 1 -m -- umount <staging>/<vol>/<vol>; rm -f <staging>/<vol>/<vol>\nthen delete the virt-launcher pod. `kubectl debug node/` is NOT privileged\nand cannot do it. Memory: stale_csi_staging_after_node_reboot.\n"
+- name: a-26-minute-recovery-after-a-node-event-stays-quiet
+  interval: 1m
+  input_series:
+  - series: kubevirt_vm_info{namespace="honeypot",name="trapeye-vm-lan-v2",status="errorunschedulable",status_group="error"}
+    values: 1x12 _x30
+  - series: kubevirt_vm_info{namespace="honeypot",name="trapeye-vm-lan-v2",status="starting",status_group="starting"}
+    values: _x12 1x13 _x17
+  - series: kubevirt_vm_info{namespace="honeypot",name="trapeye-vm-lan-v2",status="running",status_group="running"}
+    values: _x26 1x16
+  alert_rule_test:
+  - eval_time: 26m
+    groupname: app-kubevirt.vm-availability
+    alertname: VmStuckNotStarting
+    exp_alerts: []
+  - eval_time: 40m
+    groupname: app-kubevirt.vm-availability
+    alertname: VmStuckNotStarting
+    exp_alerts: []
+- name: a-deliberately-stopped-vm-is-not-stuck
+  interval: 1m
+  input_series:
+  - series: kubevirt_vm_info{namespace="ctf",name="kali",status="stopped",status_group="non_running"}
+    values: 1x60
+  alert_rule_test:
+  - eval_time: 50m
+    groupname: app-kubevirt.vm-availability
+    alertname: VmStuckNotStarting
+    exp_alerts: []

@@ -1,0 +1,83 @@
+# PROXY-protocol nginx for the cutover rehearsal (bead infra-qwet.5, option 1).
+#
+# Option 1: Envoy Gateway holds the edge and is the ONLY client of ingress-nginx,
+# always speaking PROXY v2, so nginx can run `use-proxy-protocol: true` GLOBALLY
+# (ingress-nginx v1.14.5 has no per-listener switch) and keep the real client
+# address for its WAF, whitelist-source-range and logs while hosts migrate.
+#
+# The production controller cannot be flipped to test that, so this is a
+# second, isolated controller with the SAME controller version and image:
+# - own IngressClass `eg-pp-nginx` (watches only that class; never the
+#   production `nginx` Ingresses), no admission webhook, ClusterIP Service;
+# - lives in eg-poc, reached only by Envoy (eg-poc/pp-rehearsal.yml).
+# Delete the bundle when the rehearsal is done.
+defaultNamespace: eg-poc
+dependsOn:
+  - name: mdapi-prod-eg-poc
+helm:
+  maxHistory: 25
+  releaseName: eg-pp-nginx
+  repo: https://kubernetes.github.io/ingress-nginx
+  chart: ingress-nginx
+  version: 4.15.1
+  values:
+    controller:
+      ## the production image (rke2-ingress-nginx), not upstream's
+      image:
+        registry: docker.io
+        image: rancher/nginx-ingress-controller
+        tag: v1.14.5-hardened2
+        digest: ""
+      ingressClassResource:
+        name: eg-pp-nginx
+        controllerValue: k8s.io/eg-pp-nginx
+        enabled: true
+        default: false
+      ingressClass: eg-pp-nginx
+      watchIngressWithoutClass: false
+      ## Least privilege: watch ONLY eg-poc. Unscoped, the chart's ClusterRole
+      ## lists/watches Secrets in every namespace — fine for a production edge,
+      ## not for a rehearsal controller.
+      scope:
+        enabled: true
+        namespace: eg-poc
+      admissionWebhooks:
+        enabled: false
+      kind: Deployment
+      replicaCount: 1
+      service:
+        type: ClusterIP
+      ## THE setting under test: every :80/:443 listener requires PROXY.
+      ## use-forwarded-headers stays false like production (infra-az8.40):
+      ## the address comes from PROXY, never from a client header.
+      config:
+        use-proxy-protocol: "true"
+        use-forwarded-headers: "false"
+        proxy-real-ip-cidr: "10.52.0.0/16"
+        log-format-escape-json: "true"
+        log-format-upstream: '{"remote_addr":"$remote_addr","proxy_protocol_addr":"$proxy_protocol_addr","host":"$host","status":"$status","xff":"$http_x_forwarded_for"}'
+      metrics:
+        enabled: false
+      resources:
+        requests:
+          cpu: 20m
+          memory: 128Mi
+        limits:
+          memory: 512Mi
+      podSecurityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 101
+        capabilities:
+          drop: [ALL]
+          add: [NET_BIND_SERVICE]
+    defaultBackend:
+      enabled: false
+    ## ...and with rbac.scope the chart renders NO ClusterRole at all: every
+    ## permission is a namespaced Role in eg-poc. IngressClass is cluster-scoped,
+    ## so its read-only ClusterRole lives in eg-poc/pp-rehearsal.yml.
+    rbac:
+      scope: true

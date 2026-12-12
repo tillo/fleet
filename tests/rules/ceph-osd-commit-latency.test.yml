@@ -1,0 +1,51 @@
+# CephOSDCommitLatencyHigh (infra-r9mzd.170): per-OSD BlueStore commit latency > 50 ms for 30 min names the slow drive itself.
+rule_files:
+- monitoring-rules/30b-ceph-osd-device-latency.yml
+evaluation_interval: 1m
+tests:
+- name: a-slow-drive-fires-after-30m-a-healthy-one-and-a-short-burst-do-not
+  interval: 1m
+  input_series:
+  - series: ceph_bluestore_txc_commit_lat_count{ceph_daemon="osd.10",instance="a"}
+    values: 0+100x60
+  - series: ceph_bluestore_txc_commit_lat_sum{ceph_daemon="osd.10",instance="a"}
+    values: 0+20x60
+  - series: ceph_bluestore_txc_commit_lat_count{ceph_daemon="osd.8",instance="a"}
+    values: 0+100x60
+  - series: ceph_bluestore_txc_commit_lat_sum{ceph_daemon="osd.8",instance="a"}
+    values: 0+0.1x60
+  - series: ceph_bluestore_txc_commit_lat_count{ceph_daemon="osd.15",instance="a"}
+    values: 0+100x60
+  - series: ceph_bluestore_txc_commit_lat_sum{ceph_daemon="osd.15",instance="a"}
+    values: 0+0.1x10 1+20x10 201+0.1x40
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-ceph-osd-device-latency
+    alertname: CephOSDCommitLatencyHigh
+    exp_alerts: []
+  - eval_time: 40m
+    groupname: app-ceph-osd-device-latency
+    alertname: CephOSDCommitLatencyHigh
+    exp_alerts:
+    - exp_labels:
+        ceph_daemon: osd.10
+        service: ceph
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: Ceph osd.10 commits writes in 200ms (30 min)
+        description: 'BlueStore on osd.10 has taken more than 50 ms per transaction commit for
+
+          30 minutes (healthy OSDs here: about 1 ms, quarto''s direct SATA ~4-11 ms). This drive is the
+
+          cause: every PG with it as a replica waits on it, so the OTHER OSDs'' op_w latency and the
+
+          RBD clients look slow too. Do not chase their latency.
+
+          Find the drive: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd metadata 10
+
+          Options: DB on fio (infra-r9mzd.170 pilot), or take the OSD out once the target host has room.
+
+          '

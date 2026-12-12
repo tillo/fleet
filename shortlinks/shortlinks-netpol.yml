@@ -1,0 +1,74 @@
+## Who may talk to the shortener.
+##
+## Source list, same as every app namespace: the ingress controller (namespace
+## kube-system) and the node network, from which kubelet's probes arrive. Nothing
+## else in the cluster needs to reach either pod.
+##
+## Egress is left unrestricted on purpose: these pods need DNS and Postgres, and a
+## half-written egress policy on a namespace with no cluster-wide deny floor is a
+## false sense of coverage.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shlink-only-from-ingress
+  namespace: shortlinks
+spec:
+  podSelector:
+    matchLabels:
+      app: shlink
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 192.168.1.0/24
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: shlink-web-only-from-ingress
+  namespace: shortlinks
+spec:
+  podSelector:
+    matchLabels:
+      app: shlink-web
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 192.168.1.0/24
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+## Ingress fence for the database (tests/test_every_database_has_an_ingress_fence.py).
+##
+## LEARN MODE: logs every new inbound connection to shortlinks-pg and blocks
+## NOTHING. Analyse with /netpol-learn-analyse shortlinks after a week or two, then
+## replace this file with a hand-written enforce policy (model:
+## windmill/cnpg/windmill-pg-netpol-enforce.yml).
+##
+## ⛔ MUST NOT BLOCK ANYTHING. Keep the shape Log then Allow: Calico's Log does not
+## terminate, and without the trailing Allow the selected instances default-deny
+## every inbound connection, replication included.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: learn.shortlinks-pg
+  namespace: shortlinks
+spec:
+  order: 500
+  selector: cnpg.io/cluster == "shortlinks-pg"
+  types:
+    - Ingress
+  ingress:
+    - action: Log
+    - action: Allow

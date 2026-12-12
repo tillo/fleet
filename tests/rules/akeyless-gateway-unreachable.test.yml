@@ -1,0 +1,86 @@
+# AkeylessGatewayUnreachable (o2 row infra-dg51s, hand bead under infra-r9mzd).
+#
+# WHY (measured 2026-12-01 over 30 d of externalsecret_provider_api_calls_count)
+# The Akeyless gateway (KubeVirt VM ciphertrust/cm behind cm.mdapi.ch/akeyless-api) hung
+# for 7 h on 2026-11-30 (13:30 -> 20:40Z) while the VM still read Running and its
+# virt-launcher pod Ready: every ESO Auth call timed out. No alert named it. It surfaced
+# only as ~300 per-secret ExternalSecretNotReady warnings and ~100
+# FleetBundlesNotReadySustained warnings, and it was fixed only by a manual VM restart.
+# Akeyless Auth error ratio > 0.9 over 10 m, held 20 m, fires on exactly the four real
+# outages in 30 d (11-21 60 min, 11-29 40 + 145 min, 11-30 425 min) and on none of the
+# eight <= 15 min blips (ESO restarts, single failed refreshes).
+#
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/28-akeyless-gateway.yml
+evaluation_interval: 1m
+tests:
+# The 11-30 shape: every Auth call fails from t=0 on. Must page within ~30 min.
+- name: sustained-auth-failure-pages
+  interval: 1m
+  input_series:
+  - series: externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager",call="Auth",status="success"}
+    values: '1000x60'
+  - series: externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager",call="Auth",status="error"}
+    values: '0+5x60'
+  # reads still answered for a client holding a cached token must not dilute the Auth ratio
+  - series: externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager",call="DescribeItem",status="success"}
+    values: '0+5x60'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: app-akeyless-gateway.reachability
+    alertname: AkeylessGatewayUnreachable
+    exp_alerts: []
+  - eval_time: 35m
+    groupname: app-akeyless-gateway.reachability
+    alertname: AkeylessGatewayUnreachable
+    exp_alerts:
+    - exp_labels:
+        service: akeyless-gateway
+        namespace: ciphertrust
+        severity: critical
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: 'Akeyless gateway unreachable: 100% of ESO Auth calls fail'
+        description: "More than 90% of External Secrets Operator Auth calls to the Akeyless gateway\n(cm.mdapi.ch/akeyless-api) have failed for 20 min. No secret can be read or\nrotated; expect ExternalSecretNotReady and FleetBundlesNotReadySustained\nwarnings on most bundles as a CONSEQUENCE — fix this first.\n\n1. Is the guest answering at all? (VMI Running/Ready does NOT prove it:\n   on 2026-11-30 it hung 7 h while both read healthy)\n     curl -sS -m 10 -o /dev/null -w '%{http_code} %{time_total}\\n' https://cm.mdapi.ch/akeyless-api/\n     kubectl --context mdapi-prod-direct -n ciphertrust get vm,vmi cm\n2. ESO's own error text names the layer (timeout = guest hung, 503 = app stack\n   not up after a boot, 401 = auth method):\n     kubectl --context mdapi-prod-direct -n external-secrets logs deploy/external-secrets --since=15m | grep -m3 'v2/auth'\n3. A hung guest recovers with a graceful restart; afterwards the CM app stack may\n   need >1 h or an unseal (memory akeyless_cm_gateway_topology_and_reboot_unseal_caveat):\n     echo '{}' | kubectl --context mdapi-prod-direct replace --raw \\\n       /apis/subresources.kubevirt.io/v1/namespaces/ciphertrust/virtualmachines/cm/restart -f -\n"
+# A 15-min blip (the longest non-outage episode in 30 d) must NOT page.
+- name: fifteen-minute-blip-is-not-an-outage
+  interval: 1m
+  input_series:
+  - series: externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager",call="Auth",status="success"}
+    values: '0+5x20 100x15 100+5x40'
+  - series: externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager",call="Auth",status="error"}
+    values: '0x20 0+5x15 75x40'
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-akeyless-gateway.reachability
+    alertname: AkeylessGatewayUnreachable
+    exp_alerts: []
+# Partial failure (one in two calls fails) is degraded, not unreachable: no page.
+- name: partial-failure-does-not-page
+  interval: 1m
+  input_series:
+  - series: externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager",call="Auth",status="success"}
+    values: '0+5x60'
+  - series: externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager",call="Auth",status="error"}
+    values: '0+5x60'
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-akeyless-gateway.reachability
+    alertname: AkeylessGatewayUnreachable
+    exp_alerts: []
+# Another provider failing (OpenBao Login) is not an Akeyless outage.
+- name: other-provider-errors-do-not-page
+  interval: 1m
+  input_series:
+  - series: externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager",call="Auth",status="success"}
+    values: '0+5x60'
+  - series: externalsecret_provider_api_calls_count{provider="HashiCorp/Vault",call="Login",status="error"}
+    values: '0+50x60'
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-akeyless-gateway.reachability
+    alertname: AkeylessGatewayUnreachable
+    exp_alerts: []

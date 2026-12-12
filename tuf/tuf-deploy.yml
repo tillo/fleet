@@ -1,0 +1,78 @@
+## Il servizio: busybox httpd sulla PVC, seminata dal ConfigMap di base al primo
+## avvio e aggiornata poi dal job di refresh.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tuf-repo
+  namespace: sigstore
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ceph-filesystem
+  resources:
+    requests:
+      storage: 64Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tuf
+  namespace: sigstore
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: tuf}
+  template:
+    metadata:
+      labels: {app: tuf}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: [{name: zot-pull}]
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+        # CephFS mounts its root as root: the non-root containers need the group.
+        fsGroup: 65532
+      initContainers:
+        # Seed the volume from the committed baseline once; the refresher owns it after.
+        - name: seed
+          image: zot.mdapi.ch/library/busybox:1.38@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "set -e; mkdir -p /srv/tuf/metadata /srv/tuf/targets; [ -f /srv/tuf/metadata/root.json ] && exit 0; cp /baseline/root.json /baseline/targets.json /baseline/snapshot.json /baseline/timestamp.json /srv/tuf/metadata/; cp /baseline/fulcio.crt.pem /baseline/rekor.pub /baseline/trusted_root.json /srv/tuf/targets/"]
+          volumeMounts:
+            - {name: repo, mountPath: /srv/tuf}
+            - {name: baseline, mountPath: /baseline, readOnly: true}
+          securityContext: &restricted
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            capabilities: {drop: ["ALL"]}
+      containers:
+        - name: server
+          image: zot.mdapi.ch/library/busybox:1.38@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
+          imagePullPolicy: IfNotPresent
+          command: ["httpd", "-f", "-p", "8080", "-h", "/srv/tuf"]
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            tcpSocket: {port: http}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 64Mi}
+          securityContext: *restricted
+          volumeMounts:
+            - {name: repo, mountPath: /srv/tuf}
+      volumes:
+        - name: repo
+          persistentVolumeClaim: {claimName: tuf-repo}
+        - name: baseline
+          configMap: {name: tuf-baseline}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tuf
+  namespace: sigstore
+  labels: {app: tuf}
+spec:
+  selector: {app: tuf}
+  ports:
+    - {name: http, port: 80, targetPort: http}

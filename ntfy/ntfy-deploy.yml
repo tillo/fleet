@@ -1,0 +1,101 @@
+## ntfy server. One replica and Recreate on purpose: the auth database and the
+## message cache are SQLite files in emptyDirs, and two writers would corrupt
+## them. A restart costs at most the 12 h message cache (the phone shows missed
+## pages as unread when it reconnects, but the cache is transient by design).
+##
+## The image runs as root (it has no USER and installs to /usr/bin); with ALL
+## capabilities dropped it can still write its mounted dirs and bind :8080.
+## Baseline PSA, not restricted, is the honest level for that.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ntfy
+  namespace: ntfy
+  labels:
+    app: ntfy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ntfy
+  template:
+    metadata:
+      labels:
+        app: ntfy
+    spec:
+      automountServiceAccountToken: false
+      priorityClassName: mdapi-critical
+      imagePullSecrets:
+      - name: zot-pull
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: ntfy
+        ## Pinned by digest; Renovate proposes bumps (MR-only for a pager).
+        image: zot.mdapi.ch/binwiederhier/ntfy:v2.38.4@sha256:921f9adcb8687d2e72904519b572f7dafdcba51fc37984d0df5466c88ec15559
+        imagePullPolicy: IfNotPresent
+        ## The image's entrypoint is bare `ntfy`; without the subcommand it
+        ## prints help and exits. `serve` reads /etc/ntfy/server.yml by default.
+        args: ["serve"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        env:
+        - name: TZ
+          value: Europe/Zurich
+        - name: NTFY_AUTH_USERS
+          valueFrom:
+            secretKeyRef:
+              name: ntfy-auth
+              key: NTFY_AUTH_USERS
+        - name: NTFY_AUTH_ACCESS
+          valueFrom:
+            secretKeyRef:
+              name: ntfy-auth
+              key: NTFY_AUTH_ACCESS
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /v1/health
+            port: http
+          initialDelaySeconds: 5
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 4
+        readinessProbe:
+          httpGet:
+            path: /v1/health
+            port: http
+          initialDelaySeconds: 3
+          periodSeconds: 15
+          timeoutSeconds: 3
+          failureThreshold: 3
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 128Mi
+        volumeMounts:
+        - name: config
+          mountPath: /etc/ntfy
+          readOnly: true
+        - name: auth
+          mountPath: /var/lib/ntfy
+        - name: cache
+          mountPath: /var/cache/ntfy
+      volumes:
+      - name: config
+        configMap:
+          name: ntfy-config
+      - name: auth
+        emptyDir: {}
+      - name: cache
+        emptyDir: {}

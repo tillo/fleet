@@ -1,0 +1,167 @@
+## The `spot` runner on Hetzner Cloud (infra-22b4a.8), replacing Rackspace Spot runner 1047.
+##
+## Rackspace Spot was breached and shut down (2026-12-09): its runner manager AND job pods
+## lived in the provider's cluster, so the runner token and every CI variable a job received
+## were exposed. Here only the MANAGER exists, and it runs at home: group runner 1115
+## (tag `spot`, run_untagged=false). Its docker-autoscaler executor creates a throwaway
+## Hetzner server per job slot through the fleeting plugin and runs the job container on it
+## over SSH. Neither the runner token nor the Hetzner token leaves this pod.
+##
+## Sizing (bead infra-22b4a.8, user decisions 2026-12-09): CPX32 (4 shared AMD vCPU, EUR
+## 0.0481/h) ran fleet-validate green in 635 s, against 1200 s on the home fallback and
+## 1466 s on Spot; CPX42 (665 s) was no faster. The cost-optimized CX line was unorderable in
+## every EU location that day, so the list falls back to CPX42 only when CPX32 cannot be
+## placed. At most 7 servers (the account's shared-core limit), one job each; none kept warm.
+##
+## Network: servers carry the label gitlab-runner=spot, and the Hetzner firewall
+## `gitlab-runner-spot` (~/src/hetzner-ci/firewall.py) applies to that label: SSH in from
+## the home static block 31.3.128.48/28 only, outbound open.
+##
+## The fallback: home runner 1048 (../spot-fallback) carries the same tag, kept paused by
+## Windmill f/heal/spot_fallback while this runner takes jobs.
+
+image:
+  registry: registry.gitlab.com
+  image: gitlab-org/gitlab-runner
+  tag: alpine-v18.11.3
+
+gitlabUrl: https://gitlab.mdapi.ch/
+
+## Global config.toml settings are chart values; `runners.config` is only the
+## [[runners]] template and ignores them (see ../values.yml).
+concurrent: 7
+checkInterval: 3
+
+## Graceful stop (infra-4h19): SIGQUIT lets in-flight jobs finish and the autoscaler
+## remove its servers; the kubelet's SIGTERM would abort them and leave servers billing.
+deploymentLifecycle:
+  preStop:
+    exec:
+      command: ["/bin/sh", "-c", "kill -QUIT 1; while kill -0 1 2>/dev/null; do sleep 5; done"]
+terminationGracePeriodSeconds: 3600
+
+## The plugin is a static Go binary from the project's own GitLab release, pinned by
+## version and sha256 (release.sha256 of v1.4.8). A mismatch stops the pod before the
+## runner starts, so a swapped binary never gets the Hetzner token.
+preEntrypointScript: |
+  set -e
+  url=https://gitlab.com/api/v4/projects/54767125/packages/generic/releases/v1.4.8/fleeting-plugin-hetzner-linux-amd64
+  wget -q -O /opt/fleeting/fleeting-plugin-hetzner "$url"
+  echo "270213bad5c0f76d8b088a2b248cf6cf985fe82b090694141261ca9cdb656f4b  /opt/fleeting/fleeting-plugin-hetzner" | sha256sum -c -
+  chmod 0755 /opt/fleeting/fleeting-plugin-hetzner
+
+volumes:
+  - name: fleeting
+    emptyDir:
+      sizeLimit: 128Mi
+volumeMounts:
+  - name: fleeting
+    mountPath: /opt/fleeting
+
+## The plugin reads HCLOUD_TOKEN from its environment (inherited from the runner process).
+extraEnvFrom:
+  HCLOUD_TOKEN:
+    secretKeyRef:
+      name: hetzner-ci-token
+      key: token
+
+runners:
+  ## The chart registers with RUNNER_EXECUTOR from this value (default "kubernetes"),
+  ## and that wins over the executor line in `config` below: without it the first canary
+  ## jobs (2026-12-09) ran as pods in this namespace and died on RBAC.
+  executor: docker-autoscaler
+  secret: gitlab-runner-hetzner-token
+  config: |
+    [[runners]]
+      executor = "docker-autoscaler"
+      environment = ["FF_USE_FASTZIP=true"]
+      [runners.docker]
+        image = "alpine"
+        privileged = false
+      [runners.autoscaler]
+        plugin = "/opt/fleeting/fleeting-plugin-hetzner"
+        capacity_per_instance = 1
+        ## 7, not 8: the account's shared-core limit refused the 8th CPX32 (28 vCPU in
+        ## use, 2026-12-09) and the autoscaler kept retrying the create every minute.
+        max_instances = 7
+        ## A server is reused for up to 20 jobs, then replaced: Hetzner bills by the
+        ## started hour, so one server per job would cost an hour per 11-minute job.
+        max_use_count = 20
+        update_interval = "1m"
+        update_interval_when_expecting = "5s"
+        instance_ready_command = "cloud-init status --wait || test $? -eq 2"
+        [runners.autoscaler.plugin_config]
+          name = "gitlab-spot"
+          location = "hel1"
+          server_type = ["cpx32", "cpx42"]
+          image = "docker-ce"
+          labels = { "gitlab-runner" = "spot" }
+        [runners.autoscaler.connector_config]
+          username = "root"
+          use_external_addr = true
+        [[runners.autoscaler.policy]]
+          idle_count = 0
+          idle_time = "50m"
+
+  ## Token-based registration (glrt-…) from the ExternalSecret below. Runner 1115 was
+  ## created on group mdapi, tag `spot`, run_untagged=false, PAUSED until verified.
+  tags: "spot"
+  runUntagged: false
+  privileged: false
+
+## The docker-autoscaler executor creates no Kubernetes objects.
+rbac:
+  create: false
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+metrics:
+  enabled: true
+
+## NOTE: this chart renders extraObjects as `tpl (toYaml .)`, so entries must be
+## MAPPINGS and ESO/Go-template braces must be tpl-escaped as below.
+extraObjects:
+  - apiVersion: external-secrets.io/v1
+    kind: ExternalSecret
+    metadata:
+      name: gitlab-runner-hetzner-token
+      namespace: gitlab-runner-builder
+    spec:
+      refreshInterval: 5m0s
+      secretStoreRef:
+        kind: SecretStore
+        name: akeyless
+      target:
+        name: gitlab-runner-hetzner-token
+        creationPolicy: Owner
+        template:
+          engineVersion: v2
+          data:
+            runner-registration-token: ''
+            runner-token: '{{ "{{ .token }}" }}'
+      data:
+      - remoteRef:
+          key: /mdapi/gitlab/runner-hetzner-token
+        secretKey: token
+  - apiVersion: external-secrets.io/v1
+    kind: ExternalSecret
+    metadata:
+      name: hetzner-ci-token
+      namespace: gitlab-runner-builder
+    spec:
+      refreshInterval: 5m0s
+      secretStoreRef:
+        kind: SecretStore
+        name: akeyless
+      target:
+        name: hetzner-ci-token
+        creationPolicy: Owner
+      data:
+      - remoteRef:
+          key: /mdapi/hetzner/ci-runner-token
+        secretKey: token

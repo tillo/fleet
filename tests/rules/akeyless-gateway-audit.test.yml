@@ -1,0 +1,114 @@
+# Akeyless gateway audit log (infra-u81np): AkeylessGatewayAuditLogSilent and
+# AkeylessGatewayRequestsDenied.
+#
+# The cm gateway forwards its audit log (Splunk HEC) to Cribl, which counts it into
+# akeyless_gateway_events_total{cribl_worker,component,action,status,auth_method,
+# access_type,namespace} for VictoriaMetrics. A healthy gateway is never quiet: ESO
+# refreshes and the gateway's own k8s-auth config reads log hundreds of events per
+# 30 min. Cribl's counters are cumulative per worker process and reset on a Cribl
+# restart, so the rules use increase().
+#
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/28-akeyless-gateway.yml
+evaluation_interval: 1m
+tests:
+# Events flow, then stop at t=30m (forwarder disabled, bridge down, HEC token wrong).
+- name: silence-after-traffic-warns
+  interval: 1m
+  input_series:
+  - series: akeyless_gateway_events_total{cribl_worker="w1",component="akeyless-uam",action="get_secret_value",status="200"}
+    values: '0+10x30 300x60'
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-akeyless-gateway.audit
+    alertname: AkeylessGatewayAuditLogSilent
+    exp_alerts: []
+  - eval_time: 80m
+    groupname: app-akeyless-gateway.audit
+    alertname: AkeylessGatewayAuditLogSilent
+    exp_alerts:
+    - exp_labels:
+        service: akeyless-gateway
+        namespace: ciphertrust
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Akeyless gateway audit log silent: no events in 30 min"
+        description: "No Akeyless gateway audit event reached VictoriaMetrics in 30 min (Cribl counter\nakeyless_gateway_events_total). The gateway is never quiet when healthy, so the\nforwarder, its path or Cribl is broken. Runbook: memory\nakeyless_gateway_log_forwarding_cribl_hec_2026_12_08.\n"
+# The counter never existed (Cribl lost its route or output): the same warning.
+- name: absent-counter-warns
+  interval: 1m
+  input_series:
+  - series: unrelated_metric
+    values: '1x60'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-akeyless-gateway.audit
+    alertname: AkeylessGatewayAuditLogSilent
+    exp_alerts:
+    - exp_labels:
+        service: akeyless-gateway
+        namespace: ciphertrust
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Akeyless gateway audit log silent: no events in 30 min"
+        description: "No Akeyless gateway audit event reached VictoriaMetrics in 30 min (Cribl counter\nakeyless_gateway_events_total). The gateway is never quiet when healthy, so the\nforwarder, its path or Cribl is broken. Runbook: memory\nakeyless_gateway_log_forwarding_cribl_hec_2026_12_08.\n"
+# A 404 is not a denial: a probe for a missing item (e.g. an existence check before
+# create) must never page, however many of them there are.
+- name: many-not-founds-are-quiet
+  interval: 1m
+  input_series:
+  - series: akeyless_gateway_events_total{cribl_worker="w1",component="akeyless-uam",action="get_item",status="404"}
+    values: '0+10x60'
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-akeyless-gateway.audit
+    alertname: AkeylessGatewayRequestsDenied
+    exp_alerts: []
+# A burst of refused logins, summed over the worker processes.
+- name: denied-burst-warns
+  interval: 1m
+  input_series:
+  - series: akeyless_gateway_events_total{cribl_worker="w1",component="akeyless-auth",action="Authentication",status="401"}
+    values: '0x10 0+2x40'
+  - series: akeyless_gateway_events_total{cribl_worker="w3",component="akeyless-auth",action="Authentication",status="401"}
+    values: '0x10 0+2x40'
+  - series: akeyless_gateway_events_total{cribl_worker="w1",component="akeyless-uam",action="get_secret_value",status="200"}
+    values: '0+50x50'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: app-akeyless-gateway.audit
+    alertname: AkeylessGatewayRequestsDenied
+    exp_alerts: []
+  - eval_time: 30m
+    groupname: app-akeyless-gateway.audit
+    alertname: AkeylessGatewayRequestsDenied
+    exp_alerts:
+    - exp_labels:
+        action: Authentication
+        service: akeyless-gateway
+        namespace: ciphertrust
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Akeyless gateway refused 40 Authentication requests in 10 min"
+        description: "More than 20 Akeyless gateway requests refused with 400, 401 or 403 in 10 min, for 5 min.\nA rotated or retired key still in use, a namespace reading outside its folder,\nor someone probing. Who: O2 stream akeyless_gateway, e.g.\n  SELECT access_id, rp_auth_method_name, rp_namespace, remote_addr, count(*) FROM \"akeyless_gateway\"\n  WHERE status IN (400, 401, 403) GROUP BY 1,2,3,4\n"
+# A few refusals (one stale ExternalSecret retrying) stay quiet.
+- name: trickle-of-denials-is-quiet
+  interval: 1m
+  input_series:
+  - series: akeyless_gateway_events_total{cribl_worker="w1",component="akeyless-uam",action="get_secret_value",status="401"}
+    values: '0+1x60'
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-akeyless-gateway.audit
+    alertname: AkeylessGatewayRequestsDenied
+    exp_alerts: []

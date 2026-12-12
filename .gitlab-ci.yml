@@ -1,0 +1,636 @@
+# You can override the included template(s) by including variable overrides
+# SAST customization: https://docs.gitlab.com/ee/user/application_security/sast/#customizing-the-sast-settings
+# Secret Detection customization: https://docs.gitlab.com/ee/user/application_security/secret_detection/pipeline/#customization
+# Dependency Scanning customization: https://docs.gitlab.com/ee/user/application_security/dependency_scanning/#customizing-the-dependency-scanning-settings
+# Container Scanning customization: https://docs.gitlab.com/ee/user/application_security/container_scanning/#customizing-the-container-scanning-settings
+# Note that environment variables can be set in several places
+# See https://docs.gitlab.com/ee/ci/variables/#cicd-variable-precedence
+
+# All jobs run on the in-cluster mdapi runner. Set it as the default so inline
+# jobs (e.g. fleet-lint) that don't extend a shared template — which already
+# carry `tags: [mdapi]` — aren't left untagged and stuck pending with no
+# eligible runner. (The runner also accepts untagged jobs as of 2026-06-12, but
+# tagging is the durable guarantee independent of runner registration state.)
+default:
+  tags:
+    - mdapi
+
+# fleet-lint and fleet-validate run on the `spot` runner (Rackspace Spot cloudspace
+# mdapi-ci, ~/src/spot-ci/README.md): they hold no credential beyond CI_JOB_TOKEN and
+# were ~55% of the shared runner's hours. If mdapi-ci is down they wait, and GitLab
+# drops a job pending for 1 h; alert SpotQaCloudspaceNotReady names the cloudspace.
+# One pipeline per change. A push to a non-default branch starts nothing: its MR
+# pipeline runs the same commit (fleet MR pipelines run on the branch tip, not merged
+# results), and Renovate merges through `platformAutomerge`, which waits on the MR
+# pipeline only. Measured 2026-11-21..24: 246 branch-push fleet-validate runs beside
+# 242 MR runs, ~100 runner-hours a week spent on the shared runner deciding nothing.
+# main, schedules, api (on-demand Renovate) and web runs are unchanged.
+workflow:
+  rules:
+  - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH'
+    when: never
+  - when: always
+
+stages:
+- lint
+- build
+- test
+- deploy
+- review
+- dast
+- staging
+- canary
+- production
+- incremental rollout 10%
+- incremental rollout 25%
+- incremental rollout 50%
+- incremental rollout 100%
+- performance
+- cleanup
+- code-scan
+# infra-22b4a.9: the regression gate. A job with NO `environment:` must receive none of
+# the scoped CI secrets. That is the failure this bead exists for: fleet-lint and
+# fleet-validate carried every protected variable onto the breached Spot runner (1489
+# main-branch jobs) and used none of them. Runs on the same `spot` tag, on main, where
+# protected variables are actually injected — an MR pipeline proves nothing.
+secrets-scope-proof:
+  stage: lint
+  tags: [spot]
+  # WARNING, not a gate, until GitLab can scope a GROUP variable: on this instance
+  # (19.6.3-ee) PUT /groups/26/variables/:key returns 200 and keeps scope `*`, even
+  # for an unmasked variable, so the seven group secrets still reach every job on a
+  # protected ref. Project-level scoping works and is verified (build/sign/scan/mirror/
+  # renovate all green). ⛔ Remove allow_failure the day the group variables are
+  # scoped (GitLab UI, or an upgrade that honours the API field): this must then fail
+  # the pipeline, as infra-22b4a.9 asks.
+  allow_failure: true
+  retry:
+    max: 2
+    when: [runner_system_failure, stuck_or_timeout_failure]
+  image: alpine:3@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+  script:
+    - |
+      leaked=""
+      for v in ZOT_USER ZOT_PASSWORD ZOT_DEV_USER ZOT_DEV_PASSWORD GITHUB_RO_TOKEN \
+               GITHUB_COM_TOKEN RENOVATE_TOKEN ZOT_TOKEN EVERTRUST_REGISTRY_USER \
+               EVERTRUST_REGISTRY_PASSWORD MIRROR_SSH_KEY O2_INCIDENTS_CI_TOKEN \
+               SCAN_READ_API_TOKEN; do
+        eval "test -n \"\${$v:-}\"" && leaked="$leaked $v"
+      done
+      if [ -n "$leaked" ]; then
+        echo "LEAKED into an environment-less job:$leaked"
+        exit 1
+      fi
+      echo "ok: no scoped CI secret reaches a job without an environment"
+      # KNOWN GAP, not a pass: these two cannot be re-submitted while masked
+      # ("the visibility setting cannot be changed for masked and hidden variables"),
+      # so they stay scope `*` until the Pushover app token is rotated
+      # (infra-22b4a.5) and recreated with environment_scope notify. Move them into
+      # the list above on that day.
+      for v in PUSHOVER_API_TOKEN PUSHOVER_USER_KEY; do
+        eval "test -n \"\${$v:-}\"" && echo "warning: $v still reaches environment-less jobs (infra-22b4a.5)"
+      done
+
+fleet-lint:
+  stage: lint
+  tags: [spot]
+  # Spot nodes can be reclaimed mid-job; a lost pod is a retry, not a verdict.
+  retry:
+    max: 2
+    when: [runner_system_failure, stuck_or_timeout_failure]
+  image: python:3.15-alpine@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+  # On-demand Renovate pipelines (see the `renovate` job) must run the renovate job
+  # and nothing else: main was already linted by the push pipeline that produced it.
+  rules:
+  - if: '$RENOVATE_ON_DEMAND && $CI_PIPELINE_SOURCE == "api"'
+    when: never
+  - if: '$CI_PIPELINE_SOURCE'   # always set, so this is the catch-all it reads like
+  before_script:
+  - pip install --quiet --no-cache-dir pyyaml
+  script:
+  - python3 lint.py
+
+# Namespace-retirement docs gate (infra-r9mzd.40). Retiring a bundle never
+# touched mdapi/docs, so docs/namespaces.md kept a row for a namespace that no
+# longer existed: gitlab-agent c9b56703 and keel 1db96843 (both 2026-11-05) each
+# fired FactIntegrityCrossCheckFailed 13-24 h later plus an O2 RCA. A checklist
+# line depends on a session remembering; this does not.
+#
+# MR pipelines only: the gate needs a base to diff against, and a retirement is
+# judged on the change that makes it. GIT_DEPTH 0 so CI_MERGE_REQUEST_DIFF_BASE_SHA
+# is actually present. The docs repo is private, so the page is read from its
+# public rendered form — the text a reader sees is the thing that must not drift.
+# Exit 2 (cannot fetch) is deliberately a fail: a silent pass here would recreate
+# exactly the drift the gate exists to stop.
+namespace-retirement:
+  stage: lint
+  tags: [spot]
+  retry:
+    max: 2
+    when: [runner_system_failure, stuck_or_timeout_failure]
+  image: python:3.15-alpine@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+  - if: '$RENOVATE_ON_DEMAND && $CI_PIPELINE_SOURCE == "api"'
+    when: never
+  - if: '$CI_MERGE_REQUEST_IID'
+  before_script:
+  - apk add --no-cache git ca-certificates
+  - pip install --quiet --no-cache-dir pyyaml
+  script:
+  # Both from the repo root: `git grep` takes its pathspec relative to the cwd,
+  # so running the gate from tools/ci would search only tools/ci.
+  - python3 -m unittest discover -s tools/ci -p 'test_namespace_retirement.py'
+  - python3 tools/ci/namespace_retirement.py
+
+# DefectDojo SQL-contract gate (infra-7rog.46). Windmill defectdojo_metrics and dd_dt_bridge
+# read DefectDojo's tables with column grants (defectdojo-mdapi/defectdojo-pg.yml), and a
+# chart bump is a Renovate MR that may automerge. On an MR that changes the chart version,
+# read the migrations the new DefectDojo adds and fail when one removes, renames or alters
+# a granted column (reviewed exceptions: tools/ci/defectdojo_contract_reviewed.yaml).
+# Network on purpose (chart index + GitHub); exit 2 = could not read = fail, never a pass.
+defectdojo-sql-contract:
+  stage: lint
+  tags: [spot]
+  retry:
+    max: 2
+    when: [runner_system_failure, stuck_or_timeout_failure]
+  image: python:3.15-alpine@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+  - if: '$RENOVATE_ON_DEMAND && $CI_PIPELINE_SOURCE == "api"'
+    when: never
+  - if: '$CI_MERGE_REQUEST_IID'
+    changes:
+    - defectdojo/fleet.yaml
+    - defectdojo-mdapi/defectdojo-pg.yml
+    - tools/ci/defectdojo_contract_gate.py
+    - tools/ci/defectdojo_contract_reviewed.yaml
+  before_script:
+  - apk add --no-cache git ca-certificates
+  - pip install --quiet --no-cache-dir pyyaml
+  script:
+  - python3 -m unittest tests/test_defectdojo_upgrade_keeps_sql_contract.py
+  - python3 tools/ci/defectdojo_contract_gate.py
+
+# Bundle validation — the three gates in tools/ci/ (read tools/ci/README.md first).
+#
+# Why this exists: until 2026-09-12 nothing in CI could see inside a Helm chart. lint.py
+# says so itself — it only sees RAW workload manifests, "NOT workloads whose
+# imagePullPolicy lives in Helm values". 33 of 160 bundles are chart-based and nothing
+# had ever checked what they render to. This is a CI technique, not an Argo CD feature:
+# plain `helm template` + `kubectl kustomize`.
+#
+# Binaries are pinned by version AND sha256 and verified before use — bump both together.
+# Renovate custom.regex managers (renovate.json) own these pairs: kubeconform and fleet move
+# version AND sha256 in one commit (github-release-attachments reads the release checksums).
+# helm and kubectl are VERSION-ONLY there (no datasource can digest get.helm.sh or dl.k8s.io),
+# so their MR is dashboard-approved and stays red until the sha is filled in — `sha256sum -c`
+# below is that gate, not a formality. KUBE_VERSION tracks the CLUSTER and is NOT tracked.
+# ⛔ Do NOT add `artifacts:` for the rendered directory. Three charts (horizon,
+# victoria-metrics-operator, vpa) mint a fresh CA and private key on every render, so
+# the output contains real private keys.
+fleet-validate:
+  stage: lint
+  tags: [spot]
+  # Spot nodes can be reclaimed mid-job; a lost pod is a retry, not a verdict.
+  retry:
+    max: 2
+    when: [runner_system_failure, stuck_or_timeout_failure]
+  image: alpine:3@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  # 140 s of chart rendering that an on-demand Renovate run has no reason to repeat.
+  rules:
+  - if: '$RENOVATE_ON_DEMAND && $CI_PIPELINE_SOURCE == "api"'
+    when: never
+  - if: '$CI_PIPELINE_SOURCE'   # always set, so this is the catch-all it reads like
+  variables:
+    # Track the cluster. Currently v1.35.2+rke2r1.
+    KUBE_VERSION: "1.35.2"
+    HELM_VERSION: "v4.3.0"
+    HELM_SHA256: "86584a54def73570558f66f5111cc53dfed56689637ae32c1201205d494f54fb"
+    KUBECTL_VERSION: "v1.36.3"
+    KUBECTL_SHA256: "ebbd080e7c2e275093b55915722043257eb24004363e20acb3c4d71919f88336"
+    KUBECONFORM_VERSION: "v0.8.0"
+    KUBECONFORM_SHA256: "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883"
+    FLEET_VERSION: "v0.17.1"
+    FLEET_SHA256: "a54218f2cceb1f0e4a8b3f4bb98773c80cccf19cdeabc16b6a1d65ba08b12d68"
+    VMUTILS_VERSION: "v1.158.0"
+    VMUTILS_SHA256: "1da7a2f0011b1ef80dce5b5fd58e5b1d9f864088802785ba63b7d92f950b5334"
+    # promtool: PROMETHEUS' parser, for tools/ci/promql-rules.py. The estate
+    # evaluates with vmalert (MetricsQL, a superset), so vmalert-tool accepts
+    # expressions Prometheus rejects — and the operator's admission webhook,
+    # which runs Prometheus' parser, then refuses the whole rule file.
+    PROMETHEUS_VERSION: "v3.17.0"
+    PROMETHEUS_SHA256: "9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427"
+    # kyverno CLI: `kyverno test tests/kyverno`, the unit tests of the estate's Kyverno
+    # policies (kyverno-mdapi/policies, infra-yo6x7.5). Same version as the cluster's
+    # Kyverno; Renovate moves version and sha256 as ONE dependency.
+    KYVERNO_VERSION: "v1.20.0"
+    KYVERNO_SHA256: "06b8f3ca7b5626473be8fb4d343ad54ab84e317142766f72420e7d44b80942e2"
+    # rule-tests.py runs its files concurrently. The spot runner is one job per
+    # standard.large instance (4 vCPU), so os.cpu_count() is 4: one worker per core
+    # fills the box, and the Python suite and the overlapped render/gate block want
+    # those cores too. 4, not 8: they overlap the single-threaded Python suite (see the
+    # script), and at 8 workers the suite stretched 389 -> 585 s (measured on !3733,
+    # 2026-12-10), which ate almost the whole saving.
+    RULE_TEST_JOBS: "4"
+  before_script:
+  # --retry/--retry-all-errors on every binary download: on 2026-11-08 GitHub's
+  # release-asset edge (x-github-edge-region: switzerlandnorth) answered 504 for
+  # individual assets for hours, failing this gate at exit 22 before a single test
+  # ran — a transient CDN error is not a verdict on the change. The sha256 checks
+  # below still decide whether what arrived is what we asked for.
+  - apk add --no-cache python3 py3-yaml curl tar git bash nodejs  # bash: tests run user-patches.sh blocks as DMS runs them; nodejs: the Renovate tools (tools/*.mjs)
+  - mkdir -p "$CI_PROJECT_DIR/.bin"
+  - curl -fsSL --retry 20 --retry-delay 15 --retry-max-time 600 --retry-all-errors -o /tmp/helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+  - echo "${HELM_SHA256}  /tmp/helm.tgz" | sha256sum -c -
+  - tar -xzf /tmp/helm.tgz -C /tmp linux-amd64/helm
+  - mv /tmp/linux-amd64/helm "$CI_PROJECT_DIR/.bin/helm"
+  - curl -fsSL --retry 20 --retry-delay 15 --retry-max-time 600 --retry-all-errors -o "$CI_PROJECT_DIR/.bin/kubectl" "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+  - echo "${KUBECTL_SHA256}  $CI_PROJECT_DIR/.bin/kubectl" | sha256sum -c -
+  - curl -fsSL --retry 20 --retry-delay 15 --retry-max-time 600 --retry-all-errors -o /tmp/kubeconform.tgz "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+  - echo "${KUBECONFORM_SHA256}  /tmp/kubeconform.tgz" | sha256sum -c -
+  - tar -xzf /tmp/kubeconform.tgz -C "$CI_PROJECT_DIR/.bin" kubeconform
+  - curl -fsSL --retry 20 --retry-delay 15 --retry-max-time 600 --retry-all-errors -o "$CI_PROJECT_DIR/.bin/fleet" "https://github.com/rancher/fleet/releases/download/${FLEET_VERSION}/fleet-linux-amd64"
+  - echo "${FLEET_SHA256}  $CI_PROJECT_DIR/.bin/fleet" | sha256sum -c -
+  - curl -fsSL --retry 20 --retry-delay 15 --retry-max-time 600 --retry-all-errors -o /tmp/vmutils.tgz "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/${VMUTILS_VERSION}/vmutils-linux-amd64-${VMUTILS_VERSION}.tar.gz"
+  - echo "${VMUTILS_SHA256}  /tmp/vmutils.tgz" | sha256sum -c -
+  - tar -xzf /tmp/vmutils.tgz -C /tmp vmalert-tool-prod vmauth-prod
+  - mv /tmp/vmalert-tool-prod "$CI_PROJECT_DIR/.bin/vmalert-tool"
+  # vmauth: tests/test_pushgateway_writes_require_the_writer_login.py drives the shipped
+  # Pushgateway auth config through it (infra-o4i3m.5.2).
+  - mv /tmp/vmauth-prod "$CI_PROJECT_DIR/.bin/vmauth"
+  - curl -fsSL --retry 20 --retry-delay 15 --retry-max-time 600 --retry-all-errors -o /tmp/prometheus.tgz "https://github.com/prometheus/prometheus/releases/download/${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION#v}.linux-amd64.tar.gz"
+  - echo "${PROMETHEUS_SHA256}  /tmp/prometheus.tgz" | sha256sum -c -
+  - tar -xzf /tmp/prometheus.tgz -C /tmp "prometheus-${PROMETHEUS_VERSION#v}.linux-amd64/promtool"
+  - mv "/tmp/prometheus-${PROMETHEUS_VERSION#v}.linux-amd64/promtool" "$CI_PROJECT_DIR/.bin/promtool"
+  - curl -fsSL --retry 20 --retry-delay 15 --retry-max-time 600 --retry-all-errors -o /tmp/kyverno.tgz "https://github.com/kyverno/kyverno/releases/download/${KYVERNO_VERSION}/kyverno-cli_${KYVERNO_VERSION}_linux_x86_64.tar.gz"
+  - echo "${KYVERNO_SHA256}  /tmp/kyverno.tgz" | sha256sum -c -
+  - tar -xzf /tmp/kyverno.tgz -C "$CI_PROJECT_DIR/.bin" kyverno
+  - chmod +x "$CI_PROJECT_DIR/.bin/"*
+  script:
+  # 0. repo invariants (tests/README.md). Cheapest gate — ~15s, no binaries, no network —
+  #    so it runs first and fails before the render. Each test encodes one incident that
+  #    actually happened, and each was proven to FAIL when violated before it shipped.
+  # infra-8f4.70: the phases below do not read each other's output. The Python suite
+  # (~260 s on the runner) is the long pole; the rule tests (250 s at 4 workers) and the
+  # render/gate block (145 s) fit underneath it. Both start in the background here and are
+  # collected at 0b and 3; every exit code still decides the job. Both are niced: the
+  # runner is one 4-vCPU standard.large per job, and on four cores a background phase at
+  # equal priority stretches the suite instead of hiding under it (8 un-niced rule-test
+  # workers saved 47 s of 852; 4 niced ones saved 234 s).
+  # infra-j6vwg follow-up (2026-12-11): the rule tests are the job's largest CPU consumer
+  # and most MRs change nothing they can reach, so an MR pipeline runs only the tests its
+  # diff touches: a test whose `rule_files` the diff names, a changed test file, or every
+  # test when the harness changed. Main keeps the full 106-file run. A diff that cannot be
+  # read runs everything, so "could not tell" never reads as "nothing to do".
+  - |
+      # unquoted on purpose: empty on main, else the flag and its value.
+      scope=""
+      if [ -n "$CI_MERGE_REQUEST_IID" ] && [ -n "$CI_MERGE_REQUEST_DIFF_BASE_SHA" ]; then
+        git fetch -q --deepen=50 origin || true
+        scope="--changed-since $CI_MERGE_REQUEST_DIFF_BASE_SHA"
+      fi
+      VMALERT_TOOL="$CI_PROJECT_DIR/.bin/vmalert-tool" nice -n 10 python3 tools/ci/rule-tests.py $scope > /tmp/rule-tests.log 2>&1 &
+      echo $! > /tmp/rule-tests.pid
+      FLEET="$CI_PROJECT_DIR/.bin/fleet" \
+      HELM="$CI_PROJECT_DIR/.bin/helm" \
+      KUBECTL="$CI_PROJECT_DIR/.bin/kubectl" \
+      KUBECONFORM="$CI_PROJECT_DIR/.bin/kubeconform" \
+      nice -n 10 bash -c '
+        python3 tools/ci/bundle-gate.py &&
+        rm -rf "$CI_PROJECT_DIR/.rendered" &&
+        python3 tools/ci/render-bundles.py --output "$CI_PROJECT_DIR/.rendered" --kube-version "$KUBE_VERSION" &&
+        python3 tools/ci/validate-manifests.py --rendered "$CI_PROJECT_DIR/.rendered" --kube-version "$KUBE_VERSION"
+      ' > /tmp/render-gate.log 2>&1 &
+      echo $! > /tmp/render-gate.pid
+  - VMAUTH="$CI_PROJECT_DIR/.bin/vmauth" python3 -m unittest discover -s tests -v
+  # 0a. the Renovate job's post-upgrade tools (tools/*.mjs) under node's own runner:
+  #     the Renovate image ships node and no python3 (infra-3oz8v).
+  - node --test tests/node/*.test.mjs
+  # 0b. alert-rule unit tests (tests/rules/*.test.yml) against the PrometheusRules the
+  #     cluster loads, with vmalert-tool -- the evaluator family of the cluster's vmalert.
+  # 0b. collect the rule tests started with the Python suite (see 0). The whole log is
+  #     replayed here, so the ordering in the CI log is unchanged; a non-zero exit fails
+  #     the job just as the serial step did.
+  - |
+      rc=0; wait "$(cat /tmp/rule-tests.pid)" || rc=$?
+      cat /tmp/rule-tests.log
+      [ $rc -eq 0 ] || exit $rc
+  # 0b'. the SAME rules through PROMETHEUS' parser. vmalert-tool above is MetricsQL (a
+  #      superset), so `(a - b) offset 24h` passes it and is still invalid PromQL; the
+  #      operator's webhook then refuses the whole file, the bundle rolls back, and every
+  #      rule in it goes unapplied behind a green pipeline (2026-11-08: app-batch-jobs,
+  #      211 alerts incl. BatchJobStale, deleted from the cluster for ~20 min).
+  - PROMTOOL="$CI_PROJECT_DIR/.bin/promtool" python3 tools/ci/promql-rules.py
+  # 0b''. Kyverno policy unit tests (tests/kyverno/<policy>/kyverno-test.yaml): each policy
+  #       passes, fails and skips the cases it should, autogen included (infra-yo6x7.5).
+  - $CI_PROJECT_DIR/.bin/kyverno test tests/kyverno
+  # 0c. every image digest this change ADDS must resolve to linux/amd64 at its registry
+  #     (infra-r9mzd.23: an automerged caddy digest was an empty index, k8s-mcp down 3.5 h).
+  #     Covers `image:` lines and Helm `tag:` pins beside an unchanged `repository:`, and
+  #     checks a zot.mdapi.ch pull-through ref at its UPSTREAM (infra-r9mzd.118: zot served
+  #     an empty index for library/redis and the skipped ref stalled a roll for 11 h).
+  #     The diff base must be in the (shallow) clone, hence the deepen.
+  - git fetch -q --deepen=50 origin || true
+  - python3 tools/ci/image-platforms.py
+  # 3. collect the render/gate block started with the rule tests (see 0): every bundle
+  #    must build offline and fit in etcd, every chart must render, and the rendered
+  #    output AND every tracked manifest must pass the schema check. The log replays
+  #    each gate's verdict; a non-zero exit fails the job exactly as the serial steps
+  #    did. .rendered is scratch — the renderer keeps generated Secrets in a temp dir,
+  #    never an artifact — and after_script removes the output.
+  - |
+      rc=0; wait "$(cat /tmp/render-gate.pid)" || rc=$?
+      cat /tmp/render-gate.log
+      [ $rc -eq 0 ] || exit $rc
+  after_script:
+  - rm -rf "$CI_PROJECT_DIR/.rendered"
+
+include:
+  - project: mdapi/ci-templates
+    file: /sast.yml
+    ref: main
+  - project: mdapi/ci-templates
+    file: /secret-scan.yml
+    ref: main
+
+# Pinned here rather than in ci-templates (which floats on :latest for ~24 projects):
+# this job gates what public-mirror publishes, so the scanner that decides must not
+# change under us without a commit. Tag AND digest; the digest is what is pulled.
+# Renovate owns GITLEAKS_VERSION/GITLEAKS_SHA256 as ONE dependency (custom.regex,
+# github-release-attachments), so the bump MR carries the matching sha. Version bumps are
+# MR-only because this scanner must move with the image above.
+secret-scan:
+  extends: .secret-scan
+  image: ${CI_DEPENDENCY_PROXY_GROUP_IMAGE_PREFIX}/zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  # Skipped on an on-demand Renovate pipeline for the same reason as public-mirror:
+  # it gates what gets published, and published pipelines do not run here at all.
+  rules:
+  - if: '$RENOVATE_ON_DEMAND && $CI_PIPELINE_SOURCE == "api"'
+    when: never
+  - if: '$CI_PIPELINE_SOURCE'   # always set, so this is the catch-all it reads like
+
+# Renovate — Lane-B image bumps + all Fleet Helm chart versions (config in
+# renovate.json). Runs ONLY on a pipeline
+# schedule, a manual web run, or an on-demand API pipeline (see the rules below),
+# never on normal pushes/MRs. Minor/patch MRs
+# auto-merge after their soak window (renovate.json, owner decision 2026-06-29);
+# majors stay MR-only. Token from the masked RENOVATE_TOKEN CI variable (Akeyless
+# source of truth: /mdapi/renovate/gitlab-token). Part of the 2026-06 image-policy work.
+# The runner image is pinned and Renovate bumps it like any CI image; MR pipelines never
+# run this job, so a bad runner release shows up as a failed scheduled run — revert the pin.
+#
+# Release notes: Renovate runs on GitLab but several Lane-B deps (zot, Technitium)
+# have sourceUrl on github.com. Fetching their changelogs needs a github.com
+# token — without it Renovate logs "Release Notes retrieval skipped … no github.com
+# credentials". Renovate auto-reads the GITHUB_COM_TOKEN env var, sourced from the
+# masked GITHUB_COM_TOKEN CI variable (read-only, no-scope PAT; Akeyless source of
+# truth: /mdapi/renovate/github-com-token). No variables: entry needed — GitLab
+# exposes masked CI variables to the job environment automatically.
+#
+# zot credentials: Bussola's image is pinned as zot.mdapi.ch/mdapi/bussola, and
+# zot serves /v2/ behind Basic auth. Without a host rule for that host Renovate
+# got a 401 and logged "Failed to look up docker package …: no-result" on every
+# run from 2026-08-29 (when the Bussola pin landed) to 2026-09-03 — the pin was
+# silently untracked the whole time. Read-only zot account, from the masked
+# ZOT_TOKEN CI variable (Akeyless source of truth: /mdapi/zot/zot-auth/password).
+renovate:
+  stage: lint
+  # infra-22b4a.9: RENOVATE_TOKEN, GITHUB_COM_TOKEN, ZOT_TOKEN and the EVERTRUST
+  # registry pair are environment_scope `renovate`; a job without this sees none.
+  environment:
+    name: renovate
+  # One Renovate at a time. Runs can take 7-8 minutes, so without this a second
+  # pipeline (the 4-hourly schedule landing on an on-demand run, or two hooks in a
+  # row) starts a competing Renovate on the same branches and the two fight over
+  # rebases. Queued pipelines wait their turn instead.
+  resource_group: renovate
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    # ON-DEMAND RUN — created by POST /projects/26/pipeline from the Windmill
+    # receiver f/gitlab/renovate_on_demand (GitLab project hook on this repo and on
+    # mdapi/trapeye-image). Renovate only re-reads state, so the other four jobs are
+    # `when: never` for this source+variable pair (fleet-lint, fleet-validate,
+    # secret-scan, public-mirror) and this job is the whole pipeline: ~6 s of setup
+    # instead of ~200 s of other people's linting, and no public mirror push.
+    #
+    # RENOVATE_SCOPE narrows the run to a single repo. Set from the triggering repo:
+    # trapeye-image is 16 s of a 377 s run, so an event there does not need to pay
+    # for the 361 s fleet pass. Left unset (events on this repo, which also own the
+    # Dependency Dashboard) the run keeps the full default repo list below.
+    - if: '$RENOVATE_ON_DEMAND && $CI_PIPELINE_SOURCE == "api" && $RENOVATE_SCOPE'
+      variables:
+        RENOVATE_REPOSITORIES: $RENOVATE_SCOPE
+    - if: '$RENOVATE_ON_DEMAND && $CI_PIPELINE_SOURCE == "api"'
+  image:
+    name: ghcr.io/renovatebot/renovate:45.30.9@sha256:c629fe4df855f503a728a2c7ff8c23e4587212fb1b59707d38683aa89cc9dcf7
+    entrypoint: [""]
+  tags:
+    - mdapi
+  variables:
+    RENOVATE_PLATFORM: gitlab
+    RENOVATE_ENDPOINT: https://gitlab.mdapi.ch/api/v4
+    RENOVATE_AUTODISCOVER: "false"
+    # This repo plus the image builders whose own pins Renovate owns. mdapi/trapeye-image
+    # rebuilds the TrapEye decoy agent from an upstream ghcr tag held in a Dockerfile
+    # ARG; bumping that ARG is its only version-specific edit, because the patch and the
+    # injection offsets are re-derived from the binary at build time and both are
+    # fail-closed. Its own renovate.json carries the rules; without listing it here
+    # Renovate never looks at it, since autodiscover is off.
+    # mdapi/backstage is the Backstage APP: upstream ships no runnable image, so the
+    # Backstage version lives in that repo (backstage.json + @backstage/* ranges) and
+    # its renovate.json groups each release into one MR. This repo then only moves
+    # the image digest that build publishes.
+    # mdapi/jump-bastion pins tools inside its image (node, gh, herdr, skopeo + Go
+    # modules: ARG *_VERSION with `# renovate:` lines); this repo moves only its tag,
+    # so without it those pins aged until a CVE alert (infra-ik4p.1).
+    # mdapi/docker-mailserver the same for ClamAV and step-cli (ARG *_VERSION+SHA256);
+    # its renovate.json automerges patches only, because a merge there pushes :latest
+    # and this repo's digest MR for it automerges with no soak.
+    # mdapi/renovate-config holds the shared presets the others extend; it is listed so
+    # its CI validator image follows this job's pin (a preset is read live from its
+    # main either way, listed or not).
+    # The rest of the image builders surveyed on infra-ik4p, each extending
+    # local>mdapi/renovate-config:image-repo with every `ARG *_VERSION` annotated, and
+    # all MR-only (automerge false) until each earns graduation:
+    # mdapi/chrony (chrony from gitlab.com tags; the runtime apk must match),
+    # mdapi/kubernetes-mcp-server (the upstream server + the Go modules its Dockerfile
+    # raises for CVEs), mdapi/stream-mcp and mdapi/horizon-mcp (npm: the MCP package,
+    # supergateway, npm itself), mdapi/horizon-ciphertrust (maven, plus the tink
+    # artifact from this GitLab's maven registry: see the maven host rule below), and
+    # mdapi/wan-speedtest (the Ookla CLI, read from its download page).
+    # mdapi/certspotter (the certspotter Go module, golang.org/x pins, tini from GitHub
+    # releases; f/probe/renovate_pin_coverage flagged it first, infra-ik4p.11), and
+    # mdapi/horizon-cli (the horizon-cli RPM on repo.evertrust.io: see the Evertrust
+    # host rules below, infra-ik4p.15).
+    # mdapi/roundcube (its build is apache/Dockerfile, so repin_sha256 has nothing to
+    # re-pin there and says so, infra-ik4p.14).
+    # Every other mdapi repo with a Dockerfile or a lockfile Renovate reads (infra-ik4p.28):
+    # same renovate.json shape, MR-only, the graduation ladder empty. They were the
+    # not-onboarded backlog of f/probe/renovate_pin_coverage; the floating FROMs it
+    # flagged there were pinned first, so listing them does not page.
+    # mdapi/spa-dast-playwright groups its Playwright base image with the npm package of
+    # the same version (they share one browser build); its bundled Chromium is the point.
+    # mdapi/nuclei is upstream's nuclei binary WITHOUT Chromium (fleet dast/); its
+    # renovate.json moves the upstream FROM pin the binary is copied from.
+    # mdapi/ovpn-admin builds flant/ovpn-admin from source (jump/openvpn.yml); its
+    # renovate.json moves the upstream master COMMIT (git-refs) and the FROM pins.
+    # mdapi/webtunnel is upstream's webtunnel image + apt upgrade (webtunnel-bridge/);
+    # its renovate.json moves the upstream FROM tag + digest.
+    RENOVATE_REPOSITORIES: $CI_PROJECT_PATH,mdapi/trapeye-image,mdapi/backstage,mdapi/jump-bastion,mdapi/docker-mailserver,mdapi/renovate-config,mdapi/chrony,mdapi/kubernetes-mcp-server,mdapi/stream-mcp,mdapi/horizon-mcp,mdapi/horizon-ciphertrust,mdapi/wan-speedtest,mdapi/certspotter,mdapi/horizon-cli,mdapi/roundcube,mdapi/autoconfig,mdapi/bussola,mdapi/coiffuredreams,mdapi/dellambrogio,mdapi/elco-remocon-net-appdaemon,mdapi/envuassu,mdapi/external-dns-unbound-webhook,mdapi/flaresolverr,mdapi/iomemory-vsl-loader,mdapi/ivodellambrogio,mdapi/joplin-mcp,mdapi/keycloak,mdapi/kustodyan-mcp,mdapi/mail-mcp,mdapi/mardi-gras,mdapi/memsearch,mdapi/mirror,mdapi/nameserver,mdapi/nextcloud-mcp,mdapi/ntppool-agent,mdapi/opennic-tier2,mdapi/paperless-kustodyan,mdapi/paperless-mcp,mdapi/portal,mdapi/rsync,mdapi/spider3,mdapi/threadfin,mdapi/tink-java-ciphertrust,mdapi/unbound,mdapi/vecchiserver,mdapi/znc,mdapi/node-debug,mdapi/squid,mdapi/gheim-litellm,mdapi/spa-dast-playwright,mdapi/nuclei,mdapi/ovpn-admin,mdapi/webtunnel
+    RENOVATE_GIT_AUTHOR: "Renovate Bot <renovate@mdapi.ch>"
+    # The maven rule: the platform token is a `hostType: gitlab` rule the maven
+    # datasource does not use, so a private package on this GitLab's maven registry
+    # (horizon-ciphertrust's tink-ciphertrust) would look up as no releases at all
+    # (tests/test_renovate_maven_host_rule.py).
+    # The two Evertrust rules: registry.evertrust.io (horizon-ciphertrust's Horizon base
+    # image) and repo.evertrust.io (horizon-cli's RPM) answer 401 to anonymous lookups.
+    # Without them Renovate gets no releases and the pins silently stop moving. One
+    # read-only vendor PULL credential serves both, from the protected CI variables
+    # EVERTRUST_REGISTRY_USER/PASSWORD (Akeyless /kyos/evertrust/registry/dockerconfigjson).
+    # Each rule names its exact host and its one datasource
+    # (tests/test_renovate_evertrust_host_rules.py, infra-ik4p.15).
+    # The registry.mdapi.ch rule was removed 2026-11-08 with the registry
+    # (infra-8f4.54): every dependency resolves from zot.mdapi.ch now.
+    RENOVATE_HOST_RULES: '[{"matchHost":"zot.mdapi.ch","hostType":"docker","username":"zot","password":"$ZOT_TOKEN"},{"matchHost":"gitlab.mdapi.ch","hostType":"maven","username":"renovate-bot","password":"$RENOVATE_TOKEN"},{"matchHost":"registry.evertrust.io","hostType":"docker","username":"$EVERTRUST_REGISTRY_USER","password":"$EVERTRUST_REGISTRY_PASSWORD"},{"matchHost":"repo.evertrust.io","hostType":"rpm","username":"$EVERTRUST_REGISTRY_USER","password":"$EVERTRUST_REGISTRY_PASSWORD"}]'
+    # Indirected through a project variable on purpose. A job-level `variables:`
+    # entry in this file OUTRANKS a schedule/manual pipeline variable, so with
+    # `LOG_LEVEL: info` hardcoded here there was no way to get a debug run
+    # without editing and merging this file first — verified 2026-09-03, when a
+    # scheduled run with LOG_LEVEL=debug still reported `run at log level
+    # "info"`. Default lives in the RENOVATE_LOG_LEVEL project variable (info);
+    # to debug once, play the schedule with RENOVATE_LOG_LEVEL=debug and delete
+    # the schedule variable only AFTER the job has finished. Schedule variables
+    # are resolved when the JOB starts, not when the pipeline record is created,
+    # so deleting straight after `play` silently gives a plain info run instead
+    # (that cost two wasted runs on 2026-09-03).
+    LOG_LEVEL: $RENOVATE_LOG_LEVEL
+    # The ONLY commands a postUpgradeTask may run (global-only option; Renovate tests
+    # the TEMPLATED command against these). Anchored at both ends, and the templated
+    # part limited to a charset with no shell meaning:
+    #   1. the GitLab chart re-vendor that renovate.json's minor+patch rule runs
+    #      (infra-4hna), digits only: `node /tmp/renovate-tools/vendor-gitlab-chart.mjs
+    #      X.Y.Z` -- THIS repo's tools/vendor-gitlab-chart.mjs, installed by before_script
+    #      (infra-ik4p.12; the script takes the checkout from the cwd);
+    #      tests/test_gitlab_chart_is_renovate_reachable.py keeps it and the rule in step;
+    #   2. the SHA re-pin the image repos run after every update, so a version+SHA
+    #      pair lands green: `node /tmp/renovate-tools/repin-sha256.mjs
+    #      {{{depName}}}` — THIS repo's tools/repin-sha256.mjs, which before_script
+    #      installs there (infra-ik4p.1);
+    #      tests/test_renovate_repin_sha256_is_allowed.py holds the depName charset.
+    #   3. the pre-puller digest follow (infra-r9mzd.142): `node
+    #      /tmp/renovate-tools/prepull-follow.mjs`, no arguments at all, after every docker
+    #      update in THIS repo, so jump/seat-prepull/ moves in the same MR as the pin;
+    #      tests/test_renovate_prepull_follow_is_allowed.py holds it.
+    # Node, not python3: the Renovate 45 image ships node and no python3 (infra-3oz8v).
+    # A command runs with this job's token, and the list is global: it admits the
+    # command for EVERY repo in RENOVATE_REPOSITORIES. So both entries name a copy
+    # before_script installs from this checkout, never a repo-relative path: a listed
+    # repo cannot swap in its own code. ⛔ Keep it that way for any new entry.
+    # `expand: false` — GitLab must not read the `$` anchor as a variable reference.
+    RENOVATE_ALLOWED_COMMANDS:
+      value: '["^node /tmp/renovate-tools/vendor-gitlab-chart\\.mjs [0-9]+\\.[0-9]+\\.[0-9]+$", "^node /tmp/renovate-tools/repin-sha256\\.mjs [A-Za-z0-9@][A-Za-z0-9@._/:-]*$", "^node /tmp/renovate-tools/prepull-follow\\.mjs$"]'
+      expand: false
+  before_script:
+    # The three allow-listed scripts (entries 1-3 above): one copy each, from this
+    # checkout, read-only, at the path the allow-list names.
+    - install -D -m 0555 tools/vendor-gitlab-chart.mjs /tmp/renovate-tools/vendor-gitlab-chart.mjs
+    - install -D -m 0555 tools/repin-sha256.mjs /tmp/renovate-tools/repin-sha256.mjs
+    - install -D -m 0555 tools/prepull-follow.mjs /tmp/renovate-tools/prepull-follow.mjs
+    # This GitLab recomputes MR mergeability only ON DEMAND: after any push to
+    # main, every open MR sits at detailed_merge_status=checking until something
+    # asks for a recheck, so Renovate's nightly automerge pass saw the MRs as
+    # unmergeable and never merged them (diagnosed 2026-07-03: four nights of
+    # green, conflict-free minor-bump MRs left open; sidekiq shows
+    # MergeRequestMergeabilityCheckWorker firing only for explicit API
+    # rechecks). Poke a synchronous recheck for every open renovate/* MR and
+    # give the workers a moment before Renovate evaluates automerge.
+    - |
+      node -e '
+      const base = process.env.CI_API_V4_URL, proj = process.env.CI_PROJECT_ID;
+      const h = {"PRIVATE-TOKEN": process.env.RENOVATE_TOKEN};
+      (async () => {
+        const mrs = await (await fetch(`${base}/projects/${proj}/merge_requests?state=opened&per_page=100`, {headers: h})).json();
+        for (const m of mrs.filter(m => m.source_branch.startsWith("renovate/"))) {
+          await fetch(`${base}/projects/${proj}/merge_requests/${m.iid}?with_merge_status_recheck=true`, {headers: h});
+          console.log(`mergeability recheck poked: !${m.iid} ${m.source_branch}`);
+        }
+        await new Promise(r => setTimeout(r, 20000));
+      })().catch(e => console.error("recheck poke failed (non-fatal):", e.message));
+      '
+  script:
+    - renovate
+
+# Public mirror — publishes a FILTERED snapshot of this repo to
+# github.com/tillo/fleet. This replaced the GitLab push mirror (remote mirror 85,
+# disabled 2026-09-05): a push mirror replicates refs, not subtrees, so it had no
+# way to withhold the hosting-tenant namespace.
+#
+# The published repo is a single orphan commit — no history is exported, so nothing
+# that ever sat in an old commit can leak later.
+#
+# Three fail-closed gates live in the script; read the header there before changing it.
+# Onboarding a tenant = add its name to .mirror/private-names.txt and its directory
+# to .mirror/private-paths.txt. Forget the second and GATE 1 fails this job.
+#
+# `needs:` makes the scan a structural precondition. Without it, only stage order kept
+# this job behind secret-scan — one `needs: []` or stage edit away from publishing
+# unscanned. GATE 3 then re-scans the exact staged tree with a gitleaks pinned here by
+# version AND sha256 (same pattern as fleet-validate; bump with the secret-scan image).
+#
+# Inert until MIRROR_SSH_KEY exists (masked, protected file variable holding a
+# deploy key with write access to the GitHub repo).
+public-mirror:
+  stage: deploy
+  # Single writer (measured 2026-12-10): two main pipelines pushed at once and GitHub
+  # refused the loser `cannot lock ref 'refs/heads/main': is at ... but expected ...`.
+  # The job force-pushes an ORPHAN snapshot, so pushes must never overlap, and an
+  # auto-cancel must not kill one mid-push. resource_group serialises them FIFO by
+  # creation order, so the newest snapshot is the last to land.
+  resource_group: public-mirror
+  interruptible: false
+  # infra-22b4a.9: MIRROR_SSH_KEY is environment_scope `mirror`.
+  environment:
+    name: mirror
+  image: alpine:3@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  rules:
+  # An on-demand Renovate pipeline publishes NOTHING. Without this, every API run on
+  # main would mint a fresh orphan snapshot and force-push it to the public GitHub
+  # mirror, with an unchanged tree (the script has no "already identical" gate), and
+  # would do it far more often than the 4-hourly schedule ever did.
+  - if: '$RENOVATE_ON_DEMAND && $CI_PIPELINE_SOURCE == "api"'
+    when: never
+  - if: '$CI_COMMIT_BRANCH == "main" && $MIRROR_SSH_KEY'
+  needs: [secret-scan, fleet-lint, fleet-validate]
+  variables:
+    # The tag, v-prefixed: Renovate resolves releases/tags/<this value> literally. The
+    # tarball name drops the v with ${GITLEAKS_VERSION#v} below.
+    GITLEAKS_VERSION: "v8.30.1"
+    GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  before_script:
+  - apk add --no-cache git openssh-client bash grep findutils sed tar curl
+  - curl -fsSL -o /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION#v}_linux_x64.tar.gz"
+  - echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+  - tar -xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
+  - gitleaks version
+  - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+  - cp "$MIRROR_SSH_KEY" ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+  - ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts 2>/dev/null
+  script:
+  - export MIRROR_REMOTE="git@github.com:tillo/fleet.git"
+  - bash .mirror/publish-public-mirror.sh "$CI_PROJECT_DIR"
+
+# Source scans (mdapi/ci-templates /sast.yml, infra-7rog.39/.40): Semgrep CE and
+# osv-scanner on the default branch, non-blocking. The job NAMES are what the
+# DefectDojo sync imports (sast -> semgrep-report.json, sca-source -> osv-report.json).
+sast:
+  extends: .semgrep
+
+sca-source:
+  extends: .osv-source

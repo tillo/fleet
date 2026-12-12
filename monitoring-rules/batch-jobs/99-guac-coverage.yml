@@ -1,0 +1,91 @@
+## Coverage of the Guacamole access plane.
+##
+## f/probe/guac_coverage (hourly) reads the connections published in guac-pg on
+## the jump seat, compares them with ~/bootstrap/guacamole/estate.yaml, and
+## probes each host and port. Three failures are distinct:
+##   Missing     estate.yaml expects a row Guacamole does not publish; the asset
+##               has no console at all (run apply.py on the seat)
+##   Unreachable a published active host refuses TCP: the console is broken
+##   Orphan      Guacamole publishes a row estate.yaml does not declare: drift
+## On-demand assets (kali, the macOS VM) report idle and are excluded.
+## Staleness is the generic BatchJobStale rule. The check runs on the seat, so
+## probe_success 0 means the gate call or its JSON failed.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-batch-jobs.guac-coverage
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-batch-jobs.guac-coverage
+    rules:
+    - alert: GuacCoverageProbeFailed
+      expr: guac_coverage_probe_success == 0
+      for: 30m
+      labels:
+        service: windmill
+        namespace: windmill
+        severity: warning
+        component: Automation
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Guacamole coverage check did not run or did not parse"
+        description: |
+          f/probe/guac_coverage could not run the seat check (gate refusal, SSH
+          failure) or its JSON did not parse. While this fires, the missing,
+          orphan and unreachable readings are absent rather than zero. The job
+          log prints "error: ..." with the gate rc.
+
+    - alert: GuacConnectionMissing
+      expr: guac_coverage_missing_total > 0
+      for: 15m
+      labels:
+        service: guacamole
+        namespace: jump
+        severity: warning
+        component: Automation
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Guacamole is missing connection(s) that estate.yaml expects"
+        description: |
+          A console asset has no Guacamole row. On the seat run
+          `python3 ~/bootstrap/guacamole/apply.py --check` then `--apply`.
+          guac_connection_problem{state="missing"} names the asset.
+
+    - alert: GuacConnectionUnreachable
+      expr: guac_coverage_unreachable_total > 0
+      for: 15m
+      labels:
+        service: guacamole
+        namespace: jump
+        severity: warning
+        component: Automation
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Published Guacamole connections refuse TCP"
+        description: |
+          An active asset is published but its host:port does not accept a
+          connection. Check the host (power, network) and whether the address in
+          estate.yaml is still current. Idle on-demand assets are excluded.
+
+    - alert: GuacConnectionOrphan
+      expr: guac_coverage_orphan_total > 0
+      for: 6h
+      labels:
+        service: guacamole
+        namespace: jump
+        severity: info
+        component: Automation
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Guacamole publishes connections that estate.yaml does not declare"
+        description: |
+          A row exists in a managed group with no inventory entry. Declare it in
+          estate.yaml and run apply.py, or let apply.py prune it. Info because
+          an extra row hurts nobody until someone trusts it.

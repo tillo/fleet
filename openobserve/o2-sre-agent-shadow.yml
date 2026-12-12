@@ -1,0 +1,187 @@
+# o2-sre-agent SHADOW: a second agent on the fail-closed local door (swaptests test 1,
+# prepared 2026-12-09). TEMPORARY: removed by its teardown MR once the replay is graded.
+# Runbook: ~/swaptests/t1_o2_shadow_RUNBOOK.md on jump.
+#
+# WHAT IT IS FOR. ~/swaptests/t1_o2_replay.py runs INSIDE this pod (kubectl exec) and
+# replays harvested RCA cases against localhost:8000, so the local model's RCAs can be
+# graded against the production verdicts. Nothing else calls it:
+#   * O2 finds its agent through the Service o2-sre-agent (O2_AGENT_URL, o2-cm.yml).
+#     This pod has its own `app` label, so that Service never selects it, and there is
+#     no Service, no container port and no scrape object for it.
+#   * The NetworkPolicy below denies all ingress to it. exec, the kubelet startupProbe
+#     (host -> local workload, not policed on Canal) and loopback still work.
+#   * The replay sends no turn_id, so the agent sends no sync frames back to O2 and
+#     writes nothing into a production incident's RCA run.
+# Pinned by tests/test_o2_sre_agent_shadow_stays_local_and_unreachable.py.
+#
+# The only diffs from the Deployment in o2-sre-agent.yml: name/labels, O2_AI_MODEL,
+# O2_AI_API_KEY (its own key), strategy Recreate, no Service, no container port, no
+# readiness/liveness probes, no Reloader annotation (a key rotation must not restart
+# it in the middle of a replay). Image, shim, MCP account and limits are production's,
+# so the model is the only variable.
+#
+# ⛔ Merge only AFTER the litellm key and the Akeyless item exist (runbook steps 1-2).
+# Without them ESO cannot build openobserve-ai-shadow and the pod sits in
+# CreateContainerConfigError, which parks the openobserve bundle (the 10-22 shape).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: o2-sre-agent-shadow
+  namespace: openobserve
+  labels:
+    app: o2-sre-agent-shadow
+spec:
+  replicas: 1
+  # One pod at a time: oMLX serves one request at a time, and a rolling update would
+  # run a second cold agent beside the first.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: o2-sre-agent-shadow
+  template:
+    metadata:
+      labels:
+        app: o2-sre-agent-shadow
+    spec:
+      imagePullSecrets:
+      - name: zot-pull
+      containers:
+      - name: agent
+        # Same pin as o2-sre-agent.yml (zot, Kyverno require-zot-registry). Bump both
+        # together, or the comparison measures an image change as well as a model change.
+        image: zot.mdapi.ch/zinclabs/o2-sre-agent:v1.2.1-linux-amd64@sha256:69e90d391211ed922bad7a05ffb45f481022e88865016febe66c8558cff82264
+        imagePullPolicy: IfNotPresent
+        command: ["python", "/opt/o2-agent-shim/entrypoint.py"]
+        env:
+        - name: O2_SRE_HOST
+          value: "0.0.0.0"
+        - name: O2_OPENCODE_GUARD_BANNER_TIMEOUT
+          value: "600"
+        - name: O2_SRE_LOG_LEVEL
+          value: "info"
+        - name: O2_AI_PROVIDER
+          value: "openai"
+        # ⛔ FAIL-CLOSED: one oMLX deployment, no fallback row, not an alias (checked
+        # 2026-12-09 in litellm's DB, /model/info and the ConfigMap). The key below is
+        # scoped to this one name, so a fallback added later would 403 instead of
+        # reaching a cloud model.
+        - name: O2_AI_MODEL
+          value: "local-closed-best-nothink"
+        - name: O2_AI_GATEWAY_ENABLED
+          value: "true"
+        - name: O2_AI_GATEWAY_URL
+          value: "http://litellm.litellm.svc.cluster.local:4000"
+        - name: O2_TOOL_API_URL
+          value: "http://openobserve.openobserve.svc.cluster.local:5080/api/default/mcp"
+        # Production's RCA service account (sre_rca: read, plus incidents Put/Post).
+        # Swap for a read-only account if one is created (runbook, optional step).
+        - name: O2_MCP_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: openobserve-sre-rca
+              key: O2_MCP_USERNAME
+        - name: O2_MCP_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: openobserve-sre-rca
+              key: O2_MCP_PASSWORD
+        - name: O2_MCP_CONTENT_VALIDATION_ENABLED
+          value: "false"
+        - name: O2_MCP_CONTENT_VALIDATION_MODE
+          value: "detect"
+        - name: O2_MCP_RESPONSE_VALIDATION_ENABLED
+          value: "false"
+        - name: O2_AI_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: openobserve-ai-shadow
+              key: O2_AI_API_KEY
+        - name: O2_INTERNAL_API_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: openobserve-ai-internal
+              key: O2_INTERNAL_API_SECRET  # gitleaks:allow (key name, not a value)
+        - name: O2_REQUIRE_INTERNAL_SECRET
+          value: "true"
+        volumeMounts:
+        - name: agent-shim
+          mountPath: /opt/o2-agent-shim
+          readOnly: true
+        - name: opencode-pkg-cache
+          mountPath: /home/appuser/.cache/opencode
+        - name: opencode-plugin-modules
+          mountPath: /home/appuser/.config/opencode/node_modules
+        - name: npm-cache
+          mountPath: /home/appuser/.npm
+        # Production's figures (o2-sre-agent.yml, infra-r9mzd.161).
+        resources:
+          requests:
+            cpu: 100m
+            memory: 1Gi
+          limits:
+            cpu: "2"
+            memory: 3Gi
+        # A cold start npm-installs the opencode plugins (~6 min); the startupProbe
+        # covers it. Port by number: the container declares no port on purpose.
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 66
+      volumes:
+      - name: agent-shim
+        configMap:
+          name: o2-sre-agent-shim
+      - name: opencode-pkg-cache
+        emptyDir:
+          sizeLimit: 512Mi
+      - name: opencode-plugin-modules
+        emptyDir:
+          sizeLimit: 512Mi
+      - name: npm-cache
+        emptyDir:
+          sizeLimit: 512Mi
+---
+# Nothing may connect to the shadow. Ingress only: its egress (litellm, O2's MCP
+# endpoint, the npm registry on a cold start) is production's.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: o2-sre-agent-shadow-no-ingress
+  namespace: openobserve
+spec:
+  podSelector:
+    matchLabels:
+      app: o2-sre-agent-shadow
+  policyTypes: [Ingress]
+---
+# litellm virtual key for the shadow, the same pattern as openobserve-ai (o2-es.yml).
+# Key alias openobserve-ai-shadow, created by hand (runbook step 1) with:
+#   models     = [local-closed-best-nothink]   nothing else, so no hop can reach a cloud
+#   max_budget = 0.000001 (lifetime)           a local call costs exactly 0, so any
+#                                              spend means a cloud hop and ends the key.
+#     ⛔ NOT 0: litellm refuses at spend >= max_budget, so 0 refuses the first call
+#     (checked 2026-12-09 on the live build: spend 0 / max 0 -> refuse; max 1e-9 -> pass).
+#   metadata.logging = the otel callback with turn_off_message_logging "true", copied
+#     from openobserve-ai. Without it every call's prompt lands in O2's traces stream,
+#     which the agent's own GetLatestTraces tool reads back (the 2026-10-27 OOM loop).
+# Delete the key at teardown.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: openobserve-ai-shadow
+  namespace: openobserve
+spec:
+  refreshInterval: 5m0s
+  secretStoreRef:
+    kind: SecretStore
+    name: akeyless
+  target:
+    name: openobserve-ai-shadow
+    creationPolicy: Owner
+  data:
+  - remoteRef: { key: /mdapi/openobserve/ai-shadow/litellm-key }
+    secretKey: O2_AI_API_KEY

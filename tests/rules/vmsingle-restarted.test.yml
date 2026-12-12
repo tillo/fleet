@@ -1,0 +1,53 @@
+# vmsingle restart alert (infra-ufnp6.5). On 2026-12-08 vmsingle panicked on a torn part
+# list after an unclean stop and restarted in a loop; nothing paged for the restarts
+# themselves. One restart fires at once; a steady counter is silent; restarts of other
+# monitoring pods do not match.
+rule_files:
+- monitoring-rules/16-monitor-the-monitoring.yml
+evaluation_interval: 1m
+tests:
+- name: one-vmsingle-restart-fires
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="monitoring",pod="vmsingle-mdapi-64fb7d6f8b-7vxzl",container="vmsingle"}
+    values: 0 0 0 0 1 1 1 1 1 1
+  alert_rule_test:
+  - eval_time: 3m
+    groupname: meta-monitoring.workload
+    alertname: VmsingleRestarted
+    exp_alerts: []
+  - eval_time: 6m
+    groupname: meta-monitoring.workload
+    alertname: VmsingleRestarted
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: vmsingle-mdapi
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+        namespace: monitoring
+        pod: vmsingle-mdapi-64fb7d6f8b-7vxzl
+      exp_annotations:
+        summary: "vmsingle (the metrics database) restarted in the last 30 min"
+        description: |
+          Dashboards, vmalert and every probe that queries VictoriaMetrics were blind
+          while it was down. Find out why before it repeats:
+            kubectl --context mdapi-prod-direct -n monitoring describe pod -l app.kubernetes.io/name=vmsingle
+            kubectl --context mdapi-prod-direct -n monitoring logs deploy/vmsingle-mdapi -c vmsingle --previous | tail -50
+            kubectl --context mdapi-prod-direct -n monitoring logs deploy/vmsingle-mdapi -c torn-guard
+          OOMKilled = a wide query (see the resources note in monitoring-vm/vmsingle.yml).
+          A panic naming a part or parts.json = torn data: the torn-guard log should say
+          REPAIRED and list what went to quarantine-<stamp>-auto/.
+- name: steady-counter-and-other-pods-are-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="monitoring",pod="vmsingle-mdapi-64fb7d6f8b-7vxzl",container="vmsingle"}
+    values: 3x40
+  - series: kube_pod_container_status_restarts_total{namespace="monitoring",pod="vmagent-mdapi-c47d8955f-tnvch",container="vmagent"}
+    values: 0 1 2 3 4 5 6 7 8 9
+  alert_rule_test:
+  - eval_time: 35m
+    groupname: meta-monitoring.workload
+    alertname: VmsingleRestarted
+    exp_alerts: []

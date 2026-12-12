@@ -1,0 +1,104 @@
+# kagent — in-cluster AI agents (epic infra-7rog.3). READ-ONLY by design:
+#
+#  - kagent-tools is OFF: its default ClusterRole is cluster-admin and its
+#    tool list includes ApplyManifest/DeleteResource. Every sample agent of
+#    the chart is OFF with it (they are built around those tools).
+#  - Kubernetes and memory-brain tools come through the MCP front door
+#    (agentgateway, mcp.agentgateway:8080) with the `kagent` client
+#    key: k8s-mcp is get/list/watch only and Secret-blind, and the gateway
+#    denies `pods_exec` to this client. Agents live in the kagent-mdapi/
+#    sibling bundle (a helm bundle never applies loose manifests).
+#  - Model: LiteLLM door local-tail-cn-flash-best-nothink (local first, cloud
+#    fallback; user choice 2026-11-02) on the alias-named key `kagent`
+#    (scope: that group + its two fallback hops, $15/30d).
+#
+# The UI has no login of its own (auth.mode unsecure ⇒ everyone is
+# admin@kagent.dev); kagent.mdapi.ch is gated by oauth2-proxy-admin.
+defaultNamespace: kagent
+dependsOn:
+  - name: mdapi-prod-kagent-crds
+helm:
+  maxHistory: 25
+  releaseName: kagent
+  chart: oci://ghcr.io/kagent-dev/kagent/helm/kagent
+  version: 0.10.7
+  values:
+    # Confine the controller to its own namespace. Unscoped, its ClusterRoles
+    # grant get/list/watch on EVERY core resource (Secrets included) and
+    # create/update/patch/delete on them cluster-wide.
+    rbac:
+      namespaces: [kagent]
+    providers:
+      default: openAI
+      openAI:
+        provider: OpenAI
+        model: local-tail-cn-flash-best-nothink
+        apiKeySecretRef: kagent-litellm
+        apiKeySecretKey: OPENAI_API_KEY
+        config:
+          baseUrl: http://litellm.litellm.svc.cluster.local:4000/v1
+    # The controller uses the CNPG cluster kagent-pg (kagent-mdapi/kagent-pg.yml)
+    # through urlFile, read from CNPG's own app secret (key `uri`, CNPG-generated
+    # password). The chart's bundled Postgres was retired 2026-11-30 after the CNPG
+    # soak (infra-3oztl); its final pg_dumpall is on the jump home PVC under
+    # archive/pg-retire-2026-11-30/.
+    database:
+      postgres:
+        urlFile: /etc/kagent-db/uri
+        bundled:
+          enabled: false
+    controller:
+      volumes:
+        - name: kagent-db
+          secret:
+            secretName: kagent-pg-app
+            items:
+              - key: uri
+                path: uri
+      volumeMounts:
+        - name: kagent-db
+          mountPath: /etc/kagent-db
+          readOnly: true
+      resources:
+        requests:
+          cpu: 20m
+          memory: 96Mi
+        limits:
+          cpu: null   # delete the chart's CPU default, as for postgres above
+          memory: 384Mi
+    ui:
+      resources:
+        requests:
+          cpu: 20m
+          memory: 128Mi
+        limits:
+          cpu: null   # delete the chart's CPU default, as for postgres above
+          memory: 512Mi
+    kmcp:
+      enabled: false
+    kagent-tools:
+      enabled: false
+    grafana-mcp:
+      enabled: false
+    k8s-agent:
+      enabled: false
+    kgateway-agent:
+      enabled: false
+    istio-agent:
+      enabled: false
+    promql-agent:
+      enabled: false
+    observability-agent:
+      enabled: false
+    argo-rollouts-agent:
+      enabled: false
+    helm-agent:
+      enabled: false
+    cilium-policy-agent:
+      enabled: false
+    cilium-manager-agent:
+      enabled: false
+    cilium-debug-agent:
+      enabled: false
+kustomize:
+  dir: kustomize

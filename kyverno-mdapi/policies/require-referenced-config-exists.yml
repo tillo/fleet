@@ -1,0 +1,97 @@
+## Cross-object (infra-yo6x7.5, user decision 2026-12-04): every Secret and ConfigMap a pod
+## references (volumes, projected volumes, envFrom, env valueFrom) exists in its namespace,
+## unless the reference is marked optional. A missing one leaves the pod in
+## CreateContainerConfigError or ContainerCreating, usually after a rename, a deleted
+## ExternalSecret or a typo.
+##
+## AUDIT ONLY, background scan only (see `evaluation`): at admission the pod can legitimately
+## arrive before the Secret External Secrets writes for it. Measured on the day it was
+## written: zero pods outside the platform namespaces reference a missing one.
+## Same autogen as the other pod policies. Tests: tests/kyverno/require-referenced-config-exists/.
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: require-referenced-config-exists
+  annotations:
+    policies.kyverno.io/title: Referenced Secrets and ConfigMaps exist
+    policies.kyverno.io/category: Cross-object
+    policies.kyverno.io/severity: medium
+    policies.kyverno.io/description: >-
+      Every non-optional Secret or ConfigMap a pod references exists in its namespace.
+spec:
+  validationActions: [Audit]
+  # Each policy gets its own webhook, which ignores kyverno's --webhookTimeout=3 and
+  # defaulted to 10 s (measured 2026-12-04). Ignore still waits the full timeout.
+  webhookConfiguration:
+    timeoutSeconds: 3
+  # BACKGROUND ONLY: a lookup at admission would add an API round trip to every matched
+  # request, and judges objects mid-install (a Service before its pods, a pod before the
+  # Secret External Secrets writes for it). The hourly background scan sees the settled state.
+  evaluation:
+    admission:
+      enabled: false
+    background:
+      enabled: true
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, local, longhorn-system, rook-ceph, metallb-system]
+  matchConditions:
+    - name: not-a-platform-namespace
+      expression: >-
+        !object.metadata.namespace.startsWith('cattle-') &&
+        !object.metadata.namespace.startsWith('harvester-') &&
+        !object.metadata.namespace.startsWith('fleet-') &&
+        !object.metadata.namespace.startsWith('cluster-fleet-')
+  variables:
+    - name: ns
+      expression: object.metadata.namespace
+    - name: vols
+      expression: "has(object.spec.volumes) ? object.spec.volumes : []"
+    - name: containers
+      expression: >-
+        object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+    - name: secrets
+      expression: >-
+        variables.vols.filter(v, has(v.secret) && !(has(v.secret.optional) && v.secret.optional))
+          .map(v, v.secret.secretName)
+        + variables.vols.filter(v, has(v.projected) && has(v.projected.sources))
+          .map(v, v.projected.sources.filter(s, has(s.secret) && !(has(s.secret.optional) && s.secret.optional))
+            .map(s, s.secret.name)).flatten()
+        + variables.containers.map(c, has(c.envFrom) ? c.envFrom.filter(e, has(e.secretRef) &&
+            !(has(e.secretRef.optional) && e.secretRef.optional)).map(e, e.secretRef.name) : []).flatten()
+        + variables.containers.map(c, has(c.env) ? c.env.filter(e, has(e.valueFrom) && has(e.valueFrom.secretKeyRef) &&
+            !(has(e.valueFrom.secretKeyRef.optional) && e.valueFrom.secretKeyRef.optional))
+            .map(e, e.valueFrom.secretKeyRef.name) : []).flatten()
+    - name: configmaps
+      expression: >-
+        variables.vols.filter(v, has(v.configMap) && !(has(v.configMap.optional) && v.configMap.optional))
+          .map(v, v.configMap.name)
+        + variables.vols.filter(v, has(v.projected) && has(v.projected.sources))
+          .map(v, v.projected.sources.filter(s, has(s.configMap) && !(has(s.configMap.optional) && s.configMap.optional))
+            .map(s, s.configMap.name)).flatten()
+        + variables.containers.map(c, has(c.envFrom) ? c.envFrom.filter(e, has(e.configMapRef) &&
+            !(has(e.configMapRef.optional) && e.configMapRef.optional)).map(e, e.configMapRef.name) : []).flatten()
+        + variables.containers.map(c, has(c.env) ? c.env.filter(e, has(e.valueFrom) && has(e.valueFrom.configMapKeyRef) &&
+            !(has(e.valueFrom.configMapKeyRef.optional) && e.valueFrom.configMapKeyRef.optional))
+            .map(e, e.valueFrom.configMapKeyRef.name) : []).flatten()
+    # One lookup per referenced name, never a list: a namespace's Secrets can be tens of MB
+    # (monitoring: 64 MB on 2026-12-04) against the controllers' 128 MiB. A missing object
+    # comes back as null (kyverno/sdk resource.get, IsNotFound -> NullValue).
+    - name: missing
+      expression: >-
+        variables.secrets.filter(n, dyn(resource.get('v1', 'secrets', variables.ns, n)) == null).map(n, 'Secret ' + n)
+        + variables.configmaps.filter(n, dyn(resource.get('v1', 'configmaps', variables.ns, n)) == null).map(n, 'ConfigMap ' + n)
+  validations:
+    - expression: size(variables.missing) == 0
+      messageExpression: "'references to objects that do not exist in ' + variables.ns + ': ' + variables.missing.join(', ')"

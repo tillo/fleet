@@ -1,0 +1,60 @@
+## Which persistent volumes are THROWAWAY (infra-b2bz6.1, user decision 2026-12-07).
+##
+## The rule: every StorageClass provisions with reclaimPolicy Delete, and every PV whose
+## data is worth saving after a mistake is switched to Retain by the MutatingPolicy
+## kyverno-mdapi/policies/pv-reclaim-policy.yml. Only what matches a pattern below keeps
+## Delete: caches, temp and transcode space, scanner/search/cache stores, metrics and log
+## history, CI workspaces, rebuildable VM disks and mirrors. Everything else is Retain,
+## and a Retain volume left without its claim pages (ClusterReleasedPVsOrphaned,
+## StorageVolumeOrphaned).
+##
+## Why: on 2026-12-06 deleting a Fleet BundleDeployment ran a helm uninstall, the PVCs went
+## with it, and reclaim Delete destroyed the Horizon PKI database (infra-b2bz6).
+##
+## This ConfigMap is the ONE place that decides. Two readers use it:
+##   - the MutatingPolicy, at PV admission (resource.get, Go RE2 syntax);
+##   - f/probe/pv_reclaim_policy_analysis, hourly, which alerts on any PV that disagrees
+##     (PVReclaimPolicyDrift): a Kyverno outage, an older PV, a hand edit.
+## Format: one pattern per line, matched against the WHOLE string (each line is wrapped in
+## ^(...)$ by both readers); blank lines and lines starting with '#' are ignored. Keep
+## to syntax Python's re and Go's RE2 read the same way: no lookaround, no backreferences.
+##   claims          "<namespace>/<pvc name>" of the PV's claimRef
+##   storageClasses  the PV's spec.storageClassName
+## A PV without a claimRef (static, never bound) is left alone.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pv-reclaim-classes
+  namespace: kyverno
+data:
+  claims: |
+    # caches: VolSync mover caches, scanner signatures, search indexes, AIO redis
+    [^/]+/volsync-src-.+-cache
+    # VolSync mover snapshot/clone sources, created and deleted on every sync
+    [^/]+/volsync-.+-src
+    clamav/.+
+    [^/]+/nextcloud-aio-(clamav|elasticsearch|redis)(-ceph)?
+    wyoming/wyoming-whisper-models
+    # temp, transcode and incomplete-download space
+    tv/(tdarr-temp-.+|pms-docker-transcode-.+|tv-incomplete-.+)
+    # CI build workspaces and Harvester upgrade logs
+    gitlab-runner-builder/.+
+    harvester-system/hvst-upgrade-.+
+    # metrics and alert history (user: throwaway)
+    monitoring/(vmsingle-.+|pushgateway|vmalertmanager-.+)
+    # rebuildable VM disks (user: throwaway); the rancher-mgmt etcd disks are NOT
+    rancher-mgmt/rancher-mgmt-[0-9]+-root
+    honeypot/trapeye-.+
+    ctf/.+
+    dsf-lab/.+
+    # mirrors and build repos (user: throwaway)
+    mirror/.+
+    openwrt-repo/.+
+    jump/jump-cache
+    windmill/cert-staging
+    # scratch namespaces
+    benchmark/.+
+    sandbox/.+
+  storageClasses: |
+    # VolSync mover cache classes
+    (longhorn-)?volsync-cache(-uid[0-9]+)?

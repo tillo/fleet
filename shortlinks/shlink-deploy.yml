@@ -1,0 +1,129 @@
+## Shlink 5 — the shortener itself. API-first: /rest/v3/... is the surface the web
+## client and any phone shortcut use. The redirect path is /{shortCode}.
+##
+## QR codes are NOT served by this process since v5 (they moved into the web
+## client, generated locally) — do not look for /qr-code here.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shlink
+  namespace: shortlinks
+  labels:
+    app: shlink
+spec:
+  replicas: 1
+  ## The embedded DB is external, but Singleton is still what Shlink expects on
+  ## boot: migrations are guarded by locks that are only shared via Redis.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: shlink
+  template:
+    metadata:
+      labels:
+        app: shlink
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: shlink
+          image: shlinkio/shlink:5.2.0@sha256:1e5a53b911e94bb2d9d54e0646b49ef2b26ed32d6a720aabf1fbd710f299d584
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: DEFAULT_DOMAIN
+              value: go.mdapi.ch
+            - name: IS_HTTPS_ENABLED
+              value: "true"
+            ## Only the web client origin may call the API from a browser.
+            ## A comma-separated list echoes the origin back when it matches.
+            - name: CORS_ALLOW_ORIGIN
+              value: https://links.mdapi.ch
+            ## 6 characters of [0-9a-zA-Z]: ~5.7e10 slugs, still typeable.
+            - name: DEFAULT_SHORT_CODES_LENGTH
+              value: "6"
+            ## DB_DRIVER is mandatory: without it the image silently falls back to
+            ## its bundled SQLite.
+            - name: DB_DRIVER
+              value: postgres
+            - name: DB_HOST
+              value: shortlinks-pg-rw.shortlinks.svc.cluster.local
+            - name: DB_PORT
+              value: "5432"
+            - name: DB_NAME
+              value: shlink
+            - name: DB_USER
+              value: shlink
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: shortlinks-pg-app
+                  key: password
+            - name: INITIAL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shlink-api-key
+                  key: api-key
+            ## No MaxMind key on this estate; skip the startup download instead of
+            ## retrying it on every boot.
+            - name: SKIP_INITIAL_GEOLITE_DOWNLOAD
+              value: "true"
+            ## The ingress controller is the only hop; trust the cluster pod network
+            ## (node podCIDRs 10.52.0-3.0/24) so the recorded client address is the
+            ## visitor, not the controller.
+            - name: TRUSTED_PROXIES
+              value: 10.52.0.0/16
+            ## RoadRunner starts one PHP worker per visible CPU, and a pod sees all
+            ## 32 host CPUs: 32 workers OOM-killed the container 13 s after boot
+            ## against its 512Mi limit. Two workers serve a family link shortener.
+            - name: WEB_WORKER_NUM
+              value: "2"
+            - name: TASK_WORKER_NUM
+              value: "2"
+            ## Per PHP process, not per pod.
+            - name: MEMORY_LIMIT
+              value: 128M
+          readinessProbe:
+            httpGet:
+              path: /rest/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /rest/health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shlink
+  namespace: shortlinks
+spec:
+  type: ClusterIP
+  selector:
+    app: shlink
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

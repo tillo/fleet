@@ -1,0 +1,142 @@
+namespace:
+  create: false
+  name: sigstore-log
+# The chart builds service names from this, not from the release namespace:
+# without it every wait/createdb URL says trillian-logserver.trillian-system.
+forceNamespace: sigstore-log
+imagePullSecrets:
+  - name: zot-pull
+server:
+  # A durable signing key: the in-memory signer mints a new key on every restart,
+  # which silently invalidates every inclusion proof the trust root names. The
+  # chart's own signer-file wiring mounts the Secret (from rekor-mdapi's ES).
+  signer: /var/run/rekor-signer/key.pem
+  # One replica on an RWO volume: the default rolling update deadlocks (the new
+  # pod waits for the volume, the old one never leaves). Stop the old pod first.
+  # Not type: Recreate: server-side apply cannot switch a live Deployment to it,
+  # because the defaulted rollingUpdate block stays owned by another manager.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  # Weekly Longhorn backup (user decision 2026-12-07). The attestation copies
+  # can be rebuilt from Trillian, but a restore is faster than a rebuild.
+  attestation_storage:
+    persistence:
+      labels:
+        mdapi.ch/backup-class: weekly
+  signerFileSecretOptions:
+    secretName: rekor-signer
+    secretMountPath: /var/run/rekor-signer
+    secretMountSubPath: key.pem
+    privateKeySecretKey: key.pem
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {memory: 512Mi}
+  image:
+    registry: zot.mdapi.ch
+    repository: sigstore/rekor/rekor-server
+    version: v1.6.5@sha256:29ee6c1e9393760a685c84edd8d931afd35ebfe0b99367ff5447ef3d4d335090
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+    hosts:
+      - path: /
+        host: rekor.mdapi.ch
+    tls:
+      - hosts: [rekor.mdapi.ch]
+        secretName: rekor-tls
+createtree:
+  # Keep the completed Job object: a TTL prune leaves Fleet reporting a missing
+  # resource forever, and the GitRepo never reads Ready.
+  ttlSecondsAfterFinished: 31536000
+  resources:
+    requests: {cpu: 50m, memory: 32Mi}
+    limits: {memory: 128Mi}
+  image:
+    registry: zot.mdapi.ch
+    repository: sigstore/scaffolding/createtree
+    version: v0.7.33@sha256:4c845ced03d86217e61652659d0b9718771eb15265d8251173c94c388f0d0aad
+initContainerImage:
+  curl:
+    registry: zot.mdapi.ch
+    repository: curlimages/curl
+    version: 8.17.0
+mysql:
+  enabled: false
+redis:
+  image:
+    registry: zot.mdapi.ch
+    repository: library/redis
+    version: 8.0.6-alpine3.21@sha256:5f61955be8ab2ccee9372b84ae4d4da2e2b156f87281e3f218544055e7ee04d4
+  resources:
+    requests: {cpu: 50m, memory: 32Mi}
+    limits: {memory: 128Mi}
+trillian:
+  forceNamespace: sigstore-log
+  # The subchart renders its own pods; without this they pull anonymously.
+  imagePullSecrets:
+    - name: zot-pull
+  namespace:
+    create: false
+    name: sigstore-log
+  createdb:
+    ttlSecondsAfterFinished: 31536000
+    resources:
+      requests: {cpu: 50m, memory: 32Mi}
+      limits: {memory: 128Mi}
+    image:
+      registry: zot.mdapi.ch
+      repository: sigstore/scaffolding/createdb
+      version: v0.7.33@sha256:16673c1099a5a0d3c2f2addc5cd57708681f03c650a39b08d62260655f304637
+  mysql:
+    enabled: true
+    # The transparency log itself, Trillian tree signing key included: losing
+    # it makes every Rekor and CT entry unverifiable. Weekly Longhorn backup
+    # (user decision 2026-12-07).
+    persistence:
+      labels:
+        mdapi.ch/backup-class: weekly
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {memory: 1Gi}
+    image:
+      registry: zot.mdapi.ch
+      repository: library/mysql
+      version: "8.4@sha256:32e5836cf9530d670b55a27114f647c7d6bca27efacb87b47f83b41e7362c378"
+    args: []
+    # The chart's probes run /etc/init.d/mysql, which only exists in the
+    # trillian-opensource-ci/db_server image; with official mysql:8.4 the pod
+    # never became Ready, the Service had no endpoints and every Trillian pod
+    # waited forever on "waiting for trillian-mysql".
+    livenessProbe:
+      exec: null
+      tcpSocket:
+        port: 3306
+      initialDelaySeconds: 60
+      periodSeconds: 10
+    readinessProbe:
+      exec: null
+      tcpSocket:
+        port: 3306
+      initialDelaySeconds: 10
+      periodSeconds: 10
+  logServer:
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {memory: 512Mi}
+    image:
+      registry: zot.mdapi.ch
+      repository: sigstore/scaffolding/trillian_log_server
+      version: v1.8.0@sha256:ec7c9ee7a48ebdd4ca53ed68e493f1cb389fb7c899f60b9648ff72ab91504f1f
+  logSigner:
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {memory: 512Mi}
+    image:
+      registry: zot.mdapi.ch
+      repository: sigstore/scaffolding/trillian_log_signer
+      version: v1.8.0@sha256:fdb1df30f2adb33f4986d3fe6e298c0b68739b6774bff7c21490a279e2c595d5

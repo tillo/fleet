@@ -1,0 +1,185 @@
+## PV reclaim policy: drift, orphaned storage, backup coverage.
+##
+## ⭐ SINCE 2026-12-07 (infra-b2bz6.1, user decision): every PV is Retain unless
+## kyverno/pv-reclaim-classes (kyverno-mdapi/pv-reclaim-classes.yml) declares its claim or
+## class throwaway; the MutatingPolicy pv-reclaim-policy sets it at PV admission. The hourly
+## f/probe/pv_reclaim_policy_analysis reads the SAME ConfigMap and reports
+##   pv_reclaim_policy_drift{pv,pvc,want,actual}  a bound PV whose policy disagrees
+##   storage_orphan_volume{backend,volume}         a Longhorn volume, RBD image or CephFS
+##                                                 subvolume that no PV references
+## Why: on 2026-12-06 a deleted Fleet BundleDeployment helm-uninstalled Horizon, reclaim
+## Delete took its PKI database with the PVC. Retain turns that mistake into a Released PV
+## (ClusterReleasedPVsOrphaned, batch-jobs/12-batch-jobs.yml) instead of a restore.
+##
+## PREVIOUS HEADER (backup-coverage alarm):
+##
+## ⛔ BOTH RULES HERE WERE DEAD UNTIL 2026-08-31. The header used to describe a
+## gauge `pv_reclaim_policy_violation{namespace,pvc,reason}` combining Delete-policy
+## with SAFE_DELETE patterns, Longhorn recurring-job labels and a BACKED_UP_BY_WINDMILL
+## allowlist. None of that existed: f/probe/pv_reclaim_policy_analysis computed a
+## verdict, printed it and returned WITHOUT pushing anything, so the metric had zero
+## series for its entire life — and PVReclaimPolicyAuditStale, which exists precisely
+## to notice this rule going blind, was dead the same way. A guard and the thing it
+## guards, both silent. Found by the 2026-08-29 alert audit (beads infra-3rm.4).
+##
+## ⭐ THE REWRITE COMPOSES TWO PROBES INSTEAD OF DUPLICATING ONE.
+## f/probe/pvc_backup_coverage already decides "has a backup story" properly —
+## Longhorn recurring-job groups, VolSync, CNPG barman, app-level, exemptions — and
+## publishes pvc_backup_uncovered{pvc="ns/name"}. Re-implementing that here would have
+## produced a tenth duplicate alert pair on top of the nine the audit found. So the
+## reclaim probe now emits only the fact it owns, pv_reclaim_policy_delete, with a
+## matching `pvc` label, and the alert intersects them.
+##
+## Either fact alone is tolerable. Delete-policy with a backup is fine; no backup on a
+## Retain volume still leaves the data on disk. The INTERSECTION is what is not
+## survivable: the data has no copy AND vanishes when the PVC goes.
+##
+## Verified live at rewrite time: 87 Delete-policy PVs, 1 PVC with no backup story, and
+## the join returns exactly that 1 — with the inverse returning 86, which is what
+## proves the join discriminates rather than matching everything.
+##
+## 24h `for:` deliberately wide so transient catalog gaps during
+## namespace creation / chart upgrades don't fire — and aligns with
+## the daily audit cadence (one missed run shouldn't page).
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-pv-reclaim-policy
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-pv-reclaim-policy.coverage
+    rules:
+    - alert: PVReclaimPolicyDrift
+      ## The policy mutates at admission with failurePolicy Ignore, so a Kyverno outage
+      ## lets a PV through on its class default (Delete). 2h = two probe runs: a PV
+      ## created while Kyverno restarted pages; a run that raced a PV's creation does not.
+      expr: pv_reclaim_policy_drift == 1
+      for: 2h
+      labels:
+        service: 'pvc-backups'
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      annotations:
+        summary: 'PV {{ $labels.pv }} ({{ $labels.pvc }}) is {{ $labels.actual }}, should be {{ $labels.want }}'
+        description: |
+          kyverno/pv-reclaim-classes says this volume is {{ $labels.want }}, but its PV
+          reads {{ $labels.actual }}. A Delete PV that should be Retain loses its data
+          the moment its claim is deleted (the 2026-12-06 Horizon wipe).
+          Likely causes: Kyverno was down when the PV was created or updated (the
+          MutatingPolicy pv-reclaim-policy is failurePolicy Ignore), the ConfigMap
+          changed, or someone edited the PV by hand.
+          Fix: `kubectl patch pv {{ $labels.pv }} -p '{"spec":{"persistentVolumeReclaimPolicy":"{{ $labels.want }}"}}'`
+          (the webhook applies the same answer). If the classification is wrong, change
+          kyverno-mdapi/pv-reclaim-classes.yml in fleet instead.
+
+    - alert: StorageVolumeOrphaned
+      ## Storage that outlived its PV: what `kubectl delete pv` leaves of a Retain volume
+      ## (the provisioner skips Retain by design), or a provisioner that failed mid-delete.
+      ## An RBD csi-snap-* image counts as referenced when a VolumeSnapshotContent holds it.
+      ## Ceph is judged from an inventory taken hourly at :10 by the CronJob
+      ## rook-ceph/ceph-volume-inventory, so an image deleted after the listing can look
+      ## orphaned for up to one probe run: 2h rides that out.
+      ## A Longhorn volume kept on purpose carries mdapi.ch/retain-until (<= 30 days).
+      expr: storage_orphan_volume == 1
+      for: 2h
+      labels:
+        service: 'pvc-backups'
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      annotations:
+        summary: '{{ $labels.backend }} volume {{ $labels.volume }} has no PersistentVolume'
+        description: |
+          f/probe/pv_reclaim_policy_analysis found a {{ $labels.backend }} volume that no
+          PersistentVolume references: the data is still on disk but nothing in
+          Kubernetes points at it, so nothing will ever clean it up or back it up.
+          Find its last claim (Longhorn: status.kubernetesStatus; Ceph: `rbd info` /
+          `ceph fs subvolume info` metadata in the rook-ceph-tools pod). Either recreate a
+          PV for it (static PV with the same volumeHandle) or delete it:
+            longhorn: kubectl -n longhorn-system delete volumes.longhorn.io <volume>
+            rbd:      rbd rm ceph-blockpool/<volume>   (rook-ceph-tools)
+            cephfs:   ceph fs subvolume rm ceph-filesystem <volume> csi
+          To keep a Longhorn volume on purpose:
+          `kubectl -n longhorn-system annotate volumes.longhorn.io <volume> mdapi.ch/retain-until=YYYY-MM-DD`.
+
+    - alert: PVMissingBackupStrategy
+      expr: pv_reclaim_policy_delete and on (pvc) pvc_backup_uncovered
+      for: 24h
+      labels:
+        service: 'pvc-backups'
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      annotations:
+        summary: '{{ $labels.pvc }} has no backup AND its PV is reclaimPolicy: Delete'
+        description: |
+          This PVC has no backup story according to f/probe/pvc_backup_coverage — not
+          Longhorn-backed-up, no VolSync, no CNPG barman, not app-level, not exempt —
+          AND the PV bound to it uses reclaimPolicy: Delete. So the data has no copy
+          anywhere and the volume is destroyed when the PVC is removed.
+
+          Fix by removing either half:
+            * give it a backup — a Longhorn recurring-job-group label, a VolSync
+              ReplicationSource, or an entry in the coverage probe's exemptions if it
+              genuinely does not need one;
+            * or remove its pattern from kyverno-mdapi/pv-reclaim-classes.yml, so the
+              policy makes the PV Retain and a deleted PVC leaves the data behind.
+
+          Since 2026-12-07 a Delete PV is one kyverno/pv-reclaim-classes declares
+          throwaway, so this alert means the list calls the volume throwaway while the
+          coverage probe thinks it holds data: settle which is right (exempt it in the
+          coverage probe, or drop its pattern from the ConfigMap).
+
+    - alert: StorageInventoryStale
+      ## The Ceph half of StorageVolumeOrphaned reads a listing the CronJob
+      ## rook-ceph/ceph-volume-inventory writes hourly (infra-b2bz6.1.1). The probe pushes
+      ## its timestamp, or 0 when the ConfigMap is missing, so a dead job cannot read as
+      ## "no orphans". 3h = two missed runs.
+      expr: (time() - storage_inventory_generated_timestamp_seconds) > 3*3600
+      for: 30m
+      labels:
+        service: 'pvc-backups'
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      annotations:
+        summary: '{{ $labels.source }} volume inventory is older than 3h'
+        description: |
+          f/probe/pv_reclaim_policy_analysis compares Ceph RBD images and CephFS
+          subvolumes with the PVs using ConfigMap rook-ceph/ceph-volume-inventory, and
+          that listing is stale or missing, so StorageVolumeOrphaned is blind for Ceph.
+          Check the CronJob: `kubectl -n rook-ceph get jobs -l job-name` /
+          `kubectl -n rook-ceph logs job/<latest ceph-volume-inventory job>`. It uses the
+          read-only cephx key of CephClient volume-inventory (Secret
+          rook-ceph-client-volume-inventory).
+
+    - alert: PVReclaimPolicyAuditStale
+      ## Audit script not pushing fresh metrics: gauge stops updating.
+      ## Pushgateway keeps the last value forever; freshness lives in
+      ## the dedicated _last_run_timestamp_seconds gauge.
+      expr: |
+        (time() - pv_reclaim_policy_analysis_last_run_timestamp_seconds) > 3*3600
+      for: 30m
+      labels:
+        service: 'pvc-backups'
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      annotations:
+        summary: 'PV reclaim policy audit stale (>3h since last successful run)'
+        description: |
+          f/probe/pv_reclaim_policy_analysis hasn't pushed a fresh
+          timestamp gauge in >3h. The hourly schedule is broken or the
+          push to Pushgateway is failing — alert masks the data, fix the
+          probe. While it is stale, PVReclaimPolicyDrift and StorageVolumeOrphaned
+          are blind.

@@ -1,0 +1,43 @@
+# LEARN MODE for the sigstore namespace (P7.3). Logs every new connection INTO and OUT OF
+# the namespace and blocks NOTHING. The callers are known in principle (ingress-nginx to
+# :8080, vmagent to :2112, GitLab CI in-cluster to :8080) and the destinations are few
+# (gitlab.mdapi.ch for OIDC discovery, cm.mdapi.ch for the KEK, DNS), but the endpoint is
+# the same one P7.5's image signing depends on, so the enforced policy is written from a
+# measured window: after >= 7 days, /netpol-learn-analyse sigstore, then replace this file.
+# ⛔ MUST NOT BLOCK: both directions end Log then Allow. Same-namespace traffic and DNS
+# are allowed unlogged first (both stay allowed in the enforced model).
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: learn.sigstore-isolation
+  namespace: sigstore
+spec:
+  order: 600
+  selector: all()
+  types:
+    - Ingress
+    - Egress
+  ingress:
+    - action: Allow
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "sigstore"
+    - action: Log
+    - action: Allow
+  egress:
+    - action: Allow
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == "sigstore"
+    - action: Allow
+      protocol: UDP
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: k8s-app == "kube-dns"
+        ports: [53]
+    - action: Allow
+      protocol: TCP
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: k8s-app == "kube-dns"
+        ports: [53]
+    - action: Log
+    - action: Allow

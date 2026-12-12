@@ -1,0 +1,81 @@
+## Offsite restic backup of tuf-repo, the served TUF repository (infra-r9mzd.126).
+##
+## What is on it: root/targets (offline-signed, also in tuf-baseline) and
+## snapshot/timestamp, re-signed daily by tuf-refresh. Rebuilding from the
+## baseline is safe since mdapi/tuf !7 floors every version at the Unix second,
+## but restoring brings back the exact repository clients have cached, which a
+## rebuild cannot. User decision 2026-12-07: both the floor and this backup.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: volsync-ceph-backup-restic
+  namespace: sigstore
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: akeyless
+  target:
+    name: volsync-ceph-backup-restic
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      data:
+        ## Its own repository and keys (infra-p6q07.10); the Secret name is the
+        ## estate-wide one restic_snapshot_freshness reads.
+        RESTIC_REPOSITORY: "s3:https://s3.us-west-001.backblazeb2.com/saltminio/ceph-backup/tuf-repo"
+        RESTIC_PASSWORD: "{{ .restic_password }}"
+        AWS_ACCESS_KEY_ID: "{{ .b2_key_id }}"
+        AWS_SECRET_ACCESS_KEY: "{{ .b2_app_key }}"
+  data:
+    - secretKey: restic_password
+      remoteRef:
+        key: /mdapi/volsync/repo/tuf-repo/restic-password
+    - secretKey: b2_key_id
+      remoteRef:
+        key: /mdapi/volsync/repo/tuf-repo/b2-key-id
+    - secretKey: b2_app_key
+      remoteRef:
+        key: /mdapi/volsync/repo/tuf-repo/b2-key
+---
+apiVersion: volsync.backube/v1alpha1
+kind: ReplicationSource
+metadata:
+  name: tuf-repo
+  namespace: sigstore
+spec:
+  sourcePVC: tuf-repo
+  trigger:
+    ## Daily at 04:45, after tuf-refresh (04:15) has re-signed snapshot/timestamp.
+    schedule: "45 4 * * *"
+    ## Keep this empty and Fleet-owned. A non-empty `manual` value is a one-off
+    ## bootstrap trigger (set 2026-12-07 to force the first sync); it stays set
+    ## until cleared, and while non-empty VolSync IGNORES `schedule` entirely
+    ## (status WaitingForManual), so the 2026-12-08 run never fired. Pinning ""
+    ## makes a stray out-of-band value surface as a Fleet apply conflict instead
+    ## of quietly stalling the nightly backup.
+    manual: ""
+  restic:
+    repository: volsync-ceph-backup-restic
+    copyMethod: Snapshot
+    ## tuf-repo is ceph-filesystem (CephFS, RWX): the snapshot class must be the
+    ## CephFS driver's, not ceph-block's, or no snapshot is ever produced.
+    volumeSnapshotClassName: ceph-filesystem
+    ## The data is written by uid 65532 (files 65532:65532, dirs setgid 65532,
+    ## group-writable); the namespace enforces PSA restricted, so the mover runs
+    ## as that same non-root user.
+    moverSecurityContext:
+      runAsUser: 65532
+      runAsGroup: 65532
+      fsGroup: 65532
+      runAsNonRoot: true
+      seccompProfile:
+        type: RuntimeDefault
+    ## A handful of small files: the smallest cache is ample.
+    cacheCapacity: 1Gi
+    cacheStorageClassName: volsync-cache
+    pruneIntervalDays: 7
+    retain:
+      daily: 14
+      weekly: 8
+      monthly: 6

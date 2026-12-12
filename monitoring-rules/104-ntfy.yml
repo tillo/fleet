@@ -1,0 +1,132 @@
+## The self-hosted ntfy server (fleet/ntfy) — the pager's out-of-band channel.
+##
+## WHY THIS FILE EXISTS. infra-7lybm: on 2026-12-11 the shared Pushover pool was
+## exhausted and every critical page was dropped with a 429 — including the alert
+## that would have reported it. ntfy is the channel with no quota; this file is
+## its coverage, and an app born without it is an app nobody notices losing.
+##
+## The workload half (kube-state-metrics) and the outside half (blackbox) are both
+## here because either can be true alone: a probe cannot name which deployment
+## died, and replicas Available says nothing about DNS, ingress or TLS.
+##
+## ⛔ DELIBERATELY NO `component` / `team` ON THE PROBE. Those two labels opt the
+## target into the three SyntheticProbe* rules, which are CRITICAL and
+## statuspage-coupled; ntfy is an internal fallback channel, not a public
+## service, so this file re-provides the coverage at warning tier
+## (`statuspage: exclude`) — the same shape 46-kustodyan-probes.yml uses.
+## What that costs, stated: SyntheticProbeTLSExpiringSoon also keys on
+## `component!=""`, so the TLS alert below re-provides it, otherwise the cert
+## would be measured and nothing would alert on it.
+
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: ntfy
+  namespace: monitoring
+  labels:
+    release: rancher-monitoring
+spec:
+  jobName: ntfy
+  prober:
+    url: blackbox.monitoring.svc.cluster.local:9115
+  module: http_2xx
+  targets:
+    staticConfig:
+      static:
+        ## /v1/health is unauthenticated by design (the ACL denies every other
+        ## path), so a 200 here is the server answering, not the WAF.
+        - https://ntfy.mdapi.ch/v1/health
+      labels:
+        probe: ntfy
+        purpose: ntfy
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-ntfy
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-ntfy.synthetic
+    rules:
+    - alert: NtfyEndpointUnreachable
+      ## 2026-11-30 estate-wide hold-back, same as every other blackbox rule:
+      ## silent while the ingress path is failing for everyone.
+      expr: |
+        avg_over_time(probe_success{purpose="ntfy"}[5m]) < 0.8
+        unless on() estate:widespread_outage:holdback
+      for: 10m
+      labels:
+        service: '{{ or $labels.instance "ntfy" }}'
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "ntfy: {{ $labels.instance }} unreachable from outside for 10m"
+        description: |
+          The pager's out-of-band channel is not reachable from outside. Phone
+          pages still go through Pushover while its pool has messages, so this is
+          a warning: the fallback is down, the primary is not.
+
+          If NtfyWorkloadUnavailable is NOT also firing, the pods are up and the
+          fault is in front of them — check, in that order:
+            kubectl -n ntfy get ingress,certificate
+            kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --tail=50 | grep -i ntfy
+            curl -sSo /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://ntfy.mdapi.ch/v1/health
+
+    - alert: NtfyEndpointTLSExpiringSoon
+      expr: |
+        probe_ssl_earliest_cert_expiry{purpose="ntfy"} - time() < 14 * 24 * 3600
+      for: 30m
+      labels:
+        service: '{{ or $labels.instance "ntfy" }}'
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "ntfy: TLS cert for {{ $labels.instance }} expires in {{ $value | humanizeDuration }}"
+        description: |
+          cert-manager renews at 30d remaining; under 14d means renewal has
+          stalled. This host uses the cluster `letsencrypt-prod` issuer with a
+          DNS-01 challenge, so a stalled renewal is usually the TSIG secret or
+          the zone:
+            kubectl -n ntfy get certificate,certificaterequest,order,challenge
+
+  - name: app-ntfy.workload
+    rules:
+    - alert: NtfyWorkloadUnavailable
+      ## Select by NAMESPACE, never by a list of names: the relay added tomorrow
+      ## is then born covered. Both arms are shipped even though only Deployment
+      ## matches today; `deployment=~".+"` / `statefulset=~".+"` are no-ops in
+      ## PromQL and load-bearing for the coverage probe.
+      expr: |
+        ( kube_deployment_spec_replicas{namespace="ntfy", deployment=~".+"}
+          - kube_deployment_status_replicas_available{namespace="ntfy", deployment=~".+"}
+        ) > 0
+        or
+        ( kube_statefulset_replicas{namespace="ntfy", statefulset=~".+"}
+          - kube_statefulset_status_replicas_available{namespace="ntfy", statefulset=~".+"}
+        ) > 0
+      for: 15m
+      labels:
+        service: '{{ or $labels.deployment $labels.statefulset "ntfy" }}'
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "ntfy: {{ or $labels.deployment $labels.statefulset }} has no available replica"
+        description: |
+          One of the two ntfy Deployments has fewer available replicas than
+          desired for 15m. ntfy is single-replica (Recreate) by design: its auth
+          database and message cache are SQLite files, so a roll is a short gap
+          in the fallback channel, not an outage of the Pushover page.
+
+          Check:
+            kubectl -n ntfy get pods,deploy
+            kubectl -n ntfy logs deploy/{{ or $labels.deployment $labels.statefulset }} --tail=80
+            kubectl -n ntfy get externalsecret ntfy-auth

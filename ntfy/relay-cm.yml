@@ -1,0 +1,155 @@
+## Alertmanager webhook -> ntfy relay.
+##
+## Alertmanager's webhook body is its own JSON payload (alerts/labels/annotations);
+## ntfy's JSON publish format is a different shape (topic/message/title/priority).
+## This is the ONE translator between them, so the pager-health alerts can be
+## delivered by a channel that has no monthly quota.
+##
+## Pure render() + a thin HTTP shell: the test drives render() directly and the
+## handler end-to-end against a fake ntfy.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ntfy-relay
+  namespace: ntfy
+data:
+  relay.py: |
+    #!/usr/bin/env python3
+    """
+    Alertmanager webhook -> ntfy relay for pager-health alerts (infra-7lybm).
+
+    WHY. The estate's phone page is Pushover, and its monthly pool is
+    ACCOUNT-WIDE. When the pool is exhausted every page is dropped with a 429 --
+    including the alerts that would report the exhaustion. Alertmanager routes
+    only those pager-health alerts here, and this relay publishes them to the
+    self-hosted ntfy server, which has no quota.
+
+    Body in: Alertmanager's webhook JSON. Body out: ntfy's JSON publish format.
+    Keep this the only translator: a second one would drift.
+    """
+    import base64
+    import json
+    import os
+    import sys
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    ## ntfy priority 1..5. A firing critical is 5 (Android "max": heads-up and
+    ## audible); a resolved page must not buzz, so it is 3. ntfy's Android app
+    ## maps 4-5 to the high-importance channel.
+    PRIORITY = {"critical": 5, "warning": 3, "info": 2}
+    TAGS = {"critical": ["rotating_light"], "warning": ["warning"],
+            "info": ["information_source"]}
+    MAX_MESSAGE = 3500          # ntfy caps the body at 4 KiB; leave title room
+
+
+    def render(payload, topic):
+        """Alertmanager webhook payload -> ntfy JSON publish body.
+
+        Deterministic and side-effect free: the test calls it directly.
+        """
+        alerts = payload.get("alerts") or []
+        labels = payload.get("commonLabels") or {}
+        annot = payload.get("commonAnnotations") or {}
+        status = payload.get("status") or "firing"
+        severity = labels.get("severity") or "warning"
+        name = labels.get("alertname") or "Alertmanager"
+        component = labels.get("component") or "Platform"
+
+        if status == "resolved":
+            title = f"[RESOLVED] {component}: {name}"
+        else:
+            title = f"[FIRING:{len(alerts)}] {component}: {name}"
+
+        lines = []
+        for alert in alerts:
+            summary = (alert.get("annotations") or {}).get("summary")
+            if summary:
+                lines.append(summary)
+        if not lines and annot.get("summary"):
+            lines.append(annot["summary"])
+        description = annot.get("description")
+        if description:
+            lines.extend(["", description])
+        message = "\n".join(lines).strip() or f"{name} {status}"
+
+        body = {
+            "topic": topic,
+            "title": title[:250],
+            "message": message[:MAX_MESSAGE],
+            "priority": 3 if status == "resolved" else PRIORITY.get(severity, 3),
+            "tags": TAGS.get(severity, []),
+        }
+        if payload.get("externalURL"):
+            body["click"] = payload["externalURL"]
+        return body
+
+
+    def publish(body, url, user="", password="", opener=urllib.request.urlopen):
+        """POST one publish body to ntfy. Returns the HTTP status."""
+        request = urllib.request.Request(
+            url.rstrip("/") + "/",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        if user:
+            token = base64.b64encode(f"{user}:{password}".encode()).decode()
+            request.add_header("Authorization", "Basic " + token)
+        with opener(request, timeout=10) as response:
+            return response.status
+
+
+    def make_handler(url, topic, user, password, opener=urllib.request.urlopen):
+        """Build the HTTP handler around one ntfy target (pure, for tests)."""
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/healthz":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"ok")
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path != "/webhook":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    payload = json.loads(self.rfile.read(length) or b"{}")
+                    publish(render(payload, topic), url, user, password, opener)
+                except Exception as exc:            # noqa: BLE001 - boundary
+                    print(f"relay: {type(exc).__name__}: {exc}",
+                          file=sys.stderr, flush=True)
+                    self.send_response(500)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, fmt, *args):
+                print("relay: " + fmt % args, file=sys.stderr, flush=True)
+
+        return Handler
+
+
+    def main():
+        url = os.environ["NTFY_URL"]
+        topic = os.environ["NTFY_TOPIC"]
+        user = os.environ.get("NTFY_USER", "")
+        password = os.environ.get("NTFY_PASS", "")
+        port = int(os.environ.get("BIND_PORT", "8080"))
+        server = ThreadingHTTPServer(
+            ("0.0.0.0", port), make_handler(url, topic, user, password)
+        )
+        print(f"relay: listening :{port} -> {url}/{topic}", flush=True)
+        server.serve_forever()
+
+
+    if __name__ == "__main__":
+        main()

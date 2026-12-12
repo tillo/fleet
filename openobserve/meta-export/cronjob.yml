@@ -1,0 +1,127 @@
+## Daily OpenObserve metadata export (infra-ydify.3, user decision 2026-12-08), moved inside the
+## namespace from the Windmill job f/config_backup/openobserve_meta_backup (export steering
+## rule 1). It complements VolSync's 6-hourly copy of the whole volume with a portable JSON
+## copy that can be re-injected into a fresh or newer OpenObserve. New against the Windmill
+## job: the alert RULES and the folder lists.
+##   fetch  python (stdlib only) runs script.yml as service account o2-meta-export (read-only)
+##          and refuses an export with no dashboards, alerts or destinations.
+##   upload the SHARED upload script (tests/exporter_contract.py).
+## Metric names are the old job's (openobserve_backup_*); job label openobserve_meta_export,
+## idle ceiling 2d. Tests: tests/test_openobserve_meta_export.py.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openobserve-meta-export
+  namespace: openobserve
+  labels:
+    app.kubernetes.io/name: openobserve-meta-export
+spec:
+  schedule: "25 2 * * *"
+  timeZone: Europe/Zurich
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: openobserve-meta-export
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          priorityClassName: mdapi-low
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            fsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            - name: fetch
+              # same python pin as agentgateway-catalog-export: stdlib only, no dependency
+              image: docker.io/library/python:3.15-alpine@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+              imagePullPolicy: IfNotPresent
+              command: ["python3", "/script/meta_export.py"]
+              env:
+                - {name: WORK, value: /work}
+                - name: O2_USER
+                  valueFrom: {secretKeyRef: {name: openobserve-meta-export-o2, key: user}}
+                - name: O2_TOKEN
+                  valueFrom: {secretKeyRef: {name: openobserve-meta-export-o2, key: token}}
+              resources:
+                requests: {cpu: 20m, memory: 64Mi}
+                limits: {memory: 256Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: work, mountPath: /work}
+                - {name: script, mountPath: /script, readOnly: true}
+          containers:
+            - name: upload
+              image: docker.io/rclone/rclone:latest@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -u
+                  # Shared by every in-namespace exporter (tests/exporter_contract.py keeps the copies equal).
+                  # EXPORT_JOB, EXPORT_METRIC, EXPORT_RETAIN come from env; the fetch step left
+                  # $W/status (ok|failed), $W/file and $W/key.
+                  W=${WORK:-/work}; T=${TMPDIR:-/tmp}
+                  ok=0; size=0
+                  if [ "$(cat "$W/status")" = ok ]; then
+                    f=$(cat "$W/file"); key=$(cat "$W/key")
+                    if rclone copyto --s3-no-check-bucket "$f" "rgw:${BUCKET_NAME}/$key" \
+                       && rclone delete --min-age "$EXPORT_RETAIN" "rgw:${BUCKET_NAME}/"; then
+                      ok=1; size=$(wc -c < "$f"); echo "uploaded $key ($size bytes)"
+                    fi
+                  fi
+                  m=$EXPORT_METRIC
+                  printf '# TYPE %s_last_run_success gauge\n%s_last_run_success %s\n# TYPE %s_last_run_timestamp_seconds gauge\n%s_last_run_timestamp_seconds %s\n# TYPE %s_size_bytes gauge\n%s_size_bytes %s\n' \
+                    "$m" "$m" "$ok" "$m" "$m" "$(date +%s)" "$m" "$m" "$size" > "$T/metrics"
+                  auth=$(printf 'pg-writer:%s' "$PUSHGW_WRITER_PASSWORD" | base64 | tr -d '\n')
+                  wget -q -O- --header "Authorization: Basic $auth" --post-file "$T/metrics" \
+                    "http://vmauth-pushgateway.monitoring.svc.cluster.local:8427/metrics/job/$EXPORT_JOB"
+                  echo "success=$ok"
+                  [ "$ok" = 1 ]
+              envFrom:
+                - secretRef: {name: openobserve-meta-export}
+                - configMapRef: {name: openobserve-meta-export}
+              env:
+                - {name: EXPORT_JOB, value: openobserve_meta_export}
+                - {name: EXPORT_METRIC, value: openobserve_backup}
+                - {name: EXPORT_RETAIN, value: 30d}
+                - {name: RCLONE_CONFIG_RGW_TYPE, value: s3}
+                - {name: RCLONE_CONFIG_RGW_PROVIDER, value: Ceph}
+                - {name: RCLONE_CONFIG_RGW_ENDPOINT, value: "https://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:443"}
+                - {name: RCLONE_CONFIG_RGW_REGION, value: us-east-1}
+                - {name: RCLONE_CONFIG_RGW_ENV_AUTH, value: "true"}
+                - {name: RCLONE_CA_CERT, value: /trust/ca-bundle.crt}
+                - {name: RCLONE_CONFIG, value: /tmp/rclone.conf}
+                - {name: HOME, value: /tmp}
+                - name: PUSHGW_WRITER_PASSWORD
+                  valueFrom: {secretKeyRef: {name: pushgw-writer, key: password}}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 256Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: work, mountPath: /work, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+                - {name: trust, mountPath: /trust, readOnly: true}
+          volumes:
+            - {name: work, emptyDir: {sizeLimit: 256Mi}}
+            - {name: tmp, emptyDir: {sizeLimit: 16Mi}}
+            - {name: trust, configMap: {name: mdapi-trust-bundle}}
+            - {name: script, configMap: {name: openobserve-meta-export-script}}

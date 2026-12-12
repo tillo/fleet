@@ -1,0 +1,100 @@
+## Ceph OSD CPU-priority node tuner — the etcd-priority pattern, for storage.
+##
+## An OSD pod requests 250m CPU (fleet rook-ceph-cluster), so the kernel sets its cgroup
+## cpu.weight from that request — a small number against an 8-core CI job or a model
+## server. When a host saturates, OSD threads lose the scheduler and every RBD client on
+## that node sees the stall; the 12-04 wedge ("sda refault", node NotReady) and the 12-09
+## cascade both began with storage latency, not with client IO. Measured 2026-12-10:
+## OSDs use 80-100m each, so the high weight costs nothing at steady state — cpu.weight
+## is work-conserving and only decides who runs FIRST under contention.
+##
+## Same shape as etcd-priority (proved since 2026-06): hostPID to see the host's
+## processes, privileged to write /sys/fs/cgroup, re-applied every 30s because the OSD
+## container scope is recreated on every pod restart and kubelet rewrites cpu.weight.
+## No nodeSelector: quarto runs no OSD and the loop just reports none found.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ceph-osd-priority-script
+  namespace: ceph-osd-priority
+data:
+  prioritize.sh: |
+    #!/bin/sh
+    set -u
+    CG_BASE=/sys/fs/cgroup
+    WEIGHT=10000
+    echo "ceph-osd-priority: starting (cpu.weight=$WEIGHT, 30s loop)"
+    while true; do
+      found=0
+      for d in /proc/[0-9]*; do
+        [ -r "$d/comm" ] || continue
+        [ "$(cat "$d/comm" 2>/dev/null)" = "ceph-osd" ] || continue
+        found=1
+        # cgroup v2 cpu.weight on the OSD container scope AND its pod slice
+        cg=$(awk -F: '/^0::/{print $3}' "$d/cgroup" 2>/dev/null)
+        [ -n "$cg" ] || continue
+        # Logged only when it changes, so the pod's log is the proof of what it did (the
+        # weight is not readable from inside the OSD container itself).
+        for t in "$cg" "${cg%/*}"; do
+          f="${CG_BASE}${t}/cpu.weight"
+          [ -w "$f" ] || continue
+          cur=$(cat "$f" 2>/dev/null)
+          [ "$cur" = "$WEIGHT" ] && continue
+          echo "$WEIGHT" > "$f" 2>/dev/null && echo "ceph-osd-priority: ${t} cpu.weight ${cur:-?} -> $WEIGHT"
+        done
+      done
+      [ "$found" = 0 ] && echo "ceph-osd-priority: no ceph-osd process found on this node"
+      sleep 30
+    done
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ceph-osd-priority
+  namespace: ceph-osd-priority
+  labels:
+    app.kubernetes.io/name: ceph-osd-priority
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ceph-osd-priority
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ceph-osd-priority
+    spec:
+      # No Kubernetes API client and no RBAC binding: no token (infra-p6q07.6).
+      automountServiceAccountToken: false
+      hostPID: true
+      tolerations:
+        - operator: Exists
+      priorityClassName: system-node-critical
+      containers:
+        - name: prioritize
+          image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/scripts/prioritize.sh"]
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+      volumes:
+        - name: script
+          configMap:
+            name: ceph-osd-priority-script
+            defaultMode: 0755
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory

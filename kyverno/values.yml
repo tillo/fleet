@@ -1,0 +1,126 @@
+## Kyverno 1.20 on mdapi-prod — phase 1 (infra-yo6x7.1): engine, reports, no policies.
+## Only the values that differ from the chart default are set, each with its reason.
+
+global:
+  ## Every Kyverno image through the zot pull-through cache (prefix kyverno/** on
+  ## ghcr.io in zot/zot-s3-config-es.yml; Renovate resolves zot.mdapi.ch/kyverno via
+  ## registryAliases). The chart default is reg.kyverno.io, a vanity host in front of
+  ## ghcr.io: the same repositories and tags. Tags are left to the chart, so they move
+  ## with the chart version Renovate bumps and can never drift from it.
+  image:
+    registry: zot.mdapi.ch
+  ## zot refuses anonymous pulls; the Secret comes from the kyverno-mdapi sibling
+  ## bundle (ExternalSecret on its namespace store), which this bundle dependsOn.
+  imagePullSecrets:
+    - name: zot-pull
+
+## The CRDs ship as four rendered raw bundles (kyverno-crds-*), which this bundle
+## dependsOn: with them the release Secret is 96.8% of the 1 MiB limit
+## (tests/test_kyverno_crds_match_controller.py, tools/vendor-kyverno-crds.sh).
+crds:
+  install: false
+
+config:
+  ## Platform namespaces are never sent to the webhook: Harvester, Rancher, Fleet,
+  ## Longhorn, Rook and Kubernetes itself must keep working whatever a policy says, and
+  ## a Harvester upgrade must not wait on a third-party webhook. Background scans still
+  ## REPORT on them (features.backgroundScan.skipResourceFilters), they are only never
+  ## judged at admission. Prefixes need CEL; exact names use the namespaceSelector.
+  webhooks:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - local
+            - longhorn-system
+            - rook-ceph
+            - metallb-system
+  matchConditions:
+    - name: exclude-platform-namespace-prefixes
+      expression: >-
+        !(request.namespace.startsWith('cattle-') ||
+          request.namespace.startsWith('harvester-') ||
+          request.namespace.startsWith('fleet-') ||
+          request.namespace.startsWith('cluster-fleet-'))
+
+features:
+  ## PHASE GUARD: whatever failurePolicy a policy declares, the webhook Kyverno
+  ## registers for it is Ignore. Lifting this is a per-policy decision in phase 5
+  ## (infra-yo6x7.5), never a side effect of adding a policy.
+  forceFailurePolicyIgnore:
+    enabled: true
+  ## Exceptions are the git register (user decision 2026-12-03, infra-yo6x7.4):
+  ## PolicyException objects are honoured ONLY in this namespace, which only this Fleet
+  ## bundle writes to — an exception anywhere else is ignored.
+  policyExceptions:
+    enabled: true
+    namespace: kyverno
+
+admissionController:
+  ## mdapi-critical for the admission webhook only (user, 2026-12-09): it carries the
+  ## pv-reclaim-policy mutation, so a PV bound while it is down keeps Delete instead of
+  ## Retain. Every resource webhook is Ignore and every policy Audit, so nothing else
+  ## waits on Kyverno; background, cleanup and reports take the mdapi-default
+  ## globalDefault.
+  priorityClassName: mdapi-critical
+  ## View role without Secrets (kyverno-mdapi/view-no-secrets.yml, infra-p6q07.11): the
+  ## chart default `view` carries secrets list/watch on Harvester.
+  rbac:
+    viewRoleName: kyverno-view-no-secrets
+  ## 3 replicas over 4 nodes, so a node drain or a wedged node never leaves the webhook
+  ## without an endpoint (the chart enables a PDB whenever replicas > 1).
+  replicas: 3
+  serviceMonitor:
+    enabled: true
+  ## failurePolicy Ignore still WAITS the full timeout before ignoring: a replica on a
+  ## wedged node (two wedges on 2026-12-02/03) would add the chart default 10 s to every
+  ## matched admission, jump and windmill included. 3 s caps that. A policy that needs
+  ## longer (image verification, API lookups) sets its own
+  ## webhookConfiguration.timeoutSeconds, on purpose and in its own MR.
+  container:
+    extraArgs:
+      webhookTimeout: 3
+
+backgroundController:
+  ## View role without Secrets (kyverno-mdapi/view-no-secrets.yml, infra-p6q07.11): the
+  ## chart default `view` carries secrets list/watch on Harvester.
+  rbac:
+    viewRoleName: kyverno-view-no-secrets
+  replicas: 2
+  serviceMonitor:
+    enabled: true
+
+cleanupController:
+  replicas: 2
+  serviceMonitor:
+    enabled: true
+
+reportsController:
+  ## View role without Secrets (kyverno-mdapi/view-no-secrets.yml, infra-p6q07.11): the
+  ## chart default `view` carries secrets list/watch on Harvester.
+  rbac:
+    viewRoleName: kyverno-view-no-secrets
+  replicas: 2
+  serviceMonitor:
+    enabled: true
+  ## The chart default (limit 128Mi) OOM-killed it 186 times in 4 days: every pod
+  ## peaked at 126-127.7 MiB, the limit itself, so the real need is only known to be
+  ## above it (infra-r9mzd.127). Request = the measured steady state. Uncapped at
+  ## 512Mi the leader reached 482 MiB in 14 h (2026-12-07), so the limit is 1Gi,
+  ## at least 2x the measured peak
+  ## (tests/test_kyverno_reports_controller_memory_has_headroom.py).
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 1Gi
+
+## `helm test` pods only (never run by Fleet); same mirror as everything else.
+test:
+  image:
+    registry: zot.mdapi.ch

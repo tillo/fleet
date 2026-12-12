@@ -1,0 +1,80 @@
+# TUF refresh (infra-yo6x7.7.4). Clock origin 2000-01-01, as vmalert-tool runs it.
+# A success within 26 h is silent; 26 h without one fires after the 10 min `for`;
+# a failed job pod fires on its own series only.
+rule_files:
+- monitoring-rules/97-tuf.yml
+evaluation_interval: 1m
+tests:
+- name: a-recent-success-is-silent
+  interval: 1m
+  input_series:
+  # last success 2 h before the evaluation
+  - series: kube_cronjob_status_last_successful_time{namespace="sigstore",cronjob="tuf-refresh"}
+    values: "946677600x180"
+  alert_rule_test:
+  - eval_time: 120m
+    groupname: app-security.tuf
+    alertname: TufRefreshStale
+    exp_alerts: []
+- name: stale-fires-after-the-slack
+  interval: 1m
+  input_series:
+  # last success at t=0; at 25h50m the age is under 26 h, at 26h15m it is over
+  - series: kube_cronjob_status_last_successful_time{namespace="sigstore",cronjob="tuf-refresh"}
+    values: "946684800x1800"
+  alert_rule_test:
+  - eval_time: 1550m
+    groupname: app-security.tuf
+    alertname: TufRefreshStale
+    exp_alerts: []
+  - eval_time: 1575m
+    groupname: app-security.tuf
+    alertname: TufRefreshStale
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-security.tuf
+        alertname: TufRefreshStale
+        namespace: sigstore
+        cronjob: tuf-refresh
+        service: tuf-refresh
+        severity: warning
+        team: mdapi
+        component: Security
+      exp_annotations:
+        summary: "TUF refresh has not succeeded for more than 26 hours"
+        description: |
+          tuf.mdapi.ch serves snapshot and timestamp roles that expire in 7 and 1
+          days. Without a successful refresh the timestamp lapses within a day and
+          every client that verifies through the repository starts failing.
+          Check the last job: kubectl -n sigstore get jobs -l job-name=tuf-refresh
+          and its logs. Fix the key or the volume, then run the job by hand.
+- name: a-failed-job-pod-fires
+  interval: 1m
+  input_series:
+  - series: kube_job_status_failed{namespace="sigstore",job_name="tuf-refresh-28658015"}
+    values: "0x5 1x40"
+  alert_rule_test:
+  - eval_time: 3m
+    groupname: app-security.tuf
+    alertname: TufRefreshFailed
+    exp_alerts: []
+  - eval_time: 30m
+    groupname: app-security.tuf
+    alertname: TufRefreshFailed
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-security.tuf
+        alertname: TufRefreshFailed
+        namespace: sigstore
+        job_name: tuf-refresh-28658015
+        service: tuf-refresh
+        severity: warning
+        team: mdapi
+        component: Security
+      exp_annotations:
+        summary: "TUF refresh job tuf-refresh-28658015 has a failed pod"
+        description: |
+          The refresh job signs snapshot and timestamp with the online keys from
+          the tuf-keys secret. A failure is usually a missing or rotated key, or
+          the ceph-filesystem volume not mounting. The timestamp expires a day
+          after the last success, so treat this as urgent once it repeats.

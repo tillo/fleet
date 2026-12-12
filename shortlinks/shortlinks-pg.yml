@@ -1,0 +1,76 @@
+## Postgres for Shlink. One database, `shlink`, owned by a CNPG-generated role
+## (`shortlinks-pg-app`); the credential never leaves the cluster and is read by
+## the Shlink pod through secretKeyRef.
+##
+## The links are not rebuildable: a short URL and its destination exist only
+## here, and some of those destinations are MeshCentral invite links. Hence the
+## same treatment as every other CNPG cluster — 2 instances, switchover,
+## barman plugin to its own RGW bucket over TLS, daily base backup.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: shortlinks-pg
+  namespace: shortlinks
+spec:
+  ## CNPG creates the instance PVCs itself and re-creates them on every rebuild,
+  ## so the Cluster is the only place this label survives
+  ## (tests/test_cnpg_clusters_declare_backup_class.py).
+  inheritedMetadata:
+    labels:
+      mdapi.ch/backup-class: default
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:16
+  primaryUpdateStrategy: unsupervised
+  ## A restart-requiring change must promote the replica, never restart the
+  ## primary in place (grafana-pg, 2026-09-24).
+  primaryUpdateMethod: switchover
+
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+
+  monitoring:
+    enablePodMonitor: true
+
+  storage:
+    storageClass: harvester-longhorn-2replicas
+    size: 5Gi
+
+  postgresql:
+    parameters:
+      max_connections: "50"
+      shared_buffers: 64MB
+      effective_cache_size: 192MB
+
+  bootstrap:
+    initdb:
+      database: shlink
+      owner: shlink
+
+  ## `serverName` stated explicitly: barman keys the archive by it, so a changed
+  ## default would silently start a new archive and orphan the existing one.
+  plugins:
+    - name: barman-cloud.cloudnative-pg.io
+      isWALArchiver: true
+      parameters:
+        barmanObjectName: shortlinks-pg
+        serverName: shortlinks-pg
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 192Mi
+    limits:
+      cpu: "1"
+      memory: 768Mi
+---
+## NOT a credential: RGW's default zonegroup. CNPG types `region` as a
+## SecretKeySelector, so a constant needs a Secret to be referenced.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cnpg-rgw-region
+  namespace: shortlinks
+stringData:
+  REGION: us-east-1

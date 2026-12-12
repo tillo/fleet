@@ -1,0 +1,47 @@
+# ENFORCING (isolation programme infra-az8.4, task infra-az8.4.2; finding infra-o4i3m).
+#
+# Why: Nextcloud trusts the whole pod CIDR as reverse proxies (trusted_proxies 4 =
+# 10.52.0.0/16), so any pod connecting to apache DIRECTLY could forge X-Forwarded-For,
+# the client IP that brute-force throttling and the audit log rely on.
+#
+# Written from learn.nextcloud-aio-apache (2026-11-16 -> 2026-12-04, journald
+# suppression 0 on every node; ~/nextcloud-aio-apache-netpol-analysis-20261204.md).
+# The only callers, both namespaces alike:
+#   1. ingress-nginx / Traefik (dual list on RKE2 1.36, as in tv): every user path,
+#      and also OnlyOffice callbacks, Talk signalling and the status probe, which all
+#      use the public hostname.
+#   2. notify-push (NEXTCLOUD_URL http://nextcloud-aio-apache) and the nextcloud pod
+#      (start-up wait loop), same namespace.
+#   3. Log then Deny: anything else is refused and leaves a netpol_flows row.
+# TCP 11000 only: UDP 11000 (HTTP/3) saw no flow, ingress-nginx never speaks it.
+# Kubelet probes are not policed (host -> local workload without a HostEndpoint).
+#
+# Revert: git revert this change (Fleet re-creates the object; a kubectl delete buys ~90 s).
+# Pinned by tests/test_nextcloud_aio_apache_enforce_policy.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.nextcloud-aio-apache
+  namespace: envuassu
+spec:
+  order: 500
+  selector: io.kompose.service == "nextcloud-aio-apache"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "rke2-traefik"}
+      destination:
+        ports: [11000]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "envuassu"
+        selector: io.kompose.service in {"nextcloud-aio-notify-push", "nextcloud-aio-nextcloud"}
+      destination:
+        ports: [11000]
+    - action: Log
+    - action: Deny

@@ -1,0 +1,39 @@
+# Lane B pin for the mail server image: an IMMUTABLE version tag minted by the
+# image repo's CI (mdapi/docker-mailserver `.version-tag`), <DMS release>-mdapi.<pipeline>,
+# e.g. 17.0.0-mdapi.1566 runs Dovecot 2.4.1. The digest is what git freezes; Renovate
+# reads the tag, compares versions, and offers a new one as a patch/digest MR.
+# ⛔ NOT `:latest@digest` (which is what this was until 2026-11-24): on that morning a
+# Renovate "Update image digests" MR moved the pin BACK from the DMS 17 build to the
+# frozen Dovecot 2.3 build, because both digests had carried :latest within hours and
+# a digest carries no version. The 2.3 build declares no version, so it can never be
+# proposed against a versioned tag again.
+# The soak is deliberately short-circuited for this package (renovate.json no-soak
+# list): mail is rebuilt every 4h and the tag only changes when the digest does.
+# ⚠️ Strategic merge by container name, so each container's ports/probes/mounts
+# from the chart are preserved. docker-mailserver: only `image` and
+# `imagePullPolicy` are set. metrics-exporter: image + command (see below).
+# ⛔ IfNotPresent, not Always: with an explicit digest, Always re-resolves the
+# tag on every pod start and re-opens the drift this pin exists to close.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: docker-mailserver
+spec:
+  template:
+    spec:
+      containers:
+        - name: docker-mailserver
+          image: zot.mdapi.ch/mdapi/docker-mailserver:17.0.0-mdapi.1692@sha256:a43cfaf19dbbe518e3ed720655b0322c4be0bead508a13f097896b1c3ae3b40f
+          imagePullPolicy: IfNotPresent
+        # Postfix metrics sidecar (2026-12-03): the chart's default image,
+        # blackflysolutions/postfix-exporter, is abandoned (one build, 2022-11-29;
+        # glibc + Go 1.16 with two KEV CVEs) and the chart exposes no way to point
+        # it elsewhere that Renovate could read. Replaced here by the maintained
+        # fork, `-minimal` build (file log source only: no docker/systemd client).
+        # Same flags, port 9154 and metric names; the chart's args are kept.
+        # ⛔ `command` MUST be overridden: the chart hardcodes /bin/postfix_exporter
+        # and the fork is a scratch image whose binary is /postfix_exporter.
+        - name: metrics-exporter
+          image: ghcr.io/hsn723/postfix_exporter:0.21.3-minimal@sha256:a4251a2f3e17d60d4d2517471167cae5aa6677af9b09e77e8ad736055c2d76a6
+          imagePullPolicy: IfNotPresent
+          command: ["/postfix_exporter"]

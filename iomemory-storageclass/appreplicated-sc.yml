@@ -1,0 +1,57 @@
+# App-replicated data belongs on one local replica, not on storage replication (infra-tmore.7).
+#
+# Postgres and Valkey already keep their own copies. Longhorn replication underneath them only
+# buys the illusion of safety and pays for it in rebuild traffic: on 12-09 the storage layer was
+# rebuilding while 81 postgres processes sat in D state on quo, and the rebuild is what walked the
+# stall from one node to the next.
+#
+# This class gives a CNPG instance (or any app that replicates itself) one replica pinned to the
+# node its pod runs on via WaitForFirstConsumer, so the volume is created exactly where the
+# pod schedules. dataLocality is best-effort because Harvester's validator denies strict-local
+# (harvester#5928, not planned); with one replica there is nothing to rebuild either way.
+# The durable copy is the app's peer, not Longhorn.
+#
+# ⚠️ What this class does NOT survive, and the handling every user of it must implement:
+#   * node loss: the replica goes with the node. The PVC becomes unattachable; with CNPG the
+#     instance pod stays Pending and the operator does NOT recreate its PVC. Recovery, measured
+#     2026-12-10 on the kagent-pg-local pilot: delete the POD first and let it go, then delete
+#     the PVC — CNPG then creates a fresh claim and re-clones from a live peer (>=3 instances,
+#     or the loss is the primary's). Deleting pod and PVC together races the operator: it
+#     recreates the pod within seconds on the old claim, pvc-protection then pins the claim in
+#     Terminating and the volume keeps stale data; the way out is `delete pod --force`, after
+#     which the claim finalises and the replacement is cloned. The cloned instance is ready in
+#     well under a minute at these sizes.
+#   * a volume that Longhorn evicts moves its one replica: the pod keeps running over iSCSI
+#     while it copies, which is exactly the rebuild traffic the class exists to avoid. Pin
+#     pods with node affinity if that ever shows up.
+# migratable=false for the same reason: there is nothing to migrate, and the flag otherwise
+# keeps a second engine copy in play.
+#
+# diskSelector "fio" is on every node (measured 2026-12-10, longhorn-system node diskStatus
+# tags: qua fio-hot/fio2a/fio2b, qui fio-hot/fio2, quo fio-hot/fio2, quarto fio-quarto/fio2).
+# Test: tests/test_longhorn_strictlocal_class.py
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: longhorn-appreplicated-1replica
+  annotations:
+    storageclass.mdapi.ch/purpose: "CNPG/Valkey: one replica, created on the pod's node (infra-tmore.7)"
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+# Essential: the replica must be created on the node the pod schedules to. With Immediate
+# binding Longhorn picks a node first and the pod can then be scheduled elsewhere.
+volumeBindingMode: WaitForFirstConsumer
+parameters:
+  numberOfReplicas: "1"
+  # best-effort, not strict-local: Harvester's validator refuses to CREATE any class with
+  # dataLocality strict-local (measured 2026-12-10; harvester#5928 closed as not planned —
+  # strict-local blocks VM live migration). With numberOfReplicas 1 the setting is mostly
+  # moot: WaitForFirstConsumer creates the replica on the scheduling node, and Longhorn
+  # only moves a replica on eviction.
+  dataLocality: best-effort
+  diskSelector: fio
+  fsType: ext4
+  migratable: "false"
+  staleReplicaTimeout: "30"
+  unmapMarkSnapChainRemoved: ignored

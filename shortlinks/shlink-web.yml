@@ -1,0 +1,167 @@
+## The official Shlink web client, served as a static PWA by nginx on 8080.
+##
+## It CANNOT be served under a subpath of go.mdapi.ch without rebuilding the
+## image (package.json `homepage`), which is why it gets its own host.
+##
+## SHLINK_SERVER_API_KEY makes the container write servers.json WITH the admin
+## key in it, and that file is served to whoever loads the page. That is only
+## acceptable because the Ingress below sits behind oauth2-proxy-admin (Keycloak
+## role mdapi-admin): the key never reaches an unauthenticated browser.
+## ⛔ Remove the auth annotations and the key goes public — drop the env first.
+## go.mdapi.ch itself stays public: the short links must open without a login.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shlink-web
+  namespace: shortlinks
+  labels:
+    app: shlink-web
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: shlink-web
+  template:
+    metadata:
+      labels:
+        app: shlink-web
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: web-client
+          image: shlinkio/shlink-web-client:4.9.1@sha256:732c291bcc099d6ff51038bcfba374be87494fa2916683a44d3135ea57cbe935
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: SHLINK_SERVER_URL
+              value: https://go.mdapi.ch
+            - name: SHLINK_SERVER_NAME
+              value: mdapi links
+            - name: SHLINK_SERVER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: shlink-api-key
+                  key: api-key
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: sw-killswitch
+              mountPath: /usr/share/nginx/html/service-worker.js
+              subPath: service-worker.js
+              readOnly: true
+      volumes:
+        - name: sw-killswitch
+          configMap:
+            name: shlink-web-sw-killswitch
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shlink-web
+  namespace: shortlinks
+spec:
+  type: ClusterIP
+  selector:
+    app: shlink-web
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shlink-web
+  namespace: shortlinks
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/auth-url: http://oauth2-proxy-admin.oauth2-proxy.svc.cluster.local/admin/oauth2/auth
+    nginx.ingress.kubernetes.io/auth-signin: https://auth.mdapi.ch/admin/oauth2/start?rd=https://$host$escaped_request_uri
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - links.mdapi.ch
+      secretName: shortlinks-links-tls
+  rules:
+    - host: links.mdapi.ch
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shlink-web
+                port:
+                  name: http
+---
+## The upstream PWA service worker serves the cached app shell for every
+## navigation, so a browser that has it never goes back through the SSO gate:
+## servers.json is then never fetched and the client opens empty. Its only
+## update path is a fetch of /service-worker.js, which the gate answers with a
+## 302, so the update fails silently. This replaces the worker with one that
+## clears its caches and unregisters itself, and the Ingress below serves it
+## WITHOUT auth so stale browsers can pick it up. It holds no secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shlink-web-sw-killswitch
+  namespace: shortlinks
+data:
+  service-worker.js: |
+    self.addEventListener('install', () => self.skipWaiting());
+    self.addEventListener('activate', (event) => {
+      event.waitUntil((async () => {
+        for (const key of await caches.keys()) await caches.delete(key);
+        await self.registration.unregister();
+      })());
+    });
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shlink-web-sw
+  namespace: shortlinks
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - links.mdapi.ch
+      secretName: shortlinks-links-tls
+  rules:
+    - host: links.mdapi.ch
+      http:
+        paths:
+          - path: /service-worker.js
+            pathType: Exact
+            backend:
+              service:
+                name: shlink-web
+                port:
+                  name: http

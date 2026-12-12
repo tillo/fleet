@@ -1,0 +1,823 @@
+## The exporter and its queries for openobserve/vm-exporter (infra-4b4ei.1). Edit
+## queries.yaml, then regenerate queries.json from it (the image has no PyYAML):
+##   python3 tests/test_openobserve_vm_exporter.py --render
+## tests/test_openobserve_vm_exporter.py runs the code below and fails when they differ.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openobserve-vm-exporter
+  namespace: openobserve
+data:
+  exporter.py: |
+    #!/usr/bin/env python3
+    """OpenObserve SQL -> VictoriaMetrics gauges (infra-4b4ei.1).
+
+    Grafana on this estate reads VictoriaMetrics only (no O2 datasource: Grafana OSS has no
+    per-datasource permissions). The dashboards that lived in OpenObserve are rebuilt in
+    Grafana from gauges this job computes: every run executes each query in queries.yaml over
+    its window, as the read-only O2 service account o2-vm-exporter, and imports the result
+    through vmauth (user o2-exporter, /api/v1/import/prometheus only).
+
+    Each value column of a query becomes one gauge o2_<query>_<column>, one sample per result
+    row, labelled by the query's label columns. Cardinality is bounded twice: the SQL must
+    carry a LIMIT no larger than max_series, and rows past max_series are dropped and flagged
+    (o2_exporter_query_truncated). A query that fails is reported (o2_exporter_query_success 0)
+    and never stops the others.
+
+    Environment: O2_URL, O2_USER, O2_TOKEN, VM_IMPORT_URL, VM_USER, VM_PASSWORD, CONFIG
+    (path to queries.json). Stdlib only: the image is python:alpine, which has no PyYAML, so
+    the queries ship as JSON rendered from queries.yaml (a test keeps the two equal).
+    """
+
+    from __future__ import annotations
+
+    import base64
+    import json
+    import math
+    import os
+    import re
+    import sys
+    import time
+    import urllib.request
+    from dataclasses import dataclass
+    from typing import Callable, Iterable
+
+
+    MAX_LABEL_LEN = 120
+    MAX_WINDOW_S = 90 * 86400
+    NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+    LIMIT_RE = re.compile(r"\bLIMIT\s+(\d+)\s*$", re.I)
+    WINDOW_RE = re.compile(r"^(\d+)([smhd])$")
+    UNIT_S = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+    Sample = tuple[str, dict, float]
+
+
+    @dataclass(frozen=True)
+    class Query:
+        name: str
+        help: str
+        window_s: int
+        max_series: int
+        labels: tuple[str, ...]
+        values: tuple[str, ...]
+        sql: str
+
+
+    def parse_window(text: str) -> int:
+        m = WINDOW_RE.match(str(text))
+        if not m:
+            raise ValueError(f"window {text!r}: use <n>s|m|h|d")
+        seconds = int(m.group(1)) * UNIT_S[m.group(2)]
+        if not 0 < seconds <= MAX_WINDOW_S:
+            raise ValueError(f"window {text!r} outside 1s..90d")
+        return seconds
+
+
+    def _columns(raw, field: str, name: str) -> tuple[str, ...]:
+        cols = tuple(raw.get(field) or ())
+        for c in cols:
+            if not NAME_RE.match(c):
+                raise ValueError(f"{name}: {field} column {c!r} is not a metric/label token")
+        return cols
+
+
+    def _parse_query(raw: dict) -> Query:
+        name = raw.get("name", "")
+        if not NAME_RE.match(name):
+            raise ValueError(f"query name {name!r} must match {NAME_RE.pattern}")
+        labels, values = _columns(raw, "labels", name), _columns(raw, "values", name)
+        if not values:
+            raise ValueError(f"{name}: needs at least one value column")
+        if set(labels) & set(values):
+            raise ValueError(f"{name}: a column cannot be both label and value")
+        max_series = int(raw.get("max_series", 0))
+        sql = " ".join(str(raw.get("sql", "")).split())
+        m = LIMIT_RE.search(sql)
+        if not m or not 0 < int(m.group(1)) <= max_series:
+            raise ValueError(f"{name}: SQL must end with LIMIT n, 0 < n <= max_series ({max_series})")
+        return Query(name, str(raw.get("help", "")), parse_window(raw.get("window", "")),
+                     max_series, labels, values, sql)
+
+
+    def parse_config(cfg: dict) -> list[Query]:
+        queries = [_parse_query(raw) for raw in cfg.get("queries", [])]
+        names = [q.name for q in queries]
+        dupes = {n for n in names if names.count(n) > 1}
+        if dupes:
+            raise ValueError(f"duplicate query names: {sorted(dupes)}")
+        return queries
+
+
+    def _number(value) -> float | None:
+        if isinstance(value, bool) or value is None:
+            return None
+        try:
+            f = float(value)
+        except (TypeError, ValueError):
+            return None
+        return f if math.isfinite(f) else None
+
+
+    def _label(value) -> str:
+        return "" if value is None else str(value)[:MAX_LABEL_LEN]
+
+
+    def rows_to_samples(q: Query, rows: list[dict]) -> tuple[list[Sample], bool]:
+        truncated = len(rows) > q.max_series
+        samples: list[Sample] = []
+        for row in rows[: q.max_series]:
+            labels = {c: _label(row.get(c)) for c in q.labels}
+            for col in q.values:
+                v = _number(row.get(col))
+                if v is not None:
+                    samples.append((f"o2_{q.name}_{col}", labels, v))
+        return samples, truncated
+
+
+    def _escape(v: str) -> str:
+        return v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+    def _fmt(v: float) -> str:
+        return str(int(v)) if v.is_integer() else repr(v)
+
+
+    def to_prometheus_text(samples: Iterable[Sample]) -> str:
+        out = []
+        for name, labels, value in samples:
+            lab = ",".join(f'{k}="{_escape(labels[k])}"' for k in sorted(labels))
+            out.append(f"{name}{{{lab}}} {_fmt(value)}\n" if lab else f"{name} {_fmt(value)}\n")
+        return "".join(out)
+
+
+    def run_all(queries: list[Query], search: Callable[[str, int, int], list[dict]],
+                now_us: int, clock: Callable[[], float] = time.monotonic) -> list[Sample]:
+        out: list[Sample] = []
+        for q in queries:
+            tag = {"query": q.name}
+            t0 = clock()
+            try:
+                rows = search(q.sql, now_us - q.window_s * 10**6, now_us)
+            except Exception as e:  # one broken query must not stop the others
+                print(f"query {q.name} failed: {str(e)[:300]}", file=sys.stderr)
+                out += [("o2_exporter_query_success", tag, 0.0),
+                        ("o2_exporter_query_duration_seconds", tag, clock() - t0)]
+                continue
+            samples, truncated = rows_to_samples(q, rows)
+            out += samples
+            out += [("o2_exporter_query_success", tag, 1.0),
+                    ("o2_exporter_query_rows", tag, float(len(rows))),
+                    ("o2_exporter_query_truncated", tag, 1.0 if truncated else 0.0),
+                    ("o2_exporter_query_duration_seconds", tag, clock() - t0)]
+        out.append(("o2_exporter_last_run_timestamp_seconds", {}, now_us / 1e6))
+        return out
+
+
+    def _basic(user: str, secret: str) -> dict:
+        return {"Authorization": "Basic " + base64.b64encode(f"{user}:{secret}".encode()).decode()}
+
+
+    def _post(url: str, body: bytes, headers: dict, timeout: int):
+        req = urllib.request.Request(url, body, headers)
+        return urllib.request.urlopen(req, timeout=timeout)
+
+
+    def o2_search(base: str, auth: dict, post=_post) -> Callable[[str, int, int], list[dict]]:
+        def search(sql: str, start_us: int, end_us: int) -> list[dict]:
+            limit = int(LIMIT_RE.search(sql).group(1))
+            body = {"query": {"sql": sql, "start_time": start_us, "end_time": end_us, "from": 0, "size": limit}}
+            with post(f"{base}/api/default/_search?type=logs", json.dumps(body).encode(),
+                      {"Content-Type": "application/json", **auth}, 120) as r:
+                return json.load(r).get("hits", [])
+        return search
+
+
+    def failed_queries(samples: list[Sample]) -> list[str]:
+        return [s[1]["query"] for s in samples if s[0] == "o2_exporter_query_success" and s[2] == 0.0]
+
+
+    def main(env=os.environ, post=_post, now=time.time) -> int:
+        with open(env.get("CONFIG", "/script/queries.json")) as f:
+            queries = parse_config(json.load(f))
+        search = o2_search(env["O2_URL"].rstrip("/"), _basic(env["O2_USER"], env["O2_TOKEN"]), post)
+        samples = run_all(queries, search, now_us=int(now() * 10**6))
+        headers = {"Content-Type": "text/plain", **_basic(env["VM_USER"], env["VM_PASSWORD"])}
+        with post(env["VM_IMPORT_URL"], to_prometheus_text(samples).encode(), headers, 60) as r:
+            print(f"imported {len(samples)} samples from {len(queries)} queries: HTTP {r.status}")
+        failed = failed_queries(samples)
+        if failed:
+            print(f"failed queries: {failed}", file=sys.stderr)
+        return 0
+
+
+    if __name__ == "__main__":  # pragma: no cover
+        sys.exit(main())
+  queries.yaml: |
+    # O2 SQL -> VictoriaMetrics gauges (infra-4b4ei). Each value column becomes the gauge
+    # o2_<name>_<column>, one sample per row, labelled by the label columns. The SQL must end
+    # with LIMIT n <= max_series. The window is the time range the query reads, ending now.
+    #
+    # ⛔ This repo is mirrored publicly: no hosted-domain or tenant list in any query. Group by
+    # the domain/vhost column instead and let the data name it.
+    #
+    # Live per-request streams (ingress_access, pod_logs) are Cribl rollups instead
+    # (infra-4b4ei.2): querying them every 5 min would re-scan the busiest streams.
+    queries:
+
+    # --- Technitium query log (Grafana Network/technitium) --------------------------------
+    - name: dns_rcode
+      help: DNS queries in the last 5 min by response code and protocol
+      window: 5m
+      max_series: 40
+      labels: [rcode, protocol]
+      values: [queries]
+      sql: >-
+        SELECT rcode, protocol, count(*) AS queries FROM "technitium_queries"
+        GROUP BY rcode, protocol LIMIT 40
+    - name: dns_response_type
+      help: DNS queries in the last 5 min by how they were answered
+      window: 5m
+      max_series: 20
+      labels: [responsetype]
+      values: [queries]
+      sql: >-
+        SELECT responsetype, count(*) AS queries FROM "technitium_queries"
+        GROUP BY responsetype LIMIT 20
+    - name: dns_rtt
+      help: DNS response RTT percentiles (ms) over the last 5 min
+      window: 5m
+      max_series: 1
+      labels: []
+      values: [p50_ms, p95_ms, p99_ms]
+      sql: >-
+        SELECT approx_percentile_cont(responsertt, 0.5) AS p50_ms,
+        approx_percentile_cont(responsertt, 0.95) AS p95_ms,
+        approx_percentile_cont(responsertt, 0.99) AS p99_ms FROM "technitium_queries" LIMIT 1
+    - name: dns_top_qname
+      help: Most-queried names in the last hour
+      window: 1h
+      max_series: 15
+      labels: [qname]
+      values: [queries]
+      sql: >-
+        SELECT qname, count(*) AS queries FROM "technitium_queries"
+        GROUP BY qname ORDER BY queries DESC LIMIT 15
+    - name: dns_top_nxdomain
+      help: Names answered NXDOMAIN most often in the last hour
+      window: 1h
+      max_series: 15
+      labels: [qname]
+      values: [queries]
+      sql: >-
+        SELECT qname, count(*) AS queries FROM "technitium_queries" WHERE rcode = 'NxDomain'
+        GROUP BY qname ORDER BY queries DESC LIMIT 15
+    - name: dns_top_servfail
+      help: Names answered SERVFAIL most often in the last hour
+      window: 1h
+      max_series: 15
+      labels: [qname]
+      values: [queries]
+      sql: >-
+        SELECT qname, count(*) AS queries FROM "technitium_queries" WHERE rcode = 'ServerFailure'
+        GROUP BY qname ORDER BY queries DESC LIMIT 15
+    - name: dns_top_client
+      help: Busiest DNS clients in the last hour
+      window: 1h
+      max_series: 15
+      labels: [client]
+      values: [queries]
+      sql: >-
+        SELECT clientipaddress AS client, count(*) AS queries FROM "technitium_queries"
+        GROUP BY clientipaddress ORDER BY queries DESC LIMIT 15
+
+    # --- NetFlow (Grafana Network/netflow); counts are scaled by the sampling rate ----------
+    - name: netflow_class
+      help: Flows and bytes in the last 5 min by class (NTP sampled 1:100, DNS, everything else)
+      window: 5m
+      max_series: 3
+      labels: [class]
+      values: [flows, bytes]
+      sql: >-
+        SELECT CASE WHEN destinationtransportport = 123 OR sourcetransportport = 123 THEN 'ntp'
+        WHEN destinationtransportport IN (53, 853) OR sourcetransportport IN (53, 853) THEN 'dns'
+        ELSE 'other' END AS class, sum(cast(sampled as bigint)) AS flows,
+        sum(octettotalcount * cast(sampled as bigint)) AS bytes FROM "netflow" GROUP BY class LIMIT 3
+    - name: netflow_vlan_pair
+      help: Flows and bytes in the last hour between /24 networks (NTP and DNS excluded)
+      window: 1h
+      max_series: 30
+      labels: [src_net, dst_net]
+      values: [flows, bytes]
+      sql: >-
+        SELECT concat(split_part(sourceipv4address, '.', 1), '.', split_part(sourceipv4address, '.', 2), '.',
+        split_part(sourceipv4address, '.', 3), '.0/24') AS src_net,
+        concat(split_part(destinationipv4address, '.', 1), '.', split_part(destinationipv4address, '.', 2), '.',
+        split_part(destinationipv4address, '.', 3), '.0/24') AS dst_net,
+        sum(cast(sampled as bigint)) AS flows, sum(octettotalcount * cast(sampled as bigint)) AS bytes
+        FROM "netflow" WHERE NOT (destinationtransportport IN (53, 123, 853) OR sourcetransportport IN (53, 123, 853))
+        GROUP BY src_net, dst_net ORDER BY bytes DESC LIMIT 30
+    - name: netflow_top_talker
+      help: Internal sources with the most bytes in the last hour (NTP and DNS excluded)
+      window: 1h
+      max_series: 15
+      labels: [source]
+      values: [flows, bytes]
+      sql: >-
+        SELECT sourceipv4address AS source, sum(cast(sampled as bigint)) AS flows,
+        sum(octettotalcount * cast(sampled as bigint)) AS bytes FROM "netflow"
+        WHERE NOT (destinationtransportport IN (53, 123, 853) OR sourcetransportport IN (53, 123, 853))
+        GROUP BY sourceipv4address ORDER BY bytes DESC LIMIT 15
+    - name: netflow_top_destination
+      help: Destinations receiving the most bytes in the last hour (NTP and DNS excluded)
+      window: 1h
+      max_series: 15
+      labels: [destination]
+      values: [flows, bytes]
+      sql: >-
+        SELECT destinationipv4address AS destination, sum(cast(sampled as bigint)) AS flows,
+        sum(octettotalcount * cast(sampled as bigint)) AS bytes FROM "netflow"
+        WHERE NOT (destinationtransportport IN (53, 123, 853) OR sourcetransportport IN (53, 123, 853))
+        GROUP BY destinationipv4address ORDER BY bytes DESC LIMIT 15
+    - name: netflow_top_port
+      help: Destination ports with the most flows in the last hour (NTP and DNS excluded)
+      window: 1h
+      max_series: 20
+      labels: [port]
+      values: [flows, bytes]
+      sql: >-
+        SELECT concat(cast(protocolidentifier as varchar), '/', cast(destinationtransportport as varchar)) AS port,
+        sum(cast(sampled as bigint)) AS flows, sum(octettotalcount * cast(sampled as bigint)) AS bytes
+        FROM "netflow" WHERE NOT (destinationtransportport IN (53, 123, 853) OR sourcetransportport IN (53, 123, 853))
+        GROUP BY port ORDER BY flows DESC LIMIT 20
+
+    # --- Plex / Seerr (Grafana Home/media) ---------------------------------------------------
+    - name: plex_status
+      help: Plex sessions, transcodes, buffering, bandwidth and probe (latest 5 min)
+      window: 5m
+      max_series: 1
+      labels: []
+      values: [up, sessions, transcodes, buffering, wan_sessions, bandwidth_kbps]
+      sql: >-
+        SELECT min(plex_up) AS up, max(sessions) AS sessions, max(transcodes) AS transcodes,
+        max(buffering) AS buffering, max(wan_sessions) AS wan_sessions, max(bandwidth_kbps) AS bandwidth_kbps
+        FROM "plex_status" LIMIT 1
+    - name: plex_library
+      help: Items and episodes per Plex library (latest day)
+      window: 1d
+      max_series: 20
+      labels: [library]
+      values: [items, episodes]
+      sql: >-
+        SELECT library, max(items) AS items, max(episodes) AS episodes FROM "plex_library"
+        GROUP BY library LIMIT 20
+    - name: plex_plays_user
+      help: Plays and distinct titles per user, last 7 days
+      window: 7d
+      max_series: 30
+      labels: [plex_user]
+      values: [plays, titles]
+      sql: >-
+        SELECT plex_user, count(*) AS plays, count(distinct coalesce(show, title)) AS titles FROM "plex_plays"
+        WHERE viewed_at IS NOT NULL GROUP BY plex_user ORDER BY plays DESC LIMIT 30
+    - name: plex_plays_title
+      help: Most-played titles, last 7 days
+      window: 7d
+      max_series: 20
+      labels: [title, media_type]
+      values: [plays, users]
+      sql: >-
+        SELECT coalesce(show, title) AS title, media_type, count(*) AS plays, count(distinct plex_user) AS users
+        FROM "plex_plays" WHERE viewed_at IS NOT NULL GROUP BY coalesce(show, title), media_type
+        ORDER BY plays DESC LIMIT 20
+    - name: plex_plays_platform
+      help: Plays per device platform, last 7 days
+      window: 7d
+      max_series: 20
+      labels: [platform]
+      values: [plays, users]
+      sql: >-
+        SELECT device_platform AS platform, count(*) AS plays, count(distinct plex_user) AS users FROM "plex_plays"
+        WHERE viewed_at IS NOT NULL GROUP BY device_platform ORDER BY plays DESC LIMIT 20
+    - name: plex_events
+      help: Plex webhook events in the last 5 min by type
+      window: 5m
+      max_series: 30
+      labels: [event]
+      values: [events]
+      sql: >-
+        SELECT event, count(*) AS events FROM "plex_events" WHERE event NOT LIKE 'zz.%'
+        GROUP BY event LIMIT 30
+    - name: seerr_requests
+      help: Seerr users and requests by state (latest 2 h)
+      window: 2h
+      max_series: 1
+      labels: []
+      values: [users, total, pending, approved, available, declined]
+      sql: >-
+        SELECT max(users) AS users, max(req_total) AS total, max(req_pending) AS pending,
+        max(req_approved) AS approved, max(req_available) AS available, max(req_declined) AS declined
+        FROM "seerr_status" LIMIT 1
+
+    # --- Real-user monitoring (Grafana Platform/sites) ----------------------------------------
+    - name: rum_site
+      help: Page views, sessions and JS errors per site, last hour
+      window: 1h
+      max_series: 40
+      labels: [site]
+      values: [views, sessions, js_errors]
+      sql: >-
+        SELECT service AS site, sum(CASE WHEN type = 'view' THEN 1 ELSE 0 END) AS views,
+        count(distinct session_id) AS sessions, sum(CASE WHEN type = 'error' THEN 1 ELSE 0 END) AS js_errors
+        FROM "_rumdata" GROUP BY service ORDER BY views DESC LIMIT 40
+    - name: rum_web_vitals
+      help: Core Web Vitals p75 per site over the last 24 h (ms; CLS unitless)
+      window: 1d
+      max_series: 40
+      labels: [site]
+      values: [lcp_ms, inp_ms, cls, fcp_ms, views]
+      sql: >-
+        SELECT service AS site, approx_percentile_cont(view_largest_contentful_paint, 0.75) / 1000000 AS lcp_ms,
+        approx_percentile_cont(view_interaction_to_next_paint, 0.75) / 1000000 AS inp_ms,
+        approx_percentile_cont(view_cumulative_layout_shift, 0.75) AS cls,
+        approx_percentile_cont(view_first_contentful_paint, 0.75) / 1000000 AS fcp_ms, count(*) AS views
+        FROM "_rumdata" WHERE type = 'view' GROUP BY service ORDER BY views DESC LIMIT 40
+
+    # --- DMARC aggregate reports (Grafana Platform/mail), by REPORT period ----------------------
+    # A document's _timestamp is its ingest time, so these read 90 days of arrivals and filter on
+    # period_begin; the domain list is the data's own (report_domain), not a list kept here.
+    - name: dmarc_domain
+      help: DMARC messages per reported domain and outcome, report period in the last 7 days
+      window: 7d
+      max_series: 60
+      labels: [domain, aligned, disposition]
+      values: [messages]
+      sql: >-
+        SELECT report_domain AS domain, CASE WHEN align_ok = 1 THEN 'yes' ELSE 'no' END AS aligned,
+        disposition, sum(count) AS messages FROM "dmarc_reports_v2"
+        WHERE period_begin > to_unixtime(now()) - 604800
+        GROUP BY report_domain, aligned, disposition ORDER BY messages DESC LIMIT 60
+    - name: dmarc_reporter
+      help: DMARC messages per reporting organisation, report period in the last 7 days
+      window: 7d
+      max_series: 20
+      labels: [reporter]
+      values: [messages]
+      sql: >-
+        SELECT org_name AS reporter, sum(count) AS messages FROM "dmarc_reports_v2"
+        WHERE period_begin > to_unixtime(now()) - 604800 GROUP BY org_name ORDER BY messages DESC LIMIT 20
+    - name: dmarc_failing_source
+      help: Senders failing DMARC alignment, report period in the last 7 days
+      window: 7d
+      max_series: 25
+      labels: [domain, source_ip, header_from]
+      values: [messages]
+      sql: >-
+        SELECT report_domain AS domain, source_ip, header_from, sum(count) AS messages FROM "dmarc_reports_v2"
+        WHERE period_begin > to_unixtime(now()) - 604800 AND align_ok = 0
+        GROUP BY report_domain, source_ip, header_from ORDER BY messages DESC LIMIT 25
+  queries.json: |
+    {
+     "queries": [
+      {
+       "name": "dns_rcode",
+       "help": "DNS queries in the last 5 min by response code and protocol",
+       "window": "5m",
+       "max_series": 40,
+       "labels": [
+        "rcode",
+        "protocol"
+       ],
+       "values": [
+        "queries"
+       ],
+       "sql": "SELECT rcode, protocol, count(*) AS queries FROM \"technitium_queries\" GROUP BY rcode, protocol LIMIT 40"
+      },
+      {
+       "name": "dns_response_type",
+       "help": "DNS queries in the last 5 min by how they were answered",
+       "window": "5m",
+       "max_series": 20,
+       "labels": [
+        "responsetype"
+       ],
+       "values": [
+        "queries"
+       ],
+       "sql": "SELECT responsetype, count(*) AS queries FROM \"technitium_queries\" GROUP BY responsetype LIMIT 20"
+      },
+      {
+       "name": "dns_rtt",
+       "help": "DNS response RTT percentiles (ms) over the last 5 min",
+       "window": "5m",
+       "max_series": 1,
+       "labels": [],
+       "values": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms"
+       ],
+       "sql": "SELECT approx_percentile_cont(responsertt, 0.5) AS p50_ms, approx_percentile_cont(responsertt, 0.95) AS p95_ms, approx_percentile_cont(responsertt, 0.99) AS p99_ms FROM \"technitium_queries\" LIMIT 1"
+      },
+      {
+       "name": "dns_top_qname",
+       "help": "Most-queried names in the last hour",
+       "window": "1h",
+       "max_series": 15,
+       "labels": [
+        "qname"
+       ],
+       "values": [
+        "queries"
+       ],
+       "sql": "SELECT qname, count(*) AS queries FROM \"technitium_queries\" GROUP BY qname ORDER BY queries DESC LIMIT 15"
+      },
+      {
+       "name": "dns_top_nxdomain",
+       "help": "Names answered NXDOMAIN most often in the last hour",
+       "window": "1h",
+       "max_series": 15,
+       "labels": [
+        "qname"
+       ],
+       "values": [
+        "queries"
+       ],
+       "sql": "SELECT qname, count(*) AS queries FROM \"technitium_queries\" WHERE rcode = 'NxDomain' GROUP BY qname ORDER BY queries DESC LIMIT 15"
+      },
+      {
+       "name": "dns_top_servfail",
+       "help": "Names answered SERVFAIL most often in the last hour",
+       "window": "1h",
+       "max_series": 15,
+       "labels": [
+        "qname"
+       ],
+       "values": [
+        "queries"
+       ],
+       "sql": "SELECT qname, count(*) AS queries FROM \"technitium_queries\" WHERE rcode = 'ServerFailure' GROUP BY qname ORDER BY queries DESC LIMIT 15"
+      },
+      {
+       "name": "dns_top_client",
+       "help": "Busiest DNS clients in the last hour",
+       "window": "1h",
+       "max_series": 15,
+       "labels": [
+        "client"
+       ],
+       "values": [
+        "queries"
+       ],
+       "sql": "SELECT clientipaddress AS client, count(*) AS queries FROM \"technitium_queries\" GROUP BY clientipaddress ORDER BY queries DESC LIMIT 15"
+      },
+      {
+       "name": "netflow_class",
+       "help": "Flows and bytes in the last 5 min by class (NTP sampled 1:100, DNS, everything else)",
+       "window": "5m",
+       "max_series": 3,
+       "labels": [
+        "class"
+       ],
+       "values": [
+        "flows",
+        "bytes"
+       ],
+       "sql": "SELECT CASE WHEN destinationtransportport = 123 OR sourcetransportport = 123 THEN 'ntp' WHEN destinationtransportport IN (53, 853) OR sourcetransportport IN (53, 853) THEN 'dns' ELSE 'other' END AS class, sum(cast(sampled as bigint)) AS flows, sum(octettotalcount * cast(sampled as bigint)) AS bytes FROM \"netflow\" GROUP BY class LIMIT 3"
+      },
+      {
+       "name": "netflow_vlan_pair",
+       "help": "Flows and bytes in the last hour between /24 networks (NTP and DNS excluded)",
+       "window": "1h",
+       "max_series": 30,
+       "labels": [
+        "src_net",
+        "dst_net"
+       ],
+       "values": [
+        "flows",
+        "bytes"
+       ],
+       "sql": "SELECT concat(split_part(sourceipv4address, '.', 1), '.', split_part(sourceipv4address, '.', 2), '.', split_part(sourceipv4address, '.', 3), '.0/24') AS src_net, concat(split_part(destinationipv4address, '.', 1), '.', split_part(destinationipv4address, '.', 2), '.', split_part(destinationipv4address, '.', 3), '.0/24') AS dst_net, sum(cast(sampled as bigint)) AS flows, sum(octettotalcount * cast(sampled as bigint)) AS bytes FROM \"netflow\" WHERE NOT (destinationtransportport IN (53, 123, 853) OR sourcetransportport IN (53, 123, 853)) GROUP BY src_net, dst_net ORDER BY bytes DESC LIMIT 30"
+      },
+      {
+       "name": "netflow_top_talker",
+       "help": "Internal sources with the most bytes in the last hour (NTP and DNS excluded)",
+       "window": "1h",
+       "max_series": 15,
+       "labels": [
+        "source"
+       ],
+       "values": [
+        "flows",
+        "bytes"
+       ],
+       "sql": "SELECT sourceipv4address AS source, sum(cast(sampled as bigint)) AS flows, sum(octettotalcount * cast(sampled as bigint)) AS bytes FROM \"netflow\" WHERE NOT (destinationtransportport IN (53, 123, 853) OR sourcetransportport IN (53, 123, 853)) GROUP BY sourceipv4address ORDER BY bytes DESC LIMIT 15"
+      },
+      {
+       "name": "netflow_top_destination",
+       "help": "Destinations receiving the most bytes in the last hour (NTP and DNS excluded)",
+       "window": "1h",
+       "max_series": 15,
+       "labels": [
+        "destination"
+       ],
+       "values": [
+        "flows",
+        "bytes"
+       ],
+       "sql": "SELECT destinationipv4address AS destination, sum(cast(sampled as bigint)) AS flows, sum(octettotalcount * cast(sampled as bigint)) AS bytes FROM \"netflow\" WHERE NOT (destinationtransportport IN (53, 123, 853) OR sourcetransportport IN (53, 123, 853)) GROUP BY destinationipv4address ORDER BY bytes DESC LIMIT 15"
+      },
+      {
+       "name": "netflow_top_port",
+       "help": "Destination ports with the most flows in the last hour (NTP and DNS excluded)",
+       "window": "1h",
+       "max_series": 20,
+       "labels": [
+        "port"
+       ],
+       "values": [
+        "flows",
+        "bytes"
+       ],
+       "sql": "SELECT concat(cast(protocolidentifier as varchar), '/', cast(destinationtransportport as varchar)) AS port, sum(cast(sampled as bigint)) AS flows, sum(octettotalcount * cast(sampled as bigint)) AS bytes FROM \"netflow\" WHERE NOT (destinationtransportport IN (53, 123, 853) OR sourcetransportport IN (53, 123, 853)) GROUP BY port ORDER BY flows DESC LIMIT 20"
+      },
+      {
+       "name": "plex_status",
+       "help": "Plex sessions, transcodes, buffering, bandwidth and probe (latest 5 min)",
+       "window": "5m",
+       "max_series": 1,
+       "labels": [],
+       "values": [
+        "up",
+        "sessions",
+        "transcodes",
+        "buffering",
+        "wan_sessions",
+        "bandwidth_kbps"
+       ],
+       "sql": "SELECT min(plex_up) AS up, max(sessions) AS sessions, max(transcodes) AS transcodes, max(buffering) AS buffering, max(wan_sessions) AS wan_sessions, max(bandwidth_kbps) AS bandwidth_kbps FROM \"plex_status\" LIMIT 1"
+      },
+      {
+       "name": "plex_library",
+       "help": "Items and episodes per Plex library (latest day)",
+       "window": "1d",
+       "max_series": 20,
+       "labels": [
+        "library"
+       ],
+       "values": [
+        "items",
+        "episodes"
+       ],
+       "sql": "SELECT library, max(items) AS items, max(episodes) AS episodes FROM \"plex_library\" GROUP BY library LIMIT 20"
+      },
+      {
+       "name": "plex_plays_user",
+       "help": "Plays and distinct titles per user, last 7 days",
+       "window": "7d",
+       "max_series": 30,
+       "labels": [
+        "plex_user"
+       ],
+       "values": [
+        "plays",
+        "titles"
+       ],
+       "sql": "SELECT plex_user, count(*) AS plays, count(distinct coalesce(show, title)) AS titles FROM \"plex_plays\" WHERE viewed_at IS NOT NULL GROUP BY plex_user ORDER BY plays DESC LIMIT 30"
+      },
+      {
+       "name": "plex_plays_title",
+       "help": "Most-played titles, last 7 days",
+       "window": "7d",
+       "max_series": 20,
+       "labels": [
+        "title",
+        "media_type"
+       ],
+       "values": [
+        "plays",
+        "users"
+       ],
+       "sql": "SELECT coalesce(show, title) AS title, media_type, count(*) AS plays, count(distinct plex_user) AS users FROM \"plex_plays\" WHERE viewed_at IS NOT NULL GROUP BY coalesce(show, title), media_type ORDER BY plays DESC LIMIT 20"
+      },
+      {
+       "name": "plex_plays_platform",
+       "help": "Plays per device platform, last 7 days",
+       "window": "7d",
+       "max_series": 20,
+       "labels": [
+        "platform"
+       ],
+       "values": [
+        "plays",
+        "users"
+       ],
+       "sql": "SELECT device_platform AS platform, count(*) AS plays, count(distinct plex_user) AS users FROM \"plex_plays\" WHERE viewed_at IS NOT NULL GROUP BY device_platform ORDER BY plays DESC LIMIT 20"
+      },
+      {
+       "name": "plex_events",
+       "help": "Plex webhook events in the last 5 min by type",
+       "window": "5m",
+       "max_series": 30,
+       "labels": [
+        "event"
+       ],
+       "values": [
+        "events"
+       ],
+       "sql": "SELECT event, count(*) AS events FROM \"plex_events\" WHERE event NOT LIKE 'zz.%' GROUP BY event LIMIT 30"
+      },
+      {
+       "name": "seerr_requests",
+       "help": "Seerr users and requests by state (latest 2 h)",
+       "window": "2h",
+       "max_series": 1,
+       "labels": [],
+       "values": [
+        "users",
+        "total",
+        "pending",
+        "approved",
+        "available",
+        "declined"
+       ],
+       "sql": "SELECT max(users) AS users, max(req_total) AS total, max(req_pending) AS pending, max(req_approved) AS approved, max(req_available) AS available, max(req_declined) AS declined FROM \"seerr_status\" LIMIT 1"
+      },
+      {
+       "name": "rum_site",
+       "help": "Page views, sessions and JS errors per site, last hour",
+       "window": "1h",
+       "max_series": 40,
+       "labels": [
+        "site"
+       ],
+       "values": [
+        "views",
+        "sessions",
+        "js_errors"
+       ],
+       "sql": "SELECT service AS site, sum(CASE WHEN type = 'view' THEN 1 ELSE 0 END) AS views, count(distinct session_id) AS sessions, sum(CASE WHEN type = 'error' THEN 1 ELSE 0 END) AS js_errors FROM \"_rumdata\" GROUP BY service ORDER BY views DESC LIMIT 40"
+      },
+      {
+       "name": "rum_web_vitals",
+       "help": "Core Web Vitals p75 per site over the last 24 h (ms; CLS unitless)",
+       "window": "1d",
+       "max_series": 40,
+       "labels": [
+        "site"
+       ],
+       "values": [
+        "lcp_ms",
+        "inp_ms",
+        "cls",
+        "fcp_ms",
+        "views"
+       ],
+       "sql": "SELECT service AS site, approx_percentile_cont(view_largest_contentful_paint, 0.75) / 1000000 AS lcp_ms, approx_percentile_cont(view_interaction_to_next_paint, 0.75) / 1000000 AS inp_ms, approx_percentile_cont(view_cumulative_layout_shift, 0.75) AS cls, approx_percentile_cont(view_first_contentful_paint, 0.75) / 1000000 AS fcp_ms, count(*) AS views FROM \"_rumdata\" WHERE type = 'view' GROUP BY service ORDER BY views DESC LIMIT 40"
+      },
+      {
+       "name": "dmarc_domain",
+       "help": "DMARC messages per reported domain and outcome, report period in the last 7 days",
+       "window": "7d",
+       "max_series": 60,
+       "labels": [
+        "domain",
+        "aligned",
+        "disposition"
+       ],
+       "values": [
+        "messages"
+       ],
+       "sql": "SELECT report_domain AS domain, CASE WHEN align_ok = 1 THEN 'yes' ELSE 'no' END AS aligned, disposition, sum(count) AS messages FROM \"dmarc_reports_v2\" WHERE period_begin > to_unixtime(now()) - 604800 GROUP BY report_domain, aligned, disposition ORDER BY messages DESC LIMIT 60"
+      },
+      {
+       "name": "dmarc_reporter",
+       "help": "DMARC messages per reporting organisation, report period in the last 7 days",
+       "window": "7d",
+       "max_series": 20,
+       "labels": [
+        "reporter"
+       ],
+       "values": [
+        "messages"
+       ],
+       "sql": "SELECT org_name AS reporter, sum(count) AS messages FROM \"dmarc_reports_v2\" WHERE period_begin > to_unixtime(now()) - 604800 GROUP BY org_name ORDER BY messages DESC LIMIT 20"
+      },
+      {
+       "name": "dmarc_failing_source",
+       "help": "Senders failing DMARC alignment, report period in the last 7 days",
+       "window": "7d",
+       "max_series": 25,
+       "labels": [
+        "domain",
+        "source_ip",
+        "header_from"
+       ],
+       "values": [
+        "messages"
+       ],
+       "sql": "SELECT report_domain AS domain, source_ip, header_from, sum(count) AS messages FROM \"dmarc_reports_v2\" WHERE period_begin > to_unixtime(now()) - 604800 AND align_ok = 0 GROUP BY report_domain, source_ip, header_from ORDER BY messages DESC LIMIT 25"
+      }
+     ]
+    }

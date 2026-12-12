@@ -1,0 +1,64 @@
+## Proof for the egress proxy (infra-qo96q.3): reaches a public HTTPS host THROUGH the
+## proxy, so the proxy's access log must show that host.
+##
+## A CronJob, not a Job (infra-r9mzd.167, user decision 2026-12-08): a Job's pod template
+## is immutable, so every Renovate digest bump of the image below failed Fleet's
+## server-side apply and left the whole bundle ErrApplied from 12-08 05:38Z (nothing else
+## in egress-proxy applied). A CronJob's template is mutable, and the Jobs it spawns are
+## not Fleet-owned, so their TTL cannot leave the bundle in WaitApplied either.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: egress-probe
+  namespace: egress-proxy
+  labels: {app.kubernetes.io/name: egress-probe}
+spec:
+  schedule: "17 6 * * *"
+  timeZone: Europe/Zurich
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: {app.kubernetes.io/name: egress-probe}
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 120
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels: {app.kubernetes.io/name: egress-probe}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: probe
+              image: docker.io/library/python:3.15-alpine@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+              imagePullPolicy: IfNotPresent
+              env:
+                - {name: HTTPS_PROXY, value: "http://egress-proxy.egress-proxy.svc.cluster.local:3128"}
+                - {name: NO_PROXY, value: ""}
+              command:
+                - python3
+                - -c
+                - |
+                  import json, urllib.request
+                  for url in ("https://api.github.com/zen", "https://idp.mdapi.ch/realms/tilloch"):
+                      try:
+                          with urllib.request.urlopen(url, timeout=20) as r:
+                              print(json.dumps({"url": url, "status": r.status}))
+                      except Exception as e:
+                          print(json.dumps({"url": url, "error": str(e)[:120]}))
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {memory: 128Mi}

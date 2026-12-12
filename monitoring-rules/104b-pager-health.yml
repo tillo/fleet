@@ -1,0 +1,172 @@
+## Pager health — is the phone page actually working? (infra-7lybm)
+##
+## The failure this guards against: the estate's phone page is Pushover, its
+## monthly pool is ACCOUNT-WIDE (10,000 across every app on the account, shared
+## with colleagues), and when it is exhausted every page is dropped with a 429 —
+## silently, including the alert that would report it. Measured 2026-12-11: the
+## pool was empty from 05:02Z and ~973 vital dispatches failed in 24 h.
+##
+## Two independent signals, deliberately:
+##   1. THE QUOTA ITSELF, read from Pushover's own limits API by
+##      f/probe/pushover_quota_health. This knows the pool is empty no matter WHO
+##      burned it (the account is shared), and it is the only source that sees
+##      the remaining runway.
+##   2. THE DELIVERY PATH, from Alertmanager's own failed counter. It catches a
+##      broken token or a Pushover-side failure that leaves quota in the pool.
+##
+## Routing: PushoverQuotaExhausted and AlertmanagerPushoverDeliveryFailing are
+## routed to the ntfy relay (mdapi-team-vmac.yml) because Pushover cannot deliver
+## them. The two predictor alerts are critical and travel the normal route, which
+## still has quota when they fire — that is the point of a 20 % threshold.
+##
+## Thresholds (chosen 2026-12-11): 20 % left pages while ~2,000 messages remain,
+## which is enough runway to act; the projection pages earlier when the BURN is
+## fast enough to empty the pool before the reset. A probe failure is a warning,
+## not a page: it says the measurement is blind, not that the pager is dead.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-pager-health
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-pager-health.quota
+    rules:
+    - alert: PushoverQuotaLow
+      ## 20 % of the pool left. While the quota IS the pool, a message at this
+      ## point still delivers — so this one travels the normal critical route.
+      expr: pushover_quota_ratio < 0.20 and pushover_quota_remaining > 0
+      for: 30m
+      labels:
+        service: pushover
+        namespace: '{{ if or (eq $labels.namespace "") (eq $labels.namespace "monitoring") }}monitoring{{ else }}{{ $labels.namespace }}{{ end }}'
+        severity: critical
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "Pushover pool: {{ $value | humanizePercentage }} of the monthly quota left"
+        description: |
+          The shared Pushover pool is down to {{ $value | humanizePercentage }}.
+          The pool is ACCOUNT-WIDE: every app on the account and every colleague
+          sharing it draws from the same 10,000. When it reaches zero every page
+          is dropped with a 429, including this alert's successors.
+
+          Read the remaining count and the reset time:
+            kubectl -n monitoring exec vmsingle-mdapi-0 -c vmsingle -- \
+              wget -qO- http://127.0.0.1:8429/api/v1/query?query=pushover_quota_remaining
+          Per-app attribution lives ONLY on the Pushover dashboard
+          (pushover.net/apps/<slug>); the API returns one account-wide number.
+
+    - alert: PushoverQuotaProjectedExhaustion
+      ## The burn is fast enough to empty the pool before the monthly reset.
+      ## 12 h of slope, requiring >8 samples (the probe runs every 5 min), and a
+      ## 30 min hold so a single storm hour does not page on its own.
+      expr: |
+        count_over_time(pushover_quota_remaining[12h]) > 8
+        and predict_linear(pushover_quota_remaining[12h],
+                           scalar(pushover_quota_reset_timestamp_seconds) - time()) < 0
+        and pushover_quota_remaining > 0
+      for: 30m
+      labels:
+        service: pushover
+        namespace: '{{ if or (eq $labels.namespace "") (eq $labels.namespace "monitoring") }}monitoring{{ else }}{{ $labels.namespace }}{{ end }}'
+        severity: critical
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "Pushover pool: projected to empty before the reset ({{ $value | humanize }} left at forecast)"
+        description: |
+          At the last 12 h burn rate the shared Pushover pool reaches zero before
+          the monthly reset. This is the early warning the 2026-12-11 incident
+          did not have: the pool emptied on day 10 and the pager was dead for 20.
+
+          Find the burner before cutting anything. Alertmanager and OpenObserve
+          volume is visible in VictoriaMetrics:
+            sum by (integration) (increase(alertmanager_notifications_total[24h]))
+          Everything else (Windmill, GitLab CI, *arr, colleagues) is ONLY on the
+          Pushover dashboard's per-app chart. Check the dashboard first.
+
+    - alert: PushoverQuotaProbeFailing
+      ## The probe could not read the quota (network, token, API change). Blind
+      ## is not the same as exhausted, so this is a warning and does not page.
+      expr: pushover_quota_probe_success == 0
+      for: 30m
+      labels:
+        service: pushover
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "Pushover quota probe has failed for 30m — the pool is unmeasured"
+        description: |
+          f/probe/pushover_quota_health could not read Pushover's limits API for
+          30m. The quota may be fine, but nobody is measuring it, so the next
+          exhaustion would be invisible again.
+
+          Run it once by hand from Windmill and read the error, then check the
+          token in g/all/PUSHOVER_API_TOKEN (limits.json answers 400 for a
+          deactivated app token; a form-encoded token answers 404 — it must be in
+          the query string).
+
+  - name: app-pager-health.delivery
+    rules:
+    - alert: PushoverQuotaExhausted
+      ## The probe's own reading of zero. Routed to ntfy by mdapi-team-vmac.yml:
+      ## this is precisely the alert Pushover cannot deliver.
+      expr: pushover_quota_remaining <= 0
+      for: 5m
+      labels:
+        service: pushover
+        namespace: monitoring
+        severity: critical
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "Pushover pool is EMPTY — every phone page is being dropped"
+        description: |
+          The account-wide Pushover pool is at zero (pushover_quota_remaining=0),
+          so every critical notification is returning 429 until the monthly reset
+          (pushover_quota_reset_timestamp_seconds). The pager is dead; this page
+          arrived through ntfy, the quota-free fallback.
+
+          Do not debug the Pushover config: it is green, the delivery path works,
+          and the account is simply out of messages. Either buy capacity or cut
+          volume — the decision is recorded in infra-7lybm.
+
+    - alert: AlertmanagerPushoverDeliveryFailing
+      ## The delivery path itself, independent of the quota reading: a broken
+      ## token or a Pushover-side problem with quota left in the pool. Threshold
+      ## >5 in 10m + 10m for separates a real outage from a single 5xx.
+      ## The generic AlertmanagerNotificationsFailing (warning, statuspage-only)
+      ## still fires alongside; this one exists because that one cannot buzz.
+      expr: |
+        sum(increase(alertmanager_notifications_failed_total{integration="pushover",
+                                                            job="vmalertmanager-mdapi"}[10m])) > 5
+      for: 10m
+      labels:
+        service: pushover
+        namespace: monitoring
+        severity: critical
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "Alertmanager: {{ $value | humanize }} Pushover deliveries failed in 10m"
+        description: |
+          More than five Pushover notification attempts failed in ten minutes and
+          kept failing. The phone page is not working. Routed to ntfy by
+          mdapi-team-vmac.yml, because the Pushover copy of this alert fails too.
+
+          Confirm the cause from Alertmanager's own log, not the config:
+            kubectl -n monitoring logs vmalertmanager-mdapi-0 -c alertmanager --since=30m | grep -E '429|pushover'
+          A 429 "account has exceeded its monthly message sending limit" means the
+          pool is empty (see PushoverQuotaExhausted); any other error means the
+          token or Pushover itself.

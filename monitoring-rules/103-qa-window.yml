@@ -1,0 +1,57 @@
+## QA window — the nightly Exoscale SKS pool (ns-less: it is a cloud cluster,
+## epic infra-22b4a.12).
+##
+## The QA platform is not always-on: `f/heal/qa_window` scales the SKS pool
+## `qa` from 0 to 1 at 06:00 and back at 08:30 Europe/Zurich, emitting two
+## Pushgateway gauges. These rules watch the two ways that design fails:
+##   * the pool stays up (a missed scale-down quietly bills the whole day);
+##   * the job cannot read Exoscale or scale the pool at all.
+##
+## INTERNAL component `Security`: QA serves nothing in production, an outage
+## costs one night of IAST/DAST coverage. Warning tier, never statuspage.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: qa-window
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: qa-window.rules
+      rules:
+        - alert: QaWindowNodeUpTooLong
+          ## The window is 2.5h; 12h means the scale-down did not happen and the
+          ## node has been billing since the morning.
+          expr: max(qa_window_nodes) > 0
+          for: 12h
+          labels:
+            service: qa-window
+            severity: warning
+            component: Security
+            team: mdapi
+          annotations:
+            summary: "QA SKS pool has had a node for >12h"
+            description: |
+              qa_window_nodes has been >0 for 12h. The nightly window should leave
+              the pool at 0 nodes; a missed scale-down costs ~CHF 0.20/h.
+                wmill schedule get f/heal/qa_window_down
+                python3 ~/src/qa-window/qa_window.py down
+
+        - alert: QaWindowProbeFailing
+          ## The job pushes 0 when it cannot read Exoscale or scale the pool.
+          expr: qa_window_probe_success == 0
+          for: 30m
+          labels:
+            service: qa-window
+            severity: warning
+            component: Security
+            team: mdapi
+          annotations:
+            summary: "f/heal/qa_window cannot read or scale the QA pool"
+            description: |
+              The QA window job reported qa_window_probe_success=0: Exoscale did
+              not answer, or the pool would not scale. Tonight's IAST/DAST run
+              will not happen.
+                kubectl -n jump exec deploy/jump-bastion -- wmill schedule get f/heal/qa_window
+                # key scope: ~/src/exoscale-qa/cmd/keycheck, item /mdapi/exoscale/qa-sks-key

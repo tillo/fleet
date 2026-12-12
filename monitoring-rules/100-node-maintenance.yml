@@ -1,0 +1,39 @@
+## Planned node maintenance holds back the alerts a drain always trips (infra-r9mzd.140,
+## user decision 2026-12-07; o2 rows infra-cn7yo, infra-zdgop, infra-jg2qr, infra-f33wg).
+##
+## A node window (cordon, paced drain, reboot, uncordon) makes GitLab's single-replica
+## webservice and sidekiq unavailable for ~6 min (HPA min 1 since infra-8f4.43, 2026-11-07),
+## and makes every goldpinger pair to that node time out. On 2026-12-07 two quarto windows
+## paged both. The hold is "any node cordoned now, or in the last 30 min": the pod has
+## to land again and become Ready after the uncordon.
+##
+## ⚠️ It only covers PLANNED work. A node that goes NotReady on its own is not cordoned, so
+## those alerts still page: in the 7 days before this rule, 8 of 11 GitLab/goldpinger
+## episodes were unplanned (the 12-04 qua thrash wedge and other node events).
+## Test: tests/rules/node-maintenance-holdback.test.yml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: node-maintenance
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: estate.node-maintenance
+    rules:
+    - record: estate:node_maintenance:holdback
+      expr: |
+        max(max_over_time(kube_node_spec_unschedulable[30m])) > 0
+    ## Any node NotReady OR cordoned now, or in the last 3 h (o2 infra-pkafi, user
+    ## decision 2026-12-08). Wider than the record above on purpose: it holds only
+    ## mdapi-low workloads in the coverage backstops (40-alert-coverage.yml), which a
+    ## node loss sheds BY DESIGN (higher-priority pods fail over and preempt them).
+    ## 3 h, not 30 min: nothing moves the preemptors back, so a shed pod stays
+    ## Pending for 1-2 h after the node returns (tv/tdarr-node-quarto, 7 episodes in
+    ## the 7 d to 12-08, none of them cleared within 30 min).
+    ## Test: tests/rules/uncovered-workload-shedding-holdback.test.yml
+    - record: estate:node_loss:holdback
+      expr: |
+        max(max_over_time((kube_node_status_condition{condition="Ready",status="true"} == bool 0)[3h:1m])) > 0
+        or on() (max(max_over_time(kube_node_spec_unschedulable[3h])) > 0)
