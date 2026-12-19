@@ -1,0 +1,369 @@
+# ENFORCING two-way isolation of the hosted property envuassu (the En Vuassu community:
+# site, Keycloak + CNPG keycloak-pg, Nextcloud AIO with OnlyOffice, Talk, ClamAV,
+# fulltextsearch, imaginary, notify-push; the mail-reconciler CronJob; the volsync mover).
+# infra-f7vsh, split from infra-simfh (user 2026-12-03: "fix the tenant isolation").
+# Replaces learn.envuassu-isolation, written from its window 2026-12-03 18:39Z -> 12-15
+# (journald suppression 0 on every node; analysis ~/envuassu-netpol-analysis-20261215.md).
+# Replay hit this namespace hardest, so rows were kept only in node-hours that carried no
+# row for a dead or pre-window pod anywhere on that node (1,097 of 1,155), and every
+# caller below is also backed by config. Model: the tenant-onboard skill, as in !3968.
+#
+# What crossed the namespace boundary in the clean node-hours:
+#   in   edge controllers -> site 80, keycloak 8080 (and apache 11000, which
+#        enforce.nextcloud-aio-apache owns at order 500)
+#   in   Talk TURN 3478 TCP+UDP through the LoadBalancer .41 (externalTrafficPolicy
+#        Local): ~3,900 public addresses, the router .254, NAT64 .164.2, edge-dast
+#   in   database callers: see the enforce.* fences (order 500) next to each database
+#   out  every hostname of this tenant resolves to .191 inside the cluster, so
+#        Nextcloud (OIDC to login.envuassu.ch, its own cloud.envuassu.ch) and OnlyOffice
+#        (callbacks to cloud.envuassu.ch) hairpin through the edge on 443
+#   out  the internet: Nextcloud 443/993/587, ClamAV freshclam 443, OnlyOffice 443,
+#        Keycloak 443 (plugin jars from GitHub at start) + 587, the volsync mover -> B2
+#   out  mail-reconciler and the keycloak-pg instance manager -> the kube API on the
+#        three control-plane nodes :6443
+#   out  keycloak-pg -> RGW 443 (barman WAL archive, s3://cnpg-envuassu-keycloak-pg)
+#   out  keycloak -> cribl logstream-leader 8080 (WEBHOOK_HTTP_BASE_PATH, event webhook)
+# Denied on purpose: fulltextsearch (Elasticsearch) probing 169.254.169.254:80 for cloud
+# metadata in 16 hours of the window. The RFC1918/link-local carve-out refuses it.
+#
+# Kubelet probes are not policed (Calico always lets a host reach its own pods).
+# Calico order: Calico policies (500) -> these k8s ones (1000) -> the Log + Deny
+# tail (2000), so a refused connection leaves a netpol_flows row.
+# Revert: git revert (Fleet re-creates; kubectl delete buys ~90 s).
+# Pinned by tests/test_hosted_properties_are_isolated.py.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: envuassu
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-same-namespace
+  namespace: envuassu
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: {}
+  egress:
+    - to:
+        - podSelector: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-edge-site
+  namespace: envuassu
+spec:
+  podSelector:
+    matchLabels:
+      app: envuassu-site
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        ## the edge: ingress-nginx (LAN VIP .191), edge-pp-nginx (behind Envoy .68)
+        ## and Traefik (the RKE2 1.36 dual list), all in kube-system, plus the Envoy
+        ## edge itself for hosts migrated to it (infra-qwet). Same list as
+        ## enforce.nextcloud-aio-apache.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-edge-keycloak
+  namespace: envuassu
+spec:
+  podSelector:
+    matchLabels:
+      app: keycloak
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        ## the edge: ingress-nginx (LAN VIP .191), edge-pp-nginx (behind Envoy .68)
+        ## and Traefik (the RKE2 1.36 dual list), all in kube-system, plus the Envoy
+        ## edge itself for hosts migrated to it (infra-qwet). Same list as
+        ## enforce.nextcloud-aio-apache.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+## cloud.envuassu.ch renews through the namespaced HTTP-01 Issuer (letsencrypt-http01):
+## Let's Encrypt reaches the solver pod through the edge. Not in the window (no renewal
+## fell inside it), so it is allowed from config.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-edge-acme-solver
+  namespace: envuassu
+spec:
+  podSelector:
+    matchLabels:
+      acme.cert-manager.io/http01-solver: "true"
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        ## the edge: ingress-nginx (LAN VIP .191), edge-pp-nginx (behind Envoy .68)
+        ## and Traefik (the RKE2 1.36 dual list), all in kube-system, plus the Envoy
+        ## edge itself for hosts migrated to it (infra-qwet). Same list as
+        ## enforce.nextcloud-aio-apache.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 8089
+---
+## Talk TURN through the nextcloud-aio-talk-public LoadBalancer (192.168.1.41,
+## externalTrafficPolicy Local): clients keep their own address (public, the router .254,
+## NAT64 192.168.164.2), so this is "anyone" on 3478 only. Pods are cut out of the range
+## except the edge-dast exposure scan, which probes the LB from a pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-talk-turn-from-anywhere
+  namespace: envuassu
+spec:
+  podSelector:
+    matchLabels:
+      io.kompose.service: nextcloud-aio-talk
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.52.0.0/16]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dast
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: edge-dast
+      ports:
+        - protocol: TCP
+          port: 3478
+        - protocol: UDP
+          port: 3478
+---
+## CoreDNS by selector: pods reach it by pod IP, never the VIP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dns
+  namespace: envuassu
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+## The internet, but no private range: the carve-out is the containment.
+## Covers mail.mdapi.ch:587 (resolves to the public address), IMAP 993, app store,
+## freshclam, Talk media relayed to public peers, and the volsync mover -> B2.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-internet
+  namespace: envuassu
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+---
+## Hairpin: every envuassu hostname (cloud., login., www.) and idp.mdapi.ch resolve to
+## 192.168.1.191 inside the cluster, and kube-proxy rewrites the VIP to an edge pod
+## BEFORE policy, so select the pods. Every pod: the edge is what any internet client
+## reaches anyway, and Nextcloud, OnlyOffice and Talk all call the public names.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-to-edge
+  namespace: envuassu
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        ## the edge: ingress-nginx (LAN VIP .191), edge-pp-nginx (behind Envoy .68)
+        ## and Traefik (the RKE2 1.36 dual list), all in kube-system, plus the Envoy
+        ## edge itself for hosts migrated to it (infra-qwet). Same list as
+        ## enforce.nextcloud-aio-apache.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+---
+## The kube API: mail-reconciler (kubectl exec occ in the Nextcloud pod) and the CNPG
+## instance manager. The `kubernetes` Service DNATs to the three control-plane nodes.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-kube-api
+  namespace: envuassu
+spec:
+  podSelector:
+    matchLabels:
+      app: mail-reconciler
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.168.1.190/32}
+        - ipBlock: {cidr: 192.168.1.192/32}
+        - ipBlock: {cidr: 192.168.1.193/32}
+      ports:
+        - protocol: TCP
+          port: 6443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-keycloak-pg
+  namespace: envuassu
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: keycloak-pg
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock: {cidr: 192.168.1.190/32}
+        - ipBlock: {cidr: 192.168.1.192/32}
+        - ipBlock: {cidr: 192.168.1.193/32}
+      ports:
+        - protocol: TCP
+          port: 6443
+    ## barman WAL archive and base backups (ObjectStore keycloak-pg ->
+    ## rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:443, targetPort 443).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: rook-ceph
+          podSelector:
+            matchLabels:
+              app: rook-ceph-rgw
+      ports:
+        - protocol: TCP
+          port: 443
+---
+## Keycloak's event webhook (WEBHOOK_HTTP_BASE_PATH) -> Cribl logstream-leader:8080.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-keycloak-webhook
+  namespace: envuassu
+spec:
+  podSelector:
+    matchLabels:
+      app: keycloak
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cribl
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: logstream-leader
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+## Log, then Deny, both ways: k8s NetworkPolicy cannot log. Runs after the k8s
+## policies (order 1000), so it only sees what none of them allowed.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.envuassu-isolation
+  namespace: envuassu
+spec:
+  order: 2000
+  selector: all()
+  types:
+    - Ingress
+    - Egress
+  ingress:
+    - action: Log
+    - action: Deny
+  egress:
+    - action: Log
+    - action: Deny

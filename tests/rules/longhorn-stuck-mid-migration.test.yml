@@ -1,0 +1,38 @@
+# LonghornVolumeStuckMidMigration (infra-r9mzd.106): two engines on one volume for 60 min.
+rule_files:
+- monitoring-rules/19-longhorn-robustness.yml
+evaluation_interval: 1m
+tests:
+- name: two-engines-for-an-hour-fires-a-short-migration-does-not
+  interval: 1m
+  input_series:
+  - series: longhorn_engine_info{volume="pvc-9998",engine="e-0",node="n"}
+    values: 1x130
+  - series: longhorn_engine_info{volume="pvc-9998",engine="e-1",node="n"}
+    values: _x10 1x120
+  - series: longhorn_engine_info{volume="pvc-quick",engine="e-0",node="n"}
+    values: 1x130
+  - series: longhorn_engine_info{volume="pvc-quick",engine="e-1",node="n"}
+    values: _x10 1x15 _x105
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-longhorn-robustness.workload
+    alertname: LonghornVolumeStuckMidMigration
+    exp_alerts: []
+  - eval_time: 75m
+    groupname: app-longhorn-robustness.workload
+    alertname: LonghornVolumeStuckMidMigration
+    exp_alerts:
+    - exp_labels:
+        volume: pvc-9998
+        service: longhorn
+        namespace: longhorn-system
+        severity: warning
+        component: Storage
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: 'Longhorn volume pvc-9998 has had 2 engines for 60 min: a live migration is stuck'
+        description: "Two engines on one volume means a live migration never finished. Until it does,\nevery recurring job on the volume aborts (backups, trim, snapshot cleanup) and its\nconsumers can sit\
+          \ Pending. Find the pod still holding the OLD engine's node and\ndelete only that pod, so the migration completes onto the new node (memory\nlonghorn-invalid-controller-count-is-a-stuck-live-migration):\n\
+          \  kubectl -n longhorn-system get engines.longhorn.io -l longhornvolume=pvc-9998 -o wide\n  kubectl -n longhorn-system get volume pvc-9998 -o jsonpath='{.spec.nodeID} {.spec.migrationNodeID}'\n"

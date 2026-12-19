@@ -1,0 +1,37 @@
+# ENFORCING ingress fence for nextcloud-aio-database, the tenant Nextcloud's Postgres
+# (replaces learn.nextcloud-aio-database, infra-f7vsh; user baseline 2026-12-03: every
+# database is fenced). Window 2026-12-07 -> 12-15, attributed only in node-hours with no
+# replayed rows (~/envuassu-netpol-analysis-20261215.md). Callers seen:
+#   nextcloud-aio-nextcloud -> 5432, every hour Nextcloud ran
+#   nextcloud-aio-notify-push -> 5432 (reads the config and file cache)
+#   openobserve/o2-dbm-collector -> 5432 (nextcloud-aio-database datasource)
+# The one-hour bursts from harvester-cluster-repo, kgw-poc/echo, kagent and others were
+# replayed rows resolved against later IP owners, not callers.
+# Order 500 runs before the namespace's k8s policies, so this alone decides who reaches 5432.
+# Pinned by tests/test_every_database_has_an_ingress_fence.py (DATABASES).
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.nextcloud-aio-database
+  namespace: envuassu
+spec:
+  order: 500
+  selector: io.kompose.service == "nextcloud-aio-database"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: io.kompose.service in {"nextcloud-aio-nextcloud", "nextcloud-aio-notify-push"}
+      destination:
+        ports: [5432]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "openobserve"
+        selector: app.kubernetes.io/name == "o2-dbm-collector"
+      destination:
+        ports: [5432]
+    - action: Log
+    - action: Deny

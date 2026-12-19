@@ -1,0 +1,192 @@
+# app-llm-spend: DeepSeek credit alerts on DAYS OF RUNWAY (balance / 7-day burn),
+# not on a dollar floor or a 24h extrapolation. Pinned shapes, all from the real
+# gauge f/probe/deepseek_balance_health pushes (a step every 4h, held between):
+#   steady burn  — warns below 5 days, goes critical below 2, never both at once
+#   top-up       — clears at once and does NOT reset or offset the burn rate
+#   sudden spike — counts in full: a spike that eats half the credit warns,
+#                  one that leaves weeks of cover does not
+#   zero reading — the shape of a counter reset (drop to 0, come back): critical
+#                  while the balance reads 0, but the drop is NOT counted as spend,
+#                  so nothing fires once the reading recovers
+# Series are sampled every 5m like the scraped Pushgateway gauge (an hourly series
+# would fall out of vmalert's instant-query lookback between samples); h = hours
+# since the vmalert-tool origin. 0.0208333333 per 5m = $6/day, 0.0041666667 = $1.2/day.
+rule_files:
+- monitoring-rules/58-llm-spend.yml
+evaluation_interval: 5m
+tests:
+- name: steady-burn-warns-then-goes-critical
+  interval: 5m
+  input_series:
+  - series: deepseek_balance_usd{job="deepseek_balance_health",namespace="monitoring",service="pushgateway",currency="USD"}
+    values: '60-0.0208333333x2592'
+  alert_rule_test:
+  # h=100: $35 left, 25 spent in the 100 h seen so far (/7 d) -> ~9.8 days: quiet
+  - eval_time: 100h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceLow
+    exp_alerts: []
+  - eval_time: 100h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceCritical
+    exp_alerts: []
+  # h=160: $20 left at ~$5.7/day -> 3.5 days. A 24h linear forecast (20 - 3*6 > 0)
+  # still sees cover here; the runway rule warns.
+  - eval_time: 160h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceLow
+    exp_alerts:
+    - exp_labels: &warn
+        currency: USD
+        job: deepseek_balance_health
+        service: deepseek
+        namespace: litellm
+        severity: warning
+        component: Automation
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "DeepSeek credit runs out in 3.5 days at the 7-day burn rate"
+        description: &desc |
+          deepseek_balance_usd divided by the account's spend over the last 7 days
+          (deepseek:balance_burn_usd_per_day:7d — only DECREASES of the balance,
+          so a top-up neither resets nor offsets it). Warning below 5 days of
+          runway, DeepSeekBalanceCritical below 2. At zero every automation run on
+          a DeepSeek model fails, as it did on 2026-09-30, 10-25 and 10-28.
+          Top up at platform.deepseek.com, then confirm the new figure:
+            f/probe/deepseek_balance_health   (or read its last job log)
+          The balance covers BOTH the Pro and Flash models; it is one account.
+  - eval_time: 160h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceCritical
+    exp_alerts: []
+  # h=204: $9 left at $6/day -> 1.5 days: critical, and the warning has handed over
+  - eval_time: 204h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceLow
+    exp_alerts: []
+  - eval_time: 204h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceCritical
+    exp_alerts:
+    - exp_labels: &crit
+        currency: USD
+        job: deepseek_balance_health
+        service: deepseek
+        namespace: litellm
+        severity: critical
+        component: Automation
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "DeepSeek credit runs out in 1.5 days at the 7-day burn rate"
+        description: *desc
+
+- name: top-up-clears-at-once-and-keeps-the-burn
+  interval: 5m
+  input_series:
+  # $6/day down to $17.25 at h=171, a ~$50 top-up lands at h=171:05, the burn goes on
+  - series: deepseek_balance_usd{job="deepseek_balance_health",namespace="monitoring",service="pushgateway",currency="USD"}
+    values: '60-0.0208333333x2052 67-0.0208333333x528'
+  alert_rule_test:
+  - eval_time: 170h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceLow
+    exp_alerts:
+    - exp_labels: *warn
+      exp_annotations:
+        summary: "DeepSeek credit runs out in 2.9 days at the 7-day burn rate"
+        description: *desc
+  # one hour after the top-up: ~11 days of runway, nothing fires
+  - eval_time: 173h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceLow
+    exp_alerts: []
+  - eval_time: 173h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceCritical
+    exp_alerts: []
+  metricsql_expr_test:
+  # the top-up is an increase: it is neither subtracted from the spend nor a reset
+  - expr: round(deepseek:balance_burn_usd_per_day:7d, 0.5)
+    eval_time: 180h
+    exp_samples:
+    - labels: 'deepseek:balance_burn_usd_per_day:7d{job="deepseek_balance_health",namespace="monitoring",service="pushgateway",currency="USD"}'
+      value: 6
+
+- name: spike-that-eats-half-the-credit-warns
+  interval: 5m
+  input_series:
+  # $1.2/day for a week, then $30 gone in one hour
+  - series: deepseek_balance_usd{job="deepseek_balance_health",namespace="monitoring",service="pushgateway",currency="USD"}
+    values: '60-0.0041666667x2016 21.5-0.0041666667x564'
+  alert_rule_test:
+  - eval_time: 175h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceLow
+    exp_alerts:
+    - exp_labels: *warn
+      exp_annotations:
+        summary: "DeepSeek credit runs out in 3.8 days at the 7-day burn rate"
+        description: *desc
+
+- name: spike-that-leaves-weeks-of-cover-is-quiet
+  interval: 5m
+  input_series:
+  # $1.2/day for a week, then $6.6 gone in one hour: ~21 days still in hand
+  - series: deepseek_balance_usd{job="deepseek_balance_health",namespace="monitoring",service="pushgateway",currency="USD"}
+    values: '60-0.0041666667x2016 45-0.0041666667x564'
+  alert_rule_test:
+  - eval_time: 175h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceLow
+    exp_alerts: []
+  - eval_time: 175h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceCritical
+    exp_alerts: []
+
+- name: zero-reading-is-critical-but-not-counted-as-spend
+  interval: 5m
+  input_series:
+  # $1.2/day from $20, one probe cycle reads 0 (h=168..172), then the real figure
+  # returns. Counted as spend, that $11.6 drop would add ~$1.7/day for a week and
+  # turn ~9 days of runway into ~3.8 (a warning) after the reading has recovered.
+  - series: deepseek_balance_usd{job="deepseek_balance_health",namespace="monitoring",service="pushgateway",currency="USD"}
+    values: '20-0.0041666667x2016 0x47 11.35-0.0041666667x516'
+  alert_rule_test:
+  - eval_time: 171h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceCritical
+    exp_alerts:
+    - exp_labels: *crit
+      exp_annotations:
+        summary: "DeepSeek credit runs out in 0.0 days at the 7-day burn rate"
+        description: *desc
+  - eval_time: 180h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceLow
+    exp_alerts: []
+  - eval_time: 180h
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceCritical
+    exp_alerts: []
+
+- name: gap-in-the-balance-series-keeps-critical-firing
+  interval: 5m
+  input_series:
+  # Steady $6/day burn, critical from ~h=196. On 2026-12-08 the gauge itself went
+  # missing for minutes at a time (01:32-01:45, 08:36-08:43, 10:04-10:39Z); each gap
+  # resolved the alert, and its return opened a new O2 P1 incident and paged again.
+  # Here the gauge is missing for 35 min from h=204: keep_firing_for holds the alert.
+  - series: deepseek_balance_usd{job="deepseek_balance_health",namespace="monitoring",service="pushgateway",currency="USD"}
+    values: '60-0.0208333333x2448 _x6 8.85-0.0208333333x60'
+  alert_rule_test:
+  - eval_time: 204h25m
+    groupname: app-llm-spend.rules
+    alertname: DeepSeekBalanceCritical
+    exp_alerts:
+    - exp_labels: *crit
+      exp_annotations:
+        summary: "DeepSeek credit runs out in 1.5 days at the 7-day burn rate"
+        description: *desc

@@ -1,0 +1,148 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-bootstrap-script
+  namespace: openbao
+data:
+  bootstrap.sh: |
+    #!/bin/sh
+    # Idempotent OpenBao internal-config bootstrap. Safe to re-run any time.
+    # Recreates the structural config that lives in raft (and is otherwise only
+    # imperative): KV v2 mount, kubernetes auth method+config, policies, roles.
+    # Secret VALUES are NOT handled here — those come from the mirror (P2) or the
+    # age cold-export (P3b). This only rebuilds the scaffolding.
+    set -eu
+    export BAO_ADDR="${BAO_ADDR:-https://openbao.openbao.svc:8200}"
+
+    # --- obtain a privileged token -------------------------------------------
+    # DR mode: fresh `bao operator init` root token mounted out-of-band.
+    # Steady mode: k8s-auth as the admin role (SA openbao-admin).
+    if [ -f /bootstrap/root-token ]; then
+      echo "[bootstrap] using root token from mounted Secret (DR mode)"
+      BAO_TOKEN=$(cat /bootstrap/root-token)
+    else
+      echo "[bootstrap] no root-token Secret -> k8s-auth login role=admin"
+      JWT=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)
+      RESP=$(bao write -format=json auth/kubernetes/login role=admin jwt="$JWT")
+      BAO_TOKEN=$(printf '%s' "$RESP" | grep '"client_token"' | head -1 \
+                  | sed -E 's/.*"client_token": ?"([^"]+)".*/\1/')
+    fi
+    [ -n "${BAO_TOKEN:-}" ] || { echo "[bootstrap] FATAL: no token obtained"; exit 1; }
+    export BAO_TOKEN
+
+    # --- 1. KV v2 secrets engine at mdapi/ -----------------------------------
+    if bao secrets list -format=json 2>/dev/null | grep -q '"mdapi/"'; then
+      echo "[bootstrap] kv mdapi/ already enabled"
+    else
+      echo "[bootstrap] enabling kv-v2 at mdapi/"
+      bao secrets enable -path=mdapi -version=2 kv
+    fi
+    # Cap version churn from the hourly mirror (was max_versions=0 = unlimited).
+    bao write mdapi/config max_versions=10
+
+    # --- 2. kubernetes auth method -------------------------------------------
+    if bao auth list -format=json 2>/dev/null | grep -q '"kubernetes/"'; then
+      echo "[bootstrap] kubernetes auth already enabled"
+    else
+      echo "[bootstrap] enabling kubernetes auth"
+      bao auth enable kubernetes
+    fi
+    bao write auth/kubernetes/config \
+      kubernetes_host="https://kubernetes.default.svc" \
+      disable_iss_validation=true
+
+    # --- 3. policies (idempotent overwrite) ----------------------------------
+    bao policy write admin - <<'POL'
+    path "*" { capabilities = ["create","read","update","delete","list","sudo"] }
+    POL
+    bao policy write eso-read - <<'POL'
+    path "mdapi/data/*"     { capabilities = ["read"] }
+    path "mdapi/metadata/*" { capabilities = ["read","list"] }
+    POL
+    # delete on metadata: the mirror prunes keys Akeyless no longer holds (infra-p6q07.14).
+    bao policy write mirror - <<'POL'
+    path "mdapi/data/*"     { capabilities = ["create","update","read"] }
+    path "mdapi/metadata/*" { capabilities = ["list","read","delete"] }
+    POL
+    bao policy write archive-read - <<'POL'
+    path "mdapi/data/*"     { capabilities = ["read"] }
+    path "mdapi/metadata/*" { capabilities = ["list","read"] }
+    POL
+    # windmill-read (infra-az8.19.16): what Windmill's f/secrets/get_secret may read on its
+    # OpenBao fallback, i.e. exactly the items Windmill scripts name. The SAME list is the
+    # Akeyless role windmill-scripts behind g/all/AKEYLESS_ACCESS_ID: a script that needs a new
+    # item gets a line in both. Measured 2026-12-15 by grepping ~/windmill f/ for
+    # '/(mdapi|kyos)/' literals (32 exact items + 3 prefixes; no /kyos/ reads).
+    bao policy write windmill-read - <<'POL'
+    path "mdapi/data/backlog/serve-token" { capabilities = ["read"] }
+    path "mdapi/data/deepseek/api-key" { capabilities = ["read"] }
+    path "mdapi/data/honeypot/trapeye-api/APIBOT_TOKEN" { capabilities = ["read"] }
+    path "mdapi/data/horizon/bmc-renewal/password" { capabilities = ["read"] }
+    path "mdapi/data/keycloak/apibot/password" { capabilities = ["read"] }
+    path "mdapi/data/keycloak/apibot/username" { capabilities = ["read"] }
+    path "mdapi/data/ldap/service-accounts/svc-windmill-rw" { capabilities = ["read"] }
+    path "mdapi/data/litellm/gheim-detector-api-key" { capabilities = ["read"] }
+    path "mdapi/data/mail-mcp/mail-mcp-env/MCP_CLIENT_SECRET" { capabilities = ["read"] }
+    path "mdapi/data/mail/docker-mailserver-env-secret/LDAP_BIND_DN" { capabilities = ["read"] }
+    path "mdapi/data/mail/docker-mailserver-env-secret/LDAP_BIND_PW" { capabilities = ["read"] }
+    path "mdapi/data/mail/oauth-canary-b/password" { capabilities = ["read"] }
+    path "mdapi/data/mail/oauth-canary/password" { capabilities = ["read"] }
+    path "mdapi/data/mail/smtp-senders/windmill" { capabilities = ["read"] }
+    path "mdapi/data/openldap/openldap-env-secret/ADMIN_PASS" { capabilities = ["read"] }
+    path "mdapi/data/openobserve/o2/root-email" { capabilities = ["read"] }
+    path "mdapi/data/openobserve/o2/root-password" { capabilities = ["read"] }
+    path "mdapi/data/openwebui/openwebui-joplin-mcp-client/client-secret" { capabilities = ["read"] }
+    path "mdapi/data/openwebui/openwebui-mail-mcp-client/client-secret" { capabilities = ["read"] }
+    path "mdapi/data/paperless/ldap-bind-password" { capabilities = ["read"] }
+    path "mdapi/data/pushover/o2-api-token" { capabilities = ["read"] }
+    path "mdapi/data/pushover/user-key" { capabilities = ["read"] }
+    path "mdapi/data/sftpgo/keycloak-client-secret" { capabilities = ["read"] }
+    path "mdapi/data/sftpgo/web-admin-password" { capabilities = ["read"] }
+    path "mdapi/data/tv/radarr/api-key" { capabilities = ["read"] }
+    path "mdapi/data/tv/sonarr/api-key" { capabilities = ["read"] }
+    path "mdapi/data/tv/transmission/rpc-password" { capabilities = ["read"] }
+    path "mdapi/data/tv/transmission/rpc-username" { capabilities = ["read"] }
+    path "mdapi/data/windmill/people-inbox-curator/litellm-key" { capabilities = ["read"] }
+    path "mdapi/data/zot/garage-s3-bucket" { capabilities = ["read"] }
+    path "mdapi/data/zot/tsig-secret/tsig-secret-key" { capabilities = ["read"] }
+    path "mdapi/data/zot/zot-auth/password" { capabilities = ["read"] }
+    path "mdapi/data/ilo/*" { capabilities = ["read"] }
+    path "mdapi/data/ldap/service-accounts/*" { capabilities = ["read"] }
+    path "mdapi/data/findmy/icloud/*" { capabilities = ["read"] }
+    POL
+    bao policy write snapshot-read - <<'POL'
+    path "sys/storage/raft/snapshot" { capabilities = ["read"] }
+    POL
+
+    # --- 4. kubernetes-auth roles (idempotent overwrite) ---------------------
+    bao write auth/kubernetes/role/admin \
+      bound_service_account_names=openbao-admin \
+      bound_service_account_namespaces=openbao \
+      policies=admin ttl=1h
+    bao write auth/kubernetes/role/eso \
+      bound_service_account_names=openbao-eso \
+      bound_service_account_namespaces=external-secrets \
+      policies=eso-read ttl=20m
+    bao write auth/kubernetes/role/mirror \
+      bound_service_account_names=openbao-mirror \
+      bound_service_account_namespaces=openbao \
+      policies=mirror ttl=30m
+    # windmill-archive keeps its NAME (f/secrets/get_secret logs in with it) but no longer
+    # reads everything: the `windmill` SA is held by every default-tagged Windmill job.
+    bao write auth/kubernetes/role/windmill-archive \
+      bound_service_account_names=windmill \
+      bound_service_account_namespaces=windmill \
+      policies=windmill-read ttl=20m
+    # The read-all archive: CronJob openbao/openbao-archive (bundle openbao-mirror), its SA only.
+    bao write auth/kubernetes/role/openbao-archive \
+      bound_service_account_names=openbao-archive \
+      bound_service_account_namespaces=openbao \
+      policies=archive-read ttl=20m
+    bao write auth/kubernetes/role/windmill-snapshot \
+      bound_service_account_names=windmill \
+      bound_service_account_namespaces=windmill \
+      policies=snapshot-read ttl=10m
+
+    echo "[bootstrap] OpenBao internal config asserted OK"
+    echo "[bootstrap] policies:"; bao policy list
+    echo "[bootstrap] k8s-auth roles:"; bao list auth/kubernetes/role

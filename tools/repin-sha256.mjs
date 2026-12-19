@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+// repin-sha256 <depName>: re-pin the `*_SHA256` that belongs to a `*_VERSION` Renovate bumped.
+//
+// Renovate's `customManagers:dockerfileVersions` rewrites `ARG <P>_VERSION=` and nothing
+// else, so a version+SHA pair (gh, node, herdr, herdr-core) failed `sha256sum -c` in the
+// build until someone re-pinned it by hand. An image repo's renovate.json runs this as a
+// postUpgradeTask on every update, after the version is written, in that repo's checkout.
+// It lives HERE, not in the image repos: fleet's `renovate` job installs it at
+// /tmp/renovate-tools/repin-sha256.mjs, the only path RENOVATE_ALLOWED_COMMANDS admits, so
+// no updated repo can swap in its own code under the bot token (infra-ik4p.1):
+//
+//   * the `# renovate: ... depName=<dep>` line names the `ARG <P>_VERSION` below it;
+//   * no root Dockerfile, or no `ARG <P>_SHA256` (a Go module, an npm package), means
+//     nothing to do;
+//   * otherwise the one download URL that expands `${<P>_VERSION}` is rendered from the
+//     Dockerfile's ARG defaults, fetched, hashed, and the hash written to `<P>_SHA256`.
+//
+// The hash is of what upstream serves at bump time: the same trust as the hand procedure
+// it replaces (download, `sha256sum`). The pin still guards every later build.
+// Refuses (exit != 0, Renovate marks the MR as an artifact failure) when the URL is not
+// unique or names an ARG with no default, instead of guessing.
+//
+// Node, not Python: the Renovate 45 image ships node and no python3 (infra-3oz8v).
+// Node stdlib only — the job runs it straight from the installed copy.
+
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+// The bot runs `node /tmp/renovate-tools/repin-sha256.mjs {{{depName}}}` through a shell,
+// and RENOVATE_ALLOWED_COMMANDS admits exactly this charset after the script name.
+export const DEP_NAME = /^[A-Za-z0-9@][A-Za-z0-9@._/:-]*$/;
+const URL_STOP = "\\s\"'";
+
+/** A refusal: the task must fail, not guess. */
+export class Refusal extends Error {}
+
+/** Nothing to re-pin for this dependency. */
+export class Skip extends Error {}
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+export function argDefaults(text) {
+  return Object.fromEntries([...text.matchAll(/^ARG ([A-Za-z0-9_]+)=(\S+)$/gm)].map((m) => [m[1], m[2]]));
+}
+
+export function render(url, args) {
+  return url.replace(/\$\{([A-Za-z0-9_]+)\}/g, (_, name) => {
+    if (!Object.hasOwn(args, name)) throw new Refusal(`${url} names \${${name}}, which has no ARG default`);
+    return args[name];
+  });
+}
+
+export function plan(text, dep) {
+  const m = new RegExp(`^# renovate: .*\\bdepName=${escapeRe(dep)}(?:\\s.*)?\\nARG ([A-Z0-9_]+)_VERSION=`, "m").exec(text);
+  if (!m) throw new Skip(`${dep} is not pinned in the Dockerfile`);
+  const prefix = m[1];
+  const shaArg = `${prefix}_SHA256`;
+  if (!new RegExp(`^ARG ${shaArg}=`, "m").test(text)) throw new Skip(`no ${shaArg} next to ${prefix}_VERSION`);
+  const pattern = new RegExp(`https://[^${URL_STOP}]*\\$\\{${prefix}_VERSION\\}[^${URL_STOP}]*`, "g");
+  const urls = [...new Set([...text.matchAll(pattern)].map((u) => u[0]))].sort();
+  if (urls.length !== 1) {
+    throw new Refusal(`${prefix}_VERSION has ${urls.length} download URLs, need exactly 1: ${JSON.stringify(urls)}`);
+  }
+  return { shaArg, url: render(urls[0], argDefaults(text)) };
+}
+
+export function readDockerfile(path) {
+  // A repo that builds from a subdirectory (mdapi/roundcube: apache/Dockerfile) has no
+  // root Dockerfile, so it has no pair this task could re-pin.
+  if (!existsSync(path) || !statSync(path).isFile()) throw new Skip(`no ${path}`);
+  return readFileSync(path, "utf-8");
+}
+
+export function repinned(text, shaArg, digest) {
+  return text.replace(new RegExp(`^ARG ${shaArg}=\\S+$`, "gm"), `ARG ${shaArg}=${digest}`);
+}
+
+export async function downloadSha256(url) {
+  // releases.herdr.dev answers a library's default agent with 403.
+  const resp = await fetch(url, {
+    headers: { "User-Agent": "repin-sha256 (Renovate postUpgradeTask)" },
+    signal: AbortSignal.timeout(300_000),
+  });
+  if (!resp.ok) throw new Refusal(`GET ${url} answered HTTP ${resp.status}`);
+  const digest = createHash("sha256");
+  for await (const chunk of resp.body) digest.update(chunk);
+  return digest.digest("hex");
+}
+
+export function parseArgs(argv) {
+  let dockerfile = "Dockerfile";
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--dockerfile" && i + 1 < argv.length) dockerfile = argv[++i];
+    else rest.push(argv[i]);
+  }
+  if (rest.length !== 1) throw new Refusal("usage: repin-sha256 <depName> [--dockerfile PATH]");
+  return { dep: rest[0], dockerfile };
+}
+
+export async function main(argv, fetchSha = downloadSha256, log = console.log) {
+  const a = parseArgs(argv);
+  if (!DEP_NAME.test(a.dep)) throw new Refusal(`refusing depName ${JSON.stringify(a.dep)}`);
+  let text, p;
+  try {
+    text = readDockerfile(a.dockerfile);
+    p = plan(text, a.dep);
+  } catch (e) {
+    if (!(e instanceof Skip)) throw e;
+    log(`repin-sha256: ${e.message}; nothing to do`);
+    return 0;
+  }
+  const digest = await fetchSha(p.url);
+  writeFileSync(a.dockerfile, repinned(text, p.shaArg, digest), "utf-8");
+  log(`repin-sha256: ${p.shaArg}=${digest} (${p.url})`);
+  return 0;
+}
+
+// Run as a command only when this file IS argv[1]; imported (a test, `node -e`), it
+// only exports. argv[1] may be missing or not a path at all, which is "not us".
+function invokedDirectly() {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+if (invokedDirectly()) {
+  main(process.argv.slice(2)).then(
+    (rc) => process.exit(rc),
+    (e) => {
+      console.error(`repin-sha256: ${e.message}`);
+      process.exit(1);
+    },
+  );
+}

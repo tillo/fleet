@@ -1,0 +1,51 @@
+# Host services must win the disk queue over pods during an OSD stall (infra-tmore.5/.11).
+#
+# The OS logical volume shares the P420i/P408i controller with the Ceph OSD drives on every
+# node (measured 2026-12-10, infra-tmore.5), so a pod writing hard can starve kubelet's
+# heartbeat and journald behind it. That is the first link of the 12-09 cascade: the node
+# stops answering before anything about Ceph is visibly wrong. The p420i queue cap
+# (95d_p420i_queue_cap.yaml) bounds how many slots one OSD can hold; this CR decides who wins
+# the slots that remain.
+#
+# cgroup v2 io.weight is per-slice and sits at 'default 100' everywhere today. Raising
+# system.slice to 500 gives kubelet, containerd, journald and systemd 5x the share of any
+# device (including the OS disk) that kubepods.slice gets, without capping the pods: when the
+# node is idle nothing changes, and under contention host services stay responsive long
+# enough to log, report and drain instead of being killed by their own watchdogs.
+#
+# 500, not 1000: the 11-05 queue-cap A/B showed the OS disk starves by an order of magnitude,
+# so 5x closes the gap; higher only steals throughput from tenants that are otherwise fine.
+#
+# Effect is live from the boot stage (set-property applies it without a reboot) and survives
+# reboots through the drop-in, which is re-written every boot since /etc is an overlay on
+# /run. Rollback: remove this file from git and reboot; live undo is
+# `systemctl set-property system.slice IOWeight=100`.
+# Test: tests/test_system_slice_io_weight.py
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-system-slice-io-weight
+spec:
+  matchSelector:
+    harvesterhci.io/managed: "true"
+  filename: 96d_system_slice_io_weight.yaml
+  contents: |
+    # Managed by CloudInit mdapi-system-slice-io-weight (fleet harvester-node-config/system-slice-io-weight.yml).
+    # harvester-node-manager reverts local edits: change it in git.
+    name: "io: give system.slice 5x the IO share of kubepods (io.weight 500 vs default 100) so kubelet, containerd and journald stay responsive while a Ceph OSD saturates the shared controller (infra-tmore.11)."
+    stages:
+      boot:
+        - name: "system.slice IOWeight 500"
+          files:
+            - path: /etc/systemd/system/system.slice.d/50-io-weight.conf
+              permissions: 420
+              owner: 0
+              group: 0
+              content: |
+                # fleet harvester-node-config/system-slice-io-weight.yml (infra-tmore.11).
+                # Host services outrank pod IO under contention; see the CR's git header.
+                [Slice]
+                IOWeight=500
+          commands:
+            - systemctl daemon-reload
+            - systemctl set-property system.slice IOWeight=500

@@ -1,0 +1,34 @@
+## StorageClass for the VolSync restic POINT-IN-TIME clone: the temporary PVC
+## `volsync-<name>-src` that VolSync creates from the source snapshot for the mover
+## and deletes at cleanup. Longhorn-backed ReplicationSources set it via
+## restic.storageClassName (tests/test_volsync_pit_class_disables_data_locality.py).
+##
+## dataLocality: disabled — WHY: left unset, the PiT clone inherits the source
+## PVC's best-effort class. A normal sync deletes it in ~70 s, but while a mover
+## retries (2026-12-17: the B2 storage cap made openwebui fail ~47 times over
+## 2.5 h, infra-rgwup) the clone stays attached and every retry landing off the
+## replica's node starts a local rebuild; each rebuild leaves a system snapshot
+## (auto-cleanup-system-generated-snapshot=false). Five of them tripped
+## LonghornVolumeSnapshotsNearMax (O2 infra-cokig) on a volume that is deleted
+## with the sync and never backed up. Disabled, the engine reads the single
+## replica over the network: no rebuild, no snapshot, and no throwaway local copy.
+##
+## 1 replica: the clone lives for one sync and is recreated on retry if a node
+## fails. fsType ext4 matches the Longhorn source volumes (harvester-longhorn-2replicas,
+## longhorn-iomemory-2replicas); no mkfsParams — the clone carries the source's
+## filesystem and ownership, it is never formatted.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: volsync-pit
+  annotations:
+    storageclass.mdapi.ch/purpose: "VolSync restic temporary PiT clone, no data locality"
+provisioner: driver.longhorn.io
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  numberOfReplicas: "1"
+  staleReplicaTimeout: "2880"
+  fsType: "ext4"
+  dataLocality: "disabled"

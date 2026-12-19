@@ -1,0 +1,81 @@
+## Retain by default, Delete only for declared throwaway volumes (infra-b2bz6.1, user
+## decision 2026-12-07). Kubernetes fixes a PV's reclaim policy when it is provisioned and
+## every StorageClass here says Delete, so this policy sets spec.persistentVolumeReclaimPolicy
+## on the PV itself as it is created or updated: Delete when its claim or class matches
+## kyverno/pv-reclaim-classes (the only place that decides, see that file), Retain otherwise.
+##
+## Why on the PV and not the PVC: the provisioner creates the PV with its claimRef already
+## set, so one admission mutation gives the volume the right policy before anything can
+## delete its claim. No lookup of the PVC, no background pass, no mutateExisting.
+##
+## Left alone:
+##   - a PV with no claimRef (static, never bound): there is no claim to classify;
+##   - a Released PV: flipping a kept, Released PV to Delete is how you dispose of it
+##     after review, and forcing Retain back on it would block exactly that.
+## failurePolicy Ignore (kyverno/values.yml forces it anyway): a Kyverno outage must never
+## block volume provisioning. A PV that slips through keeps the class default, and the hourly
+## probe f/probe/pv_reclaim_policy_analysis pages on it (PVReclaimPolicyDrift).
+## PVs are cluster-scoped, so the platform-namespace exclusion of the pod policies does not
+## apply: Harvester, Longhorn and Rook claims are classified like any other.
+## Tests: tests/kyverno/pv-reclaim-policy/.
+apiVersion: policies.kyverno.io/v1
+kind: MutatingPolicy
+metadata:
+  name: pv-reclaim-policy
+  annotations:
+    policies.kyverno.io/title: PV reclaim policy follows its claim
+    policies.kyverno.io/category: Storage
+    policies.kyverno.io/severity: high
+    policies.kyverno.io/description: >-
+      Bound PVs are Retain unless kyverno/pv-reclaim-classes declares their claim or
+      storage class throwaway, in which case they are Delete.
+spec:
+  failurePolicy: Ignore
+  webhookConfiguration:
+    timeoutSeconds: 3
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [persistentvolumes]
+  matchConditions:
+    - name: has-a-claim
+      expression: >-
+        has(object.spec.claimRef) && has(object.spec.claimRef.namespace) &&
+        has(object.spec.claimRef.name)
+    - name: not-released
+      expression: >-
+        !(has(object.status) && has(object.status.phase) && object.status.phase == 'Released')
+  variables:
+    - name: classes
+      expression: >-
+        dyn(resource.get('v1', 'configmaps', 'kyverno', 'pv-reclaim-classes'))
+    - name: claim
+      expression: object.spec.claimRef.namespace + '/' + object.spec.claimRef.name
+    - name: storageClass
+      expression: >-
+        has(object.spec.storageClassName) ? object.spec.storageClassName : ''
+    # One pattern per line, whole-string match; '#' lines and blanks are comments.
+    - name: throwaway
+      expression: >-
+        variables.classes != null && (
+          variables.classes.data.claims.split('\n').exists(p,
+            p.trim() != '' && !p.trim().startsWith('#') &&
+            variables.claim.matches('^(' + p.trim() + ')$')) ||
+          variables.classes.data.storageClasses.split('\n').exists(p,
+            p.trim() != '' && !p.trim().startsWith('#') &&
+            variables.storageClass.matches('^(' + p.trim() + ')$')))
+    # No ConfigMap (deleted, not yet synced): Retain, the side that loses nothing.
+    - name: want
+      expression: "variables.throwaway ? 'Delete' : 'Retain'"
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: >-
+          Object{spec: Object.spec{persistentVolumeReclaimPolicy: variables.want}}

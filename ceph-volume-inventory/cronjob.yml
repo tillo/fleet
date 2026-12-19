@@ -1,0 +1,68 @@
+## Hourly Ceph volume inventory (infra-b2bz6.1.1), see fleet.yaml. Same image as the
+## toolbox (rook-ceph-cluster/values.yml toolbox.image; tests/test_ceph_volume_inventory.py
+## keeps them equal), so Renovate moves both together.
+## ceph.conf and the keyring are built at start from the mon endpoints ConfigMap and the
+## CephClient's Secret, exactly as the toolbox does, but with the read-only identity
+## client.volume-inventory instead of client.admin.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: ceph-volume-inventory
+  namespace: rook-ceph
+spec:
+  schedule: "10 * * * *"
+  timeZone: Europe/Zurich
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 86400
+      template:
+        spec:
+          serviceAccountName: ceph-volume-inventory
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 2016
+            runAsGroup: 2016
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+            - name: inventory
+              image: quay.io/ceph/ceph:v19.2.7@sha256:3fc0a79f1c671f0e75be24ba77a4ab32227e5ea080e16dfc0840a1dc6c30bf7e
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-ec"]
+              args:
+                - |
+                  mons=$(sed 's/[a-z0-9_-]\+=//g' /etc/rook/mon-endpoints)
+                  printf '[global]\nmon_host = %s\n' "$mons" > /etc/ceph/ceph.conf
+                  printf '[client.volume-inventory]\nkey = %s\n' "$(cat /keyring/volume-inventory)" > /etc/ceph/keyring
+                  exec python3 /script/inventory.py
+              env:
+                - name: CEPH_ARGS
+                  value: "--id volume-inventory --keyring /etc/ceph/keyring"
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 256Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: ceph-config, mountPath: /etc/ceph}
+                - {name: tmp, mountPath: /tmp}
+                - {name: mon-endpoints, mountPath: /etc/rook, readOnly: true}
+                - {name: keyring, mountPath: /keyring, readOnly: true}
+                - {name: script, mountPath: /script, readOnly: true}
+          volumes:
+            - {name: ceph-config, emptyDir: {}}
+            - {name: tmp, emptyDir: {}}
+            - name: mon-endpoints
+              configMap:
+                name: rook-ceph-mon-endpoints
+                items: [{key: data, path: mon-endpoints}]
+            - name: keyring
+              secret: {secretName: rook-ceph-client-volume-inventory}
+            - {name: script, configMap: {name: ceph-volume-inventory-script}}

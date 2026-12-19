@@ -1,0 +1,91 @@
+## The inventory script, run by cronjob.yml with the read-only cephx key volume-inventory.
+## Pools, filesystems and subvolume groups are DERIVED from Ceph on every run, never pinned:
+## a new RBD pool or filesystem is inventoried without an edit here.
+## Output, ConfigMap rook-ceph/ceph-volume-inventory:
+##   rbd        one "pool/image" per line (csi-vol-* volumes and csi-snap-* snapshot images)
+##   cephfs     one "fs/group/subvolume" per line
+##   generated  unix time of the run; f/probe/pv_reclaim_policy_analysis pushes it, and
+##              StorageInventoryStale fires when it is older than 3h.
+## Any failing ceph command aborts the run WITHOUT writing, so a half listing can never be
+## read as "these volumes are gone". Tests: tests/test_ceph_volume_inventory.py.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ceph-volume-inventory-script
+  namespace: rook-ceph
+data:
+  inventory.py: |
+    import json
+    import ssl
+    import subprocess
+    import sys
+    import time
+    import urllib.error
+    import urllib.request
+
+    NS = "rook-ceph"
+    NAME = "ceph-volume-inventory"
+    API = "https://kubernetes.default.svc"
+    SA = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+
+    def rbd_pools(text):
+        return [p["pool_name"] for p in json.loads(text)
+                if "rbd" in (p.get("application_metadata") or {})]
+
+
+    def names(text):
+        return [x["name"] for x in json.loads(text)]
+
+
+    def _lines(items):
+        return "".join(f"{i}\n" for i in sorted(items))
+
+
+    def collect(run, now):
+        """run(*argv) -> stdout; raises on failure. Pure apart from run."""
+        rbd = []
+        for pool in rbd_pools(run("ceph", "osd", "pool", "ls", "detail", "--format", "json")):
+            rbd += [f"{pool}/{img}" for img in run("rbd", "ls", "-p", pool).split()]
+        fs_items = []
+        for fs in names(run("ceph", "fs", "ls", "--format", "json")):
+            for group in names(run("ceph", "fs", "subvolumegroup", "ls", fs, "--format", "json")):
+                subs = names(run("ceph", "fs", "subvolume", "ls", fs, group, "--format", "json"))
+                fs_items += [f"{fs}/{group}/{s}" for s in subs]
+        return {"rbd": _lines(rbd), "cephfs": _lines(fs_items), "generated": str(now)}
+
+
+    def _run(*argv):
+        return subprocess.run(list(argv), check=True, capture_output=True, text=True,
+                              timeout=120).stdout
+
+
+    def _api(method, path, body=None):
+        token = open(f"{SA}/token").read()
+        ctx = ssl.create_default_context(cafile=f"{SA}/ca.crt")
+        req = urllib.request.Request(f"{API}{path}", method=method,
+                                     data=json.dumps(body).encode() if body else None,
+                                     headers={"Authorization": f"Bearer {token}",
+                                              "Content-Type": "application/json"})
+        return json.load(urllib.request.urlopen(req, context=ctx, timeout=30))
+
+
+    def write(data):
+        path = f"/api/v1/namespaces/{NS}/configmaps"
+        try:
+            cm = _api("GET", f"{path}/{NAME}")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            _api("POST", path, {"apiVersion": "v1", "kind": "ConfigMap",
+                                "metadata": {"name": NAME, "namespace": NS}, "data": data})
+            return
+        cm["data"] = data
+        _api("PUT", f"{path}/{NAME}", cm)
+
+
+    if __name__ == "__main__":
+        data = collect(_run, int(time.time()))
+        write(data)
+        print(f"rbd={data['rbd'].count(chr(10))} cephfs={data['cephfs'].count(chr(10))}",
+              file=sys.stderr)

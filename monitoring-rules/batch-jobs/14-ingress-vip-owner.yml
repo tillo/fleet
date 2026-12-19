@@ -1,0 +1,129 @@
+## Ingress VIP .191 — who is answering (infra-qo56.3 item c).
+##
+## kube-vip / rke2-traefik claimed 192.168.1.191 three times (11-27 06:00Z and
+## 16:45Z, 11-28 12:45Z after a quarto reboot) and served Harvester's
+## certificate for every *.mdapi.ch host: every blackbox probe failed at TLS in
+## ~9 ms, image pulls broke with "certificate is valid for harvester.mdapi.ch",
+## and every fleet pipeline failed at get_sources. The first two lasted hours,
+## the third 79 minutes — because nothing read the certificate being served.
+##
+## Item (a) (the node-side traefik manifest carrying service.type: ClusterIP)
+## is fixed and verified on all three servers; this is the detector for the next
+## flip, whatever the cause.
+##
+## The probe is f/probe/ingress_vip_owner (every 5 minutes). A hijack survives
+## normal health checks by design — the certificate is VALID, just for the wrong
+## name — so the alert is on the name, not on TLS success.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-batch-jobs.ingress-vip-owner
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-batch-jobs.ingress-vip-owner
+    rules:
+    - alert: IngressVipWrongCertificate
+      expr: ingress_vip_owner_hijacked > 0
+      # 1m, not 5m: the probe samples every 5 minutes, so a hijack shorter than
+      # two samples leaves ONE nonzero sample — which a 5m `for` expires before
+      # it can fire. Measured: 2026-11-29T14:10Z, .191 served Harvester's
+      # certificate (829 bytes vs 1262) and was back by 14:15Z.
+      for: 1m
+      labels:
+        service: 'ingress'
+        severity: critical
+        component: Platform
+        statuspage: include
+        team: mdapi
+      annotations:
+        summary: "192.168.1.191 is serving a certificate for harvester.mdapi.ch"
+        description: |
+          The ingress VIP answered with Harvester's certificate, which means
+          something other than rke2-ingress-nginx has claimed it — historically
+          kube-vip / rke2-traefik after a node reboot. Every *.mdapi.ch host
+          fails TLS until this is cleared, and every pipeline fails at
+          get_sources.
+
+          Check, in this order:
+            kubectl -n kube-system get svc rke2-traefik                                 # must be NotFound (infra-cfpax)
+            kubectl -n kube-system get helmchartconfig rke2-traefik -o yaml          # service.enabled: false
+            kubectl -n kube-system get svc ingress-expose                            # must own .191
+          Fix: restore `service: {enabled: false}` in that HelmChartConfig, delete
+          job helm-install-rke2-traefik so the chart re-renders, and confirm
+          ingress-expose exists (Harvester deletes it while rke2-traefik does);
+          then confirm this alert clears within one probe interval.
+    - alert: IngressVipNotAnswering
+      expr: ingress_vip_owner_tls_ok == 0
+      for: 10m
+      labels:
+        service: 'ingress'
+        severity: warning
+        component: Platform
+        statuspage: include
+        team: mdapi
+      annotations:
+        summary: "192.168.1.191 is not answering TLS"
+        description: |
+          The probe could not complete a TLS handshake with the ingress VIP for
+          10 minutes — either the VIP is dark (no kube-vip/MetalLB owner) or
+          nothing is listening on 443. This is the DARK case, not the hijack
+          case: IngressVipWrongCertificate covers a certificate for the wrong
+          name.
+
+          A dead probe is NOT this alert: pushgateway keeps the last value, so
+          ingress_vip_owner_tls_ok never goes absent. IngressVipProbeSilent
+          covers that case.
+    - alert: IngressVipProbeSilent
+      # The gauge cannot go absent (pushgateway holds the last value), so the
+      # liveness signal is the push stamp. 900s = three missed 5-minute pushes.
+      # `max by (job)` so both branches carry the same label: a bare max() drops
+      # them, while absent() synthesizes them from the equality matcher.
+      expr: time() - max by (job) (push_time_seconds{job="ingress_vip_owner"}) > 900 or absent(push_time_seconds{job="ingress_vip_owner"})
+      for: 1m
+      labels:
+        service: 'ingress'
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "the .191 certificate probe has stopped reporting"
+        description: |
+          push_time_seconds for job ingress_vip_owner is missing or older than
+          15 minutes, so IngressVipWrongCertificate is blind — a hijack would
+          go unseen.
+
+          Check f/probe/ingress_vip_owner's schedule and its last job in
+          Windmill. The gauges it last pushed stay readable for hours, so a
+          stale certificate value is not evidence that the VIP is healthy.
+    - alert: IngressVipTraefikServicePresent
+      # The CAUSE, before the symptom (infra-cfpax): Harvester moves .191 to traefik
+      # whenever this Service exists and Harvester restarts or traefik's DaemonSet
+      # changes — so its mere presence is a takeover waiting for the next node reboot.
+      # 15m rides out a helm-install re-render; nothing should ever create it.
+      expr: max(kube_service_info{namespace="kube-system",service="rke2-traefik"}) > 0
+      for: 15m
+      labels:
+        service: 'ingress'
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Service kube-system/rke2-traefik exists, so the next Harvester restart moves .191 to traefik"
+        description: |
+          Harvester v1.9.1 (pkg/controller/master/rancher/register.go, registerExposeService)
+          treats the EXISTENCE of kube-system/rke2-traefik as "traefik is the ingress": at every
+          Harvester pod start and every rke2-traefik DaemonSet event it deletes
+          kube-system/ingress-expose and patches rke2-traefik to LoadBalancer on 192.168.1.191.
+          The guard is `service.enabled: false` in HelmChartConfig kube-system/rke2-traefik,
+          written at boot by CloudInit mdapi-traefik-service-off (fleet harvester-node-config).
+
+          Check:
+            kubectl -n kube-system get helmchartconfig rke2-traefik -o jsonpath='{.spec.valuesContent}'
+            kubectl get cloudinit mdapi-traefik-service-off -o jsonpath='{.status.rollouts}'
+          Fix: restore `service: {enabled: false}` in the HelmChartConfig, then
+          `kubectl -n kube-system delete job helm-install-rke2-traefik` so the chart re-renders.

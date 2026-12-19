@@ -1,0 +1,153 @@
+## Daily Technitium export (infra-ydify.3, user decision 2026-12-08), moved inside the namespace
+## from the Windmill job f/config_backup/technitium_zone_backup (export steering rule 1).
+## Same zip as before (/api/settings/backup, no query logs, no stats), same object layout
+## <YYYY-MM-DD>/technitium-primary-backup.zip, so the external restore guard
+## f/heal/technitium_zone_restore_guard only changes bucket.
+##   fetch  (rclone image's busybox) downloads the zip with the backup-export token and checks
+##          it: a real zip, dns.config and auth.config present, at least one zone.
+##   upload the SHARED upload script (tests/exporter_contract.py).
+## Metric names are the old job's (technitium_backup_*), so TechnitiumBackupFailed
+## (07-dns.yml) keeps working; job label technitium_backup_export, idle ceiling 2d.
+## Tests: tests/test_technitium_backup_export.py.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: technitium-backup-export
+  namespace: technitium
+  labels:
+    app.kubernetes.io/name: technitium-backup-export
+spec:
+  schedule: "15 2 * * *"
+  timeZone: Europe/Zurich
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 1800
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: technitium-backup-export
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          priorityClassName: mdapi-low
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            fsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          initContainers:
+            - name: fetch
+              image: docker.io/rclone/rclone:latest@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -u
+                  W=${WORK:-/work}
+                  out="$W/technitium-primary-backup.zip"
+                  get() {
+                    wget -q -O "$out" "http://technitium-primary.technitium.svc.cluster.local:5380/api/settings/backup?token=$TECHNITIUM_TOKEN&zones=true&scopes=true&apps=true&dnsSettings=true&authConfig=true&logSettings=true&blockLists=true&allowedZones=true&blockedZones=true&logs=false&stats=false" || return 1
+                    # a refused token still answers 200, with a JSON body: unzip -l is the real check
+                    unzip -l "$out" > "$W/list" 2>&1 || { head -c 200 "$out"; echo; return 1; }
+                  }
+                  run() {
+                    # Technitium sometimes refuses one backup when a file it is zipping vanishes
+                    # (2026-12-08: the Query Logs SQLite journal); a later try succeeds
+                    tries=0
+                    until get; do
+                      tries=$((tries + 1)); [ "$tries" -ge 3 ] && return 1; sleep "${RETRY_SLEEP:-20}"
+                    done
+                    for f in dns.config auth.config; do
+                      grep -q " $f\$" "$W/list" || { echo "missing $f"; return 1; }
+                    done
+                    zones=$(grep -c ' zones/' "$W/list")
+                    echo "zones=$zones entries=$(grep -c '  [0-9]* ' "$W/list")"
+                    [ "$zones" -ge 1 ]
+                  }
+                  if run; then
+                    echo ok > "$W/status"; echo "$out" > "$W/file"
+                    echo "$(date -u +%Y-%m-%d)/technitium-primary-backup.zip" > "$W/key"
+                  else
+                    echo failed > "$W/status"
+                  fi
+                  cat "$W/status"
+              env:
+                - name: TECHNITIUM_TOKEN
+                  valueFrom: {secretKeyRef: {name: technitium-backup-export, key: token}}
+              resources:
+                requests: {cpu: 20m, memory: 32Mi}
+                limits: {memory: 128Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: work, mountPath: /work}
+          containers:
+            - name: upload
+              image: docker.io/rclone/rclone:latest@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -u
+                  # Shared by every in-namespace exporter (tests/exporter_contract.py keeps the copies equal).
+                  # EXPORT_JOB, EXPORT_METRIC, EXPORT_RETAIN come from env; the fetch step left
+                  # $W/status (ok|failed), $W/file and $W/key.
+                  W=${WORK:-/work}; T=${TMPDIR:-/tmp}
+                  ok=0; size=0
+                  if [ "$(cat "$W/status")" = ok ]; then
+                    f=$(cat "$W/file"); key=$(cat "$W/key")
+                    if rclone copyto --s3-no-check-bucket "$f" "rgw:${BUCKET_NAME}/$key" \
+                       && rclone delete --min-age "$EXPORT_RETAIN" "rgw:${BUCKET_NAME}/"; then
+                      ok=1; size=$(wc -c < "$f"); echo "uploaded $key ($size bytes)"
+                    fi
+                  fi
+                  m=$EXPORT_METRIC
+                  printf '# TYPE %s_last_run_success gauge\n%s_last_run_success %s\n# TYPE %s_last_run_timestamp_seconds gauge\n%s_last_run_timestamp_seconds %s\n# TYPE %s_size_bytes gauge\n%s_size_bytes %s\n' \
+                    "$m" "$m" "$ok" "$m" "$m" "$(date +%s)" "$m" "$m" "$size" > "$T/metrics"
+                  auth=$(printf 'pg-writer:%s' "$PUSHGW_WRITER_PASSWORD" | base64 | tr -d '\n')
+                  wget -q -O- --header "Authorization: Basic $auth" --post-file "$T/metrics" \
+                    "http://vmauth-pushgateway.monitoring.svc.cluster.local:8427/metrics/job/$EXPORT_JOB"
+                  echo "success=$ok"
+                  [ "$ok" = 1 ]
+              envFrom:
+                - secretRef: {name: technitium-backup}
+                - configMapRef: {name: technitium-backup}
+              env:
+                - {name: EXPORT_JOB, value: technitium_backup_export}
+                - {name: EXPORT_METRIC, value: technitium_backup}
+                - {name: EXPORT_RETAIN, value: 30d}
+                - {name: RCLONE_CONFIG_RGW_TYPE, value: s3}
+                - {name: RCLONE_CONFIG_RGW_PROVIDER, value: Ceph}
+                - {name: RCLONE_CONFIG_RGW_ENDPOINT, value: "https://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:443"}
+                - {name: RCLONE_CONFIG_RGW_REGION, value: us-east-1}
+                - {name: RCLONE_CONFIG_RGW_ENV_AUTH, value: "true"}
+                - {name: RCLONE_CA_CERT, value: /trust/ca-bundle.crt}
+                - {name: RCLONE_CONFIG, value: /tmp/rclone.conf}
+                - {name: HOME, value: /tmp}
+                - name: PUSHGW_WRITER_PASSWORD
+                  valueFrom: {secretKeyRef: {name: pushgw-writer, key: password}}
+              resources:
+                requests: {cpu: 50m, memory: 64Mi}
+                limits: {memory: 256Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              volumeMounts:
+                - {name: work, mountPath: /work, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+                - {name: trust, mountPath: /trust, readOnly: true}
+          volumes:
+            - {name: work, emptyDir: {sizeLimit: 256Mi}}
+            - {name: tmp, emptyDir: {sizeLimit: 16Mi}}
+            - {name: trust, configMap: {name: mdapi-trust-bundle}}

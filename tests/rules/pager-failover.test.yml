@@ -1,0 +1,102 @@
+# Pager failover to ntfy (2026-12-15, o2 infra-otjd2).
+#
+# WHY: from 2026-12-10 the shared Pushover pool was empty, and the only thing the
+# phone received through ntfy was PushoverQuotaExhausted itself. Every other
+# critical was a 429. Now every critical also reaches the ntfy relay, which
+# publishes while Pushover cannot deliver. The user's rule: page only when THAT
+# failover is broken. So the Pushover-health alerts are warnings (the relay's
+# gate still reads them in vmalert), and NtfyFailoverBroken is the one critical:
+# ntfy unhealthy, a publish ntfy refused, or the relay not reporting at all.
+#
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/104b-pager-health.yml
+evaluation_interval: 1m
+tests:
+- name: healthy-failover-is-silent
+  interval: 1m
+  input_series:
+  - series: pushover_quota_reset_timestamp_seconds{job="pushover_quota_health"}
+    values: '1798783200x30'
+  - series: ntfy_relay_ntfy_up{job="ntfy-relay"}
+    values: '1x30'
+  - series: ntfy_relay_notifications_total{job="ntfy-relay",outcome="failed"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-pager-health.failover
+    alertname: NtfyFailoverBroken
+    exp_alerts: []
+
+- name: ntfy-unhealthy-pages
+  interval: 1m
+  input_series:
+  - series: pushover_quota_reset_timestamp_seconds{job="pushover_quota_health"}
+    values: '1798783200x30'
+  - series: ntfy_relay_ntfy_up{job="ntfy-relay"}
+    values: '0x30'
+  - series: ntfy_relay_notifications_total{job="ntfy-relay",outcome="failed"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-pager-health.failover
+    alertname: NtfyFailoverBroken
+    exp_alerts:
+    - exp_labels: {severity: critical, service: ntfy, namespace: ntfy, component: Platform, team: mdapi, statuspage: exclude}
+      exp_annotations:
+        summary: "ntfy failover is broken — pages will be lost whenever Pushover cannot deliver"
+        description: "Every critical goes to Pushover AND to the ntfy relay, which publishes\nto ntfy while Pushover cannot deliver. That fallback is not working:\nntfy is unhealthy, it refused a publish, or the relay is not reporting.\n\nCheck the pods and the relay's own log:\n  kubectl -n ntfy get pods\n  kubectl -n ntfy logs deploy/ntfy-relay --since=30m\nThe relay's counters (ntfy_relay_notifications_total{outcome},\nntfy_relay_gate_errors_total, ntfy_relay_ntfy_up) say which part failed.\n"
+
+- name: refused-publish-pages
+  interval: 1m
+  input_series:
+  - series: pushover_quota_reset_timestamp_seconds{job="pushover_quota_health"}
+    values: '1798783200x30'
+  - series: ntfy_relay_ntfy_up{job="ntfy-relay"}
+    values: '1x30'
+  - series: ntfy_relay_notifications_total{job="ntfy-relay",outcome="failed"}
+    values: '0x5 1+0x25'
+  alert_rule_test:
+  - eval_time: 13m
+    groupname: app-pager-health.failover
+    alertname: NtfyFailoverBroken
+    exp_alerts:
+    - exp_labels: {severity: critical, service: ntfy, namespace: ntfy, component: Platform, team: mdapi, statuspage: exclude}
+      exp_annotations:
+        summary: "ntfy failover is broken — pages will be lost whenever Pushover cannot deliver"
+        description: "Every critical goes to Pushover AND to the ntfy relay, which publishes\nto ntfy while Pushover cannot deliver. That fallback is not working:\nntfy is unhealthy, it refused a publish, or the relay is not reporting.\n\nCheck the pods and the relay's own log:\n  kubectl -n ntfy get pods\n  kubectl -n ntfy logs deploy/ntfy-relay --since=30m\nThe relay's counters (ntfy_relay_notifications_total{outcome},\nntfy_relay_gate_errors_total, ntfy_relay_ntfy_up) say which part failed.\n"
+
+- name: relay-gone-pages
+  interval: 1m
+  input_series:
+  - series: pushover_quota_reset_timestamp_seconds{job="pushover_quota_health"}
+    values: '1798783200x30'
+  - series: up{job="something-else"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-pager-health.failover
+    alertname: NtfyFailoverBroken
+    exp_alerts:
+    - exp_labels: {severity: critical, service: ntfy, namespace: ntfy, component: Platform, team: mdapi, statuspage: exclude}
+      exp_annotations:
+        summary: "ntfy failover is broken — pages will be lost whenever Pushover cannot deliver"
+        description: "Every critical goes to Pushover AND to the ntfy relay, which publishes\nto ntfy while Pushover cannot deliver. That fallback is not working:\nntfy is unhealthy, it refused a publish, or the relay is not reporting.\n\nCheck the pods and the relay's own log:\n  kubectl -n ntfy get pods\n  kubectl -n ntfy logs deploy/ntfy-relay --since=30m\nThe relay's counters (ntfy_relay_notifications_total{outcome},\nntfy_relay_gate_errors_total, ntfy_relay_ntfy_up) say which part failed.\n"
+
+# The empty pool no longer pages: a warning the relay's gate reads.
+- name: empty-pool-is-a-warning
+  interval: 1m
+  input_series:
+  - series: pushover_quota_reset_timestamp_seconds{job="pushover_quota_health"}
+    values: '1798783200x30'
+  - series: pushover_quota_remaining{job="pushover_quota_health"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-pager-health.delivery
+    alertname: PushoverQuotaExhausted
+    exp_alerts:
+    - exp_labels: {severity: warning, service: pushover, namespace: monitoring, component: Platform, team: mdapi, statuspage: exclude, job: pushover_quota_health}
+      exp_annotations:
+        summary: "Pushover pool is EMPTY — every phone page is being dropped"
+        description: "The account-wide Pushover pool is at zero (pushover_quota_remaining=0),\nso every Pushover notification returns 429 until the monthly reset\n(pushover_quota_reset_timestamp_seconds). While this fires the ntfy relay\npublishes every critical instead, so pages still reach the phone.\nNtfyFailoverBroken pages if that fallback fails.\n\nDo not debug the Pushover config: it is green, the delivery path works,\nand the account is simply out of messages. Either buy capacity or cut\nvolume — the decision is recorded in infra-7lybm.\n"

@@ -1,0 +1,200 @@
+## L4 + TLS-model rows of the gateway matrix (bead infra-qwet.3), Envoy Gateway
+## v1.10 on Gateway API v1.6.3. Each object exists to answer one migration
+## question; ~/kgw-poc/matrix.sh rows passthru / tcp / listenerset test them.
+##
+## passthru — the cutover primitive (infra-qwet.5): a TLS Passthrough listener
+##   beside the HTTPS Terminate wildcard on the SAME port 443, chosen by SNI, with
+##   PROXY protocol to the backend so it still sees the client address. In the
+##   real cutover the backend is ingress-nginx for every host not yet migrated;
+##   here an nginx that echoes $proxy_protocol_addr and the SNI it was sent.
+## tcp      — nginx tcp-services: a TCP listener + TCPRoute (GA in v1.6).
+## listenerset — the TLS model (infra-qwet.6): a host whose listener lives in a
+##   ListenerSet rather than in the Gateway (needs Gateway.spec.allowedListeners).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ptstub
+  namespace: eg-poc
+data:
+  default.conf: |
+    server {
+      ## proxy_protocol: the header is REQUIRED, so a reply proves Envoy sent it.
+      listen 8443 ssl proxy_protocol;
+      ssl_certificate     /tls/tls.crt;
+      ssl_certificate_key /tls/tls.key;
+      location / {
+        default_type text/plain;
+        return 200 "pp=$proxy_protocol_addr sni=$ssl_server_name\n";
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ptstub
+  namespace: eg-poc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ptstub
+  template:
+    metadata:
+      labels:
+        app: ptstub
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ptstub
+          image: docker.io/nginxinc/nginx-unprivileged:1.31-alpine-slim@sha256:a8cb0f33d51fa107c96fd2bd3a71aaf564ec131e9d2bdf8700944f0ed8b170d7
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: tls
+              containerPort: 8443
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            ## The backend terminates TLS itself, with the PoC's wildcard cert —
+            ## a trusted chain for pt.eg.mdapi.ch proves Envoy did NOT terminate.
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache/nginx
+          ## tcpSocket, not httpGet: the listener demands a PROXY header.
+          readinessProbe:
+            tcpSocket:
+              port: tls
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+      volumes:
+        - name: conf
+          configMap:
+            name: ptstub
+        - name: tls
+          secret:
+            secretName: eg-wildcard-tls
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ptstub
+  namespace: eg-poc
+spec:
+  selector:
+    app: ptstub
+  ports:
+    - name: tls
+      port: 8443
+      targetPort: tls
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: pt
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg
+      sectionName: tls-pt
+  hostnames:
+    - pt.eg.mdapi.ch
+  rules:
+    - backendRefs:
+        - name: ptstub
+          port: 8443
+---
+## PROXY protocol v2 toward the passthrough backend. mergeType keeps the
+## Gateway-wide eg-buffers policy instead of REPLACING it (routes.yml, limits).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: pt-proxy-protocol
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: TLSRoute
+      name: pt
+  mergeType: StrategicMerge
+  proxyProtocol:
+    version: V2
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TCPRoute
+metadata:
+  name: tcp
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg
+      sectionName: tcp
+  rules:
+    - backendRefs:
+        - name: echo
+          port: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: eg-ls
+  namespace: eg-poc
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: eg
+  listeners:
+    - name: ls-https
+      protocol: HTTPS
+      port: 443
+      hostname: ls.eg.mdapi.ch
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: eg-wildcard-tls
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+## Attached to the ListenerSet ONLY: the Gateway's wildcard listener has no
+## route for ls.eg.mdapi.ch, so a 200 proves the ListenerSet path (else 404).
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ls
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: ListenerSet
+      name: eg-ls
+  hostnames:
+    - ls.eg.mdapi.ch
+  rules:
+    - backendRefs:
+        - name: echo
+          port: 8080

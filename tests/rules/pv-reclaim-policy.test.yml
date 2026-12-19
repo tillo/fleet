@@ -1,0 +1,168 @@
+# PVReclaimPolicyDrift and StorageVolumeOrphaned (infra-b2bz6.1).
+#
+# WHY THESE CASES: both rules read per-volume series that f/probe/pv_reclaim_policy_analysis
+# pushes hourly, and push an unlabelled 0 when there is nothing to report. So:
+#   * a drifted PV fires after 2h and names the PV, the claim and both policies;
+#   * one hourly blip (a run that raced a PV's creation) stays quiet;
+#   * the empty-run 0 never fires either rule;
+#   * an orphan volume fires after 1h with its backend.
+rule_files:
+- monitoring-rules/22-pv-reclaim-policy.yml
+evaluation_interval: 1m
+tests:
+- name: drift-fires-after-two-hours
+  interval: 1m
+  input_series:
+  - series: pv_reclaim_policy_drift{pv="pvc-1",pvc="horizon/horizon-mongodb",want="Retain",actual="Delete"}
+    values: 1x150
+  alert_rule_test:
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 1h50m
+    alertname: PVReclaimPolicyDrift
+    exp_alerts: []
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 2h10m
+    alertname: PVReclaimPolicyDrift
+    exp_alerts:
+    - exp_labels:
+        pv: pvc-1
+        pvc: horizon/horizon-mongodb
+        want: Retain
+        actual: Delete
+        service: pvc-backups
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      exp_annotations:
+        summary: PV pvc-1 (horizon/horizon-mongodb) is Delete, should be Retain
+        description: 'kyverno/pv-reclaim-classes says this volume is Retain, but its PV
+
+          reads Delete. A Delete PV that should be Retain loses its data
+
+          the moment its claim is deleted (the 2026-12-06 Horizon wipe).
+
+          Likely causes: Kyverno was down when the PV was created or updated (the
+
+          MutatingPolicy pv-reclaim-policy is failurePolicy Ignore), the ConfigMap
+
+          changed, or someone edited the PV by hand.
+
+          Fix: `kubectl patch pv pvc-1 -p ''{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}''`
+
+          (the webhook applies the same answer). If the classification is wrong, change
+
+          kyverno-mdapi/pv-reclaim-classes.yml in fleet instead.
+
+          '
+- name: one-hourly-blip-is-quiet
+  interval: 1m
+  input_series:
+  - series: pv_reclaim_policy_drift{pv="pvc-2",pvc="a/b",want="Delete",actual="Retain"}
+    values: 1x60 _x90
+  alert_rule_test:
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 2h10m
+    alertname: PVReclaimPolicyDrift
+    exp_alerts: []
+- name: empty-run-zeros-never-fire
+  interval: 1m
+  input_series:
+  - series: pv_reclaim_policy_drift
+    values: '0x200'
+  - series: storage_orphan_volume
+    values: '0x200'
+  alert_rule_test:
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 3h
+    alertname: PVReclaimPolicyDrift
+    exp_alerts: []
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 3h
+    alertname: StorageVolumeOrphaned
+    exp_alerts: []
+- name: orphan-volume-fires-after-two-hours
+  interval: 1m
+  input_series:
+  - series: storage_orphan_volume{backend="longhorn",volume="pvc-5add81b8"}
+    values: 1x200
+  alert_rule_test:
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 1h50m
+    alertname: StorageVolumeOrphaned
+    exp_alerts: []
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 2h10m
+    alertname: StorageVolumeOrphaned
+    exp_alerts:
+    - exp_labels:
+        backend: longhorn
+        volume: pvc-5add81b8
+        service: pvc-backups
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      exp_annotations:
+        summary: longhorn volume pvc-5add81b8 has no PersistentVolume
+        description: "f/probe/pv_reclaim_policy_analysis found a longhorn volume that no\nPersistentVolume references: the\
+          \ data is still on disk but nothing in\nKubernetes points at it, so nothing will ever clean it up or back it up.\n\
+          Find its last claim (Longhorn: status.kubernetesStatus; Ceph: `rbd info` /\n`ceph fs subvolume info` metadata in\
+          \ the rook-ceph-tools pod). Either recreate a\nPV for it (static PV with the same volumeHandle) or delete it:\n\
+          \  longhorn: kubectl -n longhorn-system delete volumes.longhorn.io <volume>\n  rbd:      rbd rm ceph-blockpool/<volume>\
+          \   (rook-ceph-tools)\n  cephfs:   ceph fs subvolume rm ceph-filesystem <volume> csi\nTo keep a Longhorn volume\
+          \ on purpose:\n`kubectl -n longhorn-system annotate volumes.longhorn.io <volume> mdapi.ch/retain-until=YYYY-MM-DD`.\n"
+- name: one-hour-orphan-blip-is-quiet
+  interval: 1m
+  input_series:
+  - series: storage_orphan_volume{backend="rbd",volume="ceph-blockpool/csi-vol-x"}
+    values: 1x60 _x120
+  alert_rule_test:
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 2h30m
+    alertname: StorageVolumeOrphaned
+    exp_alerts: []
+- name: missing-inventory-fires
+  interval: 1m
+  input_series:
+  - series: storage_inventory_generated_timestamp_seconds{source="ceph"}
+    values: '0x60'
+  alert_rule_test:
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 40m
+    alertname: StorageInventoryStale
+    exp_alerts:
+    - exp_labels:
+        source: ceph
+        service: pvc-backups
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      exp_annotations:
+        summary: ceph volume inventory is older than 3h
+        description: 'f/probe/pv_reclaim_policy_analysis compares Ceph RBD images and CephFS
+
+          subvolumes with the PVs using ConfigMap rook-ceph/ceph-volume-inventory, and
+
+          that listing is stale or missing, so StorageVolumeOrphaned is blind for Ceph.
+
+          Check the CronJob: `kubectl -n rook-ceph get jobs -l job-name` /
+
+          `kubectl -n rook-ceph logs job/<latest ceph-volume-inventory job>`. It uses the
+
+          read-only cephx key of CephClient volume-inventory (Secret
+
+          rook-ceph-client-volume-inventory).
+
+          '
+- name: fresh-inventory-is-quiet
+  interval: 1m
+  input_series:
+  - series: storage_inventory_generated_timestamp_seconds{source="ceph"}
+    values: 946684800+60x240
+  alert_rule_test:
+  - groupname: app-pv-reclaim-policy.coverage
+    eval_time: 4h
+    alertname: StorageInventoryStale
+    exp_alerts: []

@@ -1,0 +1,93 @@
+# The estate-wide hold-back must hold on the tick when its recording rule has not been
+# written yet. `estate:widespread_outage:active` lives in the app-blackbox.widespread
+# group; vmalert can read a recorded series only after it has been written back, so the
+# first evaluation after vmalert/vmsingle restart sees the replayed probe data with that
+# series still absent. On 2026-12-05 (o2 infra-vr0qg, infra-r9mzd.122) that one tick made
+# all five Mail per-port alerts fire; Mail was never down (a stalled CoreDNS endpoint on
+# the failing node).
+#
+# `exclude_groups` drops app-blackbox.widespread from the extracted rule copy, which is
+# exactly that tick. The Mail rule now also compares the estate-wide count inline, so it
+# is held back here without reading the recording. These cases fail if that inline clause
+# is removed (the mail alert has no other hold-back left), and the second case fails if
+# the inline clause loses its `>= 10` (nine probes must not suppress a real mail failure).
+rule_files:
+- monitoring-rules/11-blackbox-alerts.yml
+exclude_groups:
+- app-blackbox.widespread
+evaluation_interval: 1m
+tests:
+# Ten first-party probes down at t=10m, one Mail port down at t=2m, evaluated at t=14m.
+# The non-Mail rule is still pending (for: 8m), so any alert here would be Mail's; the
+# inline count of ten holds the Mail per-port alert back.
+- name: mail-port-down-with-ten-others-down-and-holdback-record-unavailable-is-held-back
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites0.example",probe="pwebsites0"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites1.example",probe="pwebsites1"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites2.example",probe="pwebsites2"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites3.example",probe="pwebsites3"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites4.example",probe="pwebsites4"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites5.example",probe="pwebsites5"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites6.example",probe="pwebsites6"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites7.example",probe="pwebsites7"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites8.example",probe="pwebsites8"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites9.example",probe="pwebsites9"}
+    values: 1x10 0x60
+  - series: probe_success{component="Mail",team="mdapi",instance="mail.mdapi.ch:465",probe="submissions"}
+    values: 1x2 0x60
+  alert_rule_test:
+  - eval_time: 14m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeFailing
+    exp_alerts: []
+# The same shape with nine probes down: below the threshold, so the Mail per-port alert
+# must still page even though the recording rule's result is unavailable.
+- name: one-mail-port-down-beside-nine-others-and-record-unavailable-still-pages
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites0.example",probe="pwebsites0"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites1.example",probe="pwebsites1"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites2.example",probe="pwebsites2"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites3.example",probe="pwebsites3"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites4.example",probe="pwebsites4"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites5.example",probe="pwebsites5"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites6.example",probe="pwebsites6"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites7.example",probe="pwebsites7"}
+    values: 1x10 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites8.example",probe="pwebsites8"}
+    values: 1x10 0x60
+  - series: probe_success{component="Mail",team="mdapi",instance="mail.mdapi.ch:465",probe="submissions"}
+    values: 1x2 0x60
+  alert_rule_test:
+  - eval_time: 14m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeFailing
+    exp_alerts:
+    - exp_labels:
+        component: Mail
+        instance: mail.mdapi.ch:465
+        probe: submissions
+        service: mail.mdapi.ch:465
+        severity: critical
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: 'Mail: probe submissions failing'
+        description: "Blackbox probe `mail.mdapi.ch:465` (module: )\nhas had <80% success over the last 5m for >4m.\nComponent Mail on statuspage will go to major_outage.\nInvestigate from a workstation:\n  curl -v mail.mdapi.ch:465    (for HTTP probes)\n  dig @mail.mdapi.ch:465 mdapi.ch  (for DNS)\n"

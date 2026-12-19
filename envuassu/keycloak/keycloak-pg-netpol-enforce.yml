@@ -1,0 +1,64 @@
+# ENFORCING ingress fence for the CNPG cluster keycloak-pg (replaces learn.keycloak-pg,
+# infra-f7vsh; user baseline 2026-12-03: every database is fenced).
+# Window 2026-12-03 -> 12-15, attributed only in node-hours with no replayed rows
+# (~/envuassu-netpol-analysis-20261215.md). Callers seen, each backed by config:
+#   keycloak (KC_DB_URL_HOST keycloak-pg-rw) -> 5432, every hour
+#   the other instance of this cluster -> 5432 (replication), 8000 (instance manager)
+#   cnpg-system operator -> 8000
+#   monitoring/vmagent -> 9187 (PodMonitor/VMPodScrape keycloak-pg)
+#   openobserve/o2-dbm-collector -> 5432 (keycloak-pg-rw datasource)
+# Other in-namespace "callers" in the data (onlyoffice, talk, mail-reconciler) were pod-IP
+# reuse: onlyoffice took 10.52.0.246 from keycloak-pg-2 on 12-09.
+# Order 500 runs before the namespace's k8s policies, so this alone decides who reaches
+# the instances. Model: windmill/cnpg/windmill-pg-netpol-enforce.yml.
+# Pinned by tests/test_every_database_has_an_ingress_fence.py and
+# tests/test_hosted_properties_are_isolated.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.keycloak-pg
+  namespace: envuassu
+spec:
+  order: 500
+  selector: cnpg.io/cluster == "keycloak-pg"
+  types:
+    - Ingress
+  ingress:
+    # 1. Keycloak itself.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app == "keycloak"
+      destination:
+        ports: [5432]
+    # 2. The other instance: streaming replication and the instance manager during switchover.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: cnpg.io/cluster == "keycloak-pg"
+      destination:
+        ports: [5432, 8000]
+    # 3. The CNPG operator: instance manager API, and 5432 for its checks.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "cnpg-system"
+      destination:
+        ports: [5432, 8000]
+    # 4. Metrics (PodMonitor, port 9187) scraped from ns monitoring.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "monitoring"
+      destination:
+        ports: [9187]
+    # 5. OpenObserve DBM.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "openobserve"
+        selector: app.kubernetes.io/name == "o2-dbm-collector"
+      destination:
+        ports: [5432]
+    - action: Log
+    - action: Deny

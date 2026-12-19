@@ -1,0 +1,96 @@
+## agentgateway token routes for the jump seat (infra-qo96q.2).
+##
+## Fed by CronJob agentgateway/agentgateway-sa-routes
+## (agentgateway-standalone-wiring/agentgateway-sa-routes.yml, Pushgateway job
+## agentgateway_sa_routes, daily 05:17 Europe/Zurich). The job keeps the /sa/<server>/
+## routes in step with the seat's grants and with the cluster's service-account
+## signing keys, which sit inline in each route because the API server does not
+## serve them anonymously.
+##
+## What covers what:
+##   * AgentgatewaySaRoutesStale: no run for 26 h. Unnoticed, the next key rotation
+##     leaves the routes checking tokens against old keys and every seat MCP call
+##     answers 401;
+##   * AgentgatewaySaRoutesFailed: the run raised (admin API, JWKS read or a PUT)
+##     and pushed success=0;
+##   * AgentgatewaySaRoutesNoneGranted: the run found no grant for the seat, so it
+##     deleted every token route and the seat has no MCP at all;
+##   * AgentgatewaySaRoutesChanged (info): the run rewrote routes. Expected on the
+##     first run, after a grant or backend change, and when the cluster's signing
+##     key was rotated; it clears on the next day's quiet run.
+##
+## Unit tests: tests/rules/agentgateway-sa-routes.test.yml. Internal tooling:
+## component `Automation`, never mapped to mdapi.statuspage.io.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-agentgateway-sa-routes
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: app-agentgateway-sa-routes.rules
+      rules:
+        - alert: AgentgatewaySaRoutesStale
+          expr: |
+            time() - agentgateway_sa_routes_last_run_timestamp_seconds{job="agentgateway_sa_routes"} > 93600
+          for: 30m
+          labels:
+            service: agentgateway
+            severity: warning
+            component: Automation
+            team: mdapi
+          annotations:
+            summary: "The jump seat's MCP token routes have not been checked for over 26 hours"
+            description: |
+              agentgateway-sa-routes has not pushed a fresh stamp in more than 93600 s.
+              If the cluster's service-account signing key rotates meanwhile, the
+              /sa/<server>/ routes keep the old keys and the seat's MCP calls get 401.
+                kubectl --context mdapi-prod-direct -n agentgateway get cronjob,job -l app.kubernetes.io/name=agentgateway-sa-routes
+                kubectl --context mdapi-prod-direct -n agentgateway logs -l app.kubernetes.io/name=agentgateway-sa-routes --tail=50
+        - alert: AgentgatewaySaRoutesFailed
+          expr: |
+            agentgateway_sa_routes_probe_success{job="agentgateway_sa_routes"} == 0
+          labels:
+            service: agentgateway
+            severity: warning
+            component: Automation
+            team: mdapi
+          annotations:
+            summary: "The jump seat's MCP token route sync failed"
+            description: |
+              The last agentgateway-sa-routes run raised before finishing: the admin
+              API on :4001, the read of /openid/v1/jwks, or a route PUT/DELETE. The
+              routes are as the previous good run left them. Rerun it by hand:
+                kubectl --context mdapi-prod-direct -n agentgateway create job --from=cronjob/agentgateway-sa-routes sa-routes-manual
+                kubectl --context mdapi-prod-direct -n agentgateway logs -l app.kubernetes.io/name=agentgateway-sa-routes --tail=50
+        - alert: AgentgatewaySaRoutesNoneGranted
+          expr: |
+            agentgateway_sa_routes_granted{job="agentgateway_sa_routes"} == 0
+          labels:
+            service: agentgateway
+            severity: warning
+            component: Automation
+            team: mdapi
+          annotations:
+            summary: "The jump seat holds no MCP grant, so it has no token route"
+            description: |
+              agentgateway-sa-routes found no server whose own route grants seat-jump,
+              and deleted every /sa/<server>/ route. Either the seat's grants were
+              removed on purpose, or the apiKey policies were wiped. Compare with
+              agentgateway_mcp_seat_granted{seat="seat-jump"} from the catalog export.
+        - alert: AgentgatewaySaRoutesChanged
+          expr: |
+            agentgateway_sa_routes_changed{job="agentgateway_sa_routes"} > 0
+          labels:
+            service: agentgateway
+            severity: info
+            component: Automation
+            team: mdapi
+          annotations:
+            summary: "The jump seat's MCP token routes were rewritten ({{ $value }})"
+            description: |
+              The daily run rewrote {{ $value }} /sa/<server>/ routes: a new grant, a
+              changed backend, or rotated cluster signing keys. Nothing to do if the
+              seat's MCP tools still answer; it clears after the next quiet run.

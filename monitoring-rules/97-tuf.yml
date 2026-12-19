@@ -1,0 +1,55 @@
+## TUF refresh (bundle `tuf`, epic infra-yo6x7.7.4). The timestamp role lives one
+## day: if the refresh job stops succeeding, every verifier that uses the
+## repository refuses to verify within ~24 h. That is the design, and it is why
+## this is a page-sized condition, not a dashboard.
+##
+## Tests: tests/rules/tuf-refresh.test.yml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: tuf-refresh
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-security.tuf
+    rules:
+
+    ## No successful run for 26 h: the 04:15 run plus slack. 26 h, not 24, so a
+    ## single slow or retried run does not page.
+    - alert: TufRefreshStale
+      expr: |
+        time() - kube_cronjob_status_last_successful_time{namespace="sigstore", cronjob="tuf-refresh"} > 26 * 3600
+      for: 10m
+      labels:
+        service: tuf-refresh
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "TUF refresh has not succeeded for more than 26 hours"
+        description: |
+          tuf.mdapi.ch serves snapshot and timestamp roles that expire in 7 and 1
+          days. Without a successful refresh the timestamp lapses within a day and
+          every client that verifies through the repository starts failing.
+          Check the last job: kubectl -n sigstore get jobs -l job-name=tuf-refresh
+          and its logs. Fix the key or the volume, then run the job by hand.
+
+    ## A run failed outright. The job retries twice; a failed Job means both did.
+    - alert: TufRefreshFailed
+      expr: |
+        kube_job_status_failed{namespace="sigstore", job_name=~"tuf-refresh-.+"} > 0
+      for: 10m
+      labels:
+        service: tuf-refresh
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "TUF refresh job {{ $labels.job_name }} has a failed pod"
+        description: |
+          The refresh job signs snapshot and timestamp with the online keys from
+          the tuf-keys secret. A failure is usually a missing or rotated key, or
+          the ceph-filesystem volume not mounting. The timestamp expires a day
+          after the last success, so treat this as urgent once it repeats.

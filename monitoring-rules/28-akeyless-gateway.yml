@@ -1,0 +1,119 @@
+## Akeyless gateway reachability, measured from its biggest client: ESO.
+##
+## The gateway is the KubeVirt VM ciphertrust/cm (cm.mdapi.ch/akeyless-api, via the
+## bpi-r4 haproxy). On 2026-11-30 the appliance hung for 7 h (13:30 -> 20:40Z) while
+## the VM still read Running and its virt-launcher pod Ready, so VmStoppedUnexpectedly
+## and VmStuckNotStarting could not see it, and the ClusterSecretStore cm-akeyless kept
+## Ready=True throughout (ESO re-validates the store rarely). Every ESO Auth call timed
+## out ("POST .../v2/auth: context deadline exceeded"). No alert named the cause: it
+## showed up only as ~300 per-secret ExternalSecretNotReady warnings and ~100
+## FleetBundlesNotReadySustained warnings (o2 row infra-dg51s), and it ended only when
+## the VM was restarted by hand.
+##
+## Signal: the share of failed Akeyless Auth calls, summed over the ESO controller.
+## Measured over 30 d (2026-11-01 .. 12-01): ratio > 0.9 on a 10 m window held 20 m fires
+## on exactly the four real outages (11-21 60 min, 11-29 40 + 145 min, 11-30 425 min)
+## and on none of the eight <= 15 min blips (ESO restarts, a single failed refresh).
+## Partial failure (ratio 0.5-0.9) only ever lasted <= 5 min, so it is not paged.
+## A ratio needs calls: if ESO itself is down this is silent by design (the ESO
+## Deployment is covered by the k8s availability rules).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-akeyless-gateway
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-akeyless-gateway.reachability
+    rules:
+    - alert: AkeylessGatewayUnreachable
+      expr: |
+        sum(increase(externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager", call="Auth", status="error"}[10m]))
+          /
+        sum(increase(externalsecret_provider_api_calls_count{provider="AKEYLESSLESS/SecretsManager", call="Auth"}[10m]))
+          > 0.9
+      for: 20m
+      labels:
+        service: akeyless-gateway
+        namespace: ciphertrust
+        ## every ExternalSecret, CI job and seat that reads a secret is blocked; existing
+        ## k8s Secrets keep serving, so nothing visitor-facing breaks at once
+        severity: critical
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Akeyless gateway unreachable: {{ $value | humanizePercentage }} of ESO Auth calls fail"
+        description: |
+          More than 90% of External Secrets Operator Auth calls to the Akeyless gateway
+          (cm.mdapi.ch/akeyless-api) have failed for 20 min. No secret can be read or
+          rotated; expect ExternalSecretNotReady and FleetBundlesNotReadySustained
+          warnings on most bundles as a CONSEQUENCE — fix this first.
+
+          1. Is the guest answering at all? (VMI Running/Ready does NOT prove it:
+             on 2026-11-30 it hung 7 h while both read healthy)
+               curl -sS -m 10 -o /dev/null -w '%{http_code} %{time_total}\n' https://cm.mdapi.ch/akeyless-api/
+               kubectl --context mdapi-prod-direct -n ciphertrust get vm,vmi cm
+          2. ESO's own error text names the layer (timeout = guest hung, 503 = app stack
+             not up after a boot, 401 = auth method):
+               kubectl --context mdapi-prod-direct -n external-secrets logs deploy/external-secrets --since=15m | grep -m3 'v2/auth'
+          3. A hung guest recovers with a graceful restart; afterwards the CM app stack may
+             need >1 h or an unseal (memory akeyless_cm_gateway_topology_and_reboot_unseal_caveat):
+               echo '{}' | kubectl --context mdapi-prod-direct replace --raw \
+                 /apis/subresources.kubevirt.io/v1/namespaces/ciphertrust/virtualmachines/cm/restart -f -
+  ## The gateway's own audit log (infra-u81np): the cm gateway forwards it over Splunk HEC
+  ## to Cribl (in_splunk_hec, via the akeyless-pg-bridge WireGuard path), which keeps the
+  ## raw events in O2 stream akeyless_gateway and counts them into
+  ## akeyless_gateway_events_total for VictoriaMetrics (Grafana Security/Akeyless gateway).
+  ## Counters are cumulative per Cribl worker process (label cribl_worker) and reset when
+  ## Cribl restarts, so every rule uses increase().
+  - name: app-akeyless-gateway.audit
+    rules:
+    ## A healthy gateway logs hundreds of events per 30 min (ESO refreshes, its own
+    ## k8s-auth config reads), so 30 min of nothing means the pipeline broke. `or
+    ## vector(0)` keeps it firing when the counter is gone altogether.
+    - alert: AkeylessGatewayAuditLogSilent
+      expr: |
+        (sum(increase(akeyless_gateway_events_total[30m])) or vector(0)) == 0
+      for: 15m
+      labels:
+        service: akeyless-gateway
+        namespace: ciphertrust
+        ## the audit trail stops being kept; secrets keep working
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Akeyless gateway audit log silent: no events in 30 min"
+        description: |
+          No Akeyless gateway audit event reached VictoriaMetrics in 30 min (Cribl counter
+          akeyless_gateway_events_total). The gateway is never quiet when healthy, so the
+          forwarder, its path or Cribl is broken. Runbook: memory
+          akeyless_gateway_log_forwarding_cribl_hec_2026_12_08.
+    ## REFUSALS only: 400, 401, 403. A 404 is a probe for a missing item (existence
+    ## checks before create), and 409 seen so far is a seat key pointed at an auth
+    ## method it does not own; neither may page, so status ~ "4.." is too wide.
+    ## Summed over the worker processes, per action. A single stale ExternalSecret
+    ## retrying is ~1/min and stays below the threshold.
+    - alert: AkeylessGatewayRequestsDenied
+      expr: |
+        sum by (action) (increase(akeyless_gateway_events_total{status=~"400|401|403"}[10m])) > 20
+      for: 5m
+      labels:
+        service: akeyless-gateway
+        namespace: ciphertrust
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Akeyless gateway refused {{ $value | humanize }} {{ $labels.action }} requests in 10 min"
+        description: |
+          More than 20 Akeyless gateway requests refused with 400, 401 or 403 in 10 min, for 5 min.
+          A rotated or retired key still in use, a namespace reading outside its folder,
+          or someone probing. Who: O2 stream akeyless_gateway, e.g.
+            SELECT access_id, rp_auth_method_name, rp_namespace, remote_addr, count(*) FROM "akeyless_gateway"
+            WHERE status IN (400, 401, 403) GROUP BY 1,2,3,4

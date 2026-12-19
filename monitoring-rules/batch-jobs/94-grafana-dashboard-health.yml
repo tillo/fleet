@@ -1,0 +1,81 @@
+## Grafana dashboard health (infra-m08j4.4).
+##
+## f/probe/grafana_dashboard_health (every 6 h) runs every panel's queries through Grafana's
+## /api/ds/query and pushes per-dashboard counts. The 2026-12 sweep found 75 dark panels on
+## 23 of 77 dashboards, some dark since September, with nothing to say so. These rules make
+## the next one surface within a day instead.
+##
+## A panel that is empty in its healthy state ("no slow ops") declares fieldConfig noValue
+## and is NOT counted, so "broken" means: empty or erroring and nobody said that is fine.
+## Fix: repair the query, or set noValue on the panel if empty is the healthy state.
+##
+## Staleness of the probe itself: the generic BatchJobStale via
+## grafana_dashboard_health_last_run_timestamp_seconds.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-batch-jobs.grafana-dashboard-health
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-batch-jobs.grafana-dashboard-health
+    rules:
+    - alert: GrafanaDashboardPanelsBroken
+      ## for: 24h — four probe runs. A panel that breaks for one exporter restart is noise.
+      ## Excluded: dashboards that are retired (their own alert below), and Harvester's
+      ## migration board, whose metrics exist only while a live migration runs.
+      expr: |
+        max by (uid, title, folder) (grafana_dashboard_panels_broken) > 0
+          unless on (uid) grafana_dashboard_retired_present
+          unless on (uid) grafana_dashboard_panels_broken{uid="harvester-vm-migration-details-1"}
+      for: 24h
+      labels:
+        service: grafana
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Grafana \"{{ $labels.title }}\": {{ $value }} panel(s) show no data"
+        description: |
+          Every query of these panels has returned nothing (or an error) for a day, and the panel
+          does not declare an empty state. The job log of f/probe/grafana_dashboard_health lists
+          the panel titles ("broken uid={{ $labels.uid }} ..."). Repair the query in
+          ~/fleet/monitoring-grafana/dashboards/{{ $labels.folder }}/ (then regen-cm.sh), or set
+          fieldConfig.defaults.noValue when empty is the healthy state.
+    - alert: GrafanaRetiredDashboardBack
+      expr: max by (uid, title) (grafana_dashboard_retired_present) > 0
+      for: 1h
+      labels:
+        service: grafana
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Retired Grafana dashboard \"{{ $labels.title }}\" is served again"
+        description: |
+          A dashboard retired on purpose (RETIRED in f/probe/grafana_dashboard_health) came back,
+          usually because a chart upgrade re-shipped its ConfigMap in cattle-dashboards. Find the
+          owner: kubectl -n cattle-dashboards get cm -l grafana_dashboard=1, and turn it off in
+          that chart's values rather than deleting the ConfigMap by hand.
+    - alert: GrafanaDashboardHealthProbeFailing
+      expr: max(grafana_dashboard_health_probe_success) == 0
+      for: 13h
+      labels:
+        service: grafana
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Grafana dashboard-health probe failing: dashboard breakage is unwatched"
+        description: |
+          Two consecutive runs of f/probe/grafana_dashboard_health failed. Its job log prints the
+          error. Usual causes: the Viewer token f/probe/GRAFANA_DASHBOARD_HEALTH_TOKEN was revoked
+          (Grafana service account windmill-dashboard-health), or Grafana/VictoriaMetrics is down.

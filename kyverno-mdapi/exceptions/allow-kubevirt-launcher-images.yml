@@ -1,0 +1,33 @@
+## KubeVirt VM launcher pods pull Harvester's own virt-launcher image from
+## registry.suse.com. Harvester chooses that image per release (it lives in the
+## kubevirt operator's config, not in any manifest of ours), so it cannot move to
+## zot.mdapi.ch. Scoped to pods labelled kubevirt.io=virt-launcher whose every image is
+## that launcher (or already from zot): any other foreign image in such a pod is still a
+## finding. Register contract: tests/test_kyverno_exceptions_are_registered.py.
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: allow-kubevirt-launcher-images
+  namespace: kyverno
+  annotations:
+    mdapi.ch/exception-owner: Martino Dell'Ambrogio
+    mdapi.ch/exception-reason: >-
+      Harvester picks the virt-launcher image for every VM (registry.suse.com/suse/sles/
+      .../virt-launcher), so VM launcher pods cannot pull from zot.mdapi.ch.
+    mdapi.ch/exception-bead: infra-yo6x7.5
+    mdapi.ch/exception-granted: "2026-12-04"
+    mdapi.ch/exception-expires: "2027-06-02"
+spec:
+  policyRefs:
+    - name: require-zot-registry
+      kind: ValidatingPolicy
+  matchConditions:
+    - name: kubevirt-launcher-pod-with-only-the-launcher-image
+      expression: >-
+        has(object.metadata.labels) &&
+        'kubevirt.io' in object.metadata.labels &&
+        object.metadata.labels['kubevirt.io'] == 'virt-launcher' &&
+        (object.spec.containers
+          + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        ).all(c, c.image.startsWith('registry.suse.com/suse/sles/16.0/virt-launcher:') ||
+                 c.image.startsWith('zot.mdapi.ch/'))

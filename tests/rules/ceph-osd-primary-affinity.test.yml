@@ -1,0 +1,80 @@
+# CephSlowOSDPrimaryAffinity / CephPrimaryAffinityProbeFailing (infra-r9mzd.208):
+# a slow-set OSD back at primary_affinity > 0 while it holds PGs fires after 15m;
+# a staged OSD (crush_weight 0) or a fast-tier OSD at 1 stays silent; a failing probe fires.
+rule_files:
+- monitoring-rules/30d-ceph-osd-primary-affinity.yml
+evaluation_interval: 1m
+tests:
+- name: slow-weighted-osd-at-affinity-1-fires-staged-and-fast-stay-silent
+  interval: 1m
+  input_series:
+  # osd.4 (tier slow) was recreated and came back at affinity 1, holding PGs: must fire
+  - series: ceph_osd_primary_affinity{ceph_daemon="osd.4",tier="slow"}
+    values: '1x40'
+  - series: ceph_osd_crush_weight{ceph_daemon="osd.4"}
+    values: '1.5x40'
+  # osd.21 (tier slow) is at affinity 1 but at CRUSH weight 0 (staged): silent
+  - series: ceph_osd_primary_affinity{ceph_daemon="osd.21",tier="slow"}
+    values: '1x40'
+  - series: ceph_osd_crush_weight{ceph_daemon="osd.21"}
+    values: '0x40'
+  # osd.0 (tier slow) is healthy at 0: silent
+  - series: ceph_osd_primary_affinity{ceph_daemon="osd.0",tier="slow"}
+    values: '0x40'
+  - series: ceph_osd_crush_weight{ceph_daemon="osd.0"}
+    values: '1.5x40'
+  # osd.17 (tier fast) at affinity 1: never matches the slow filter
+  - series: ceph_osd_primary_affinity{ceph_daemon="osd.17",tier="fast"}
+    values: '1x40'
+  - series: ceph_osd_crush_weight{ceph_daemon="osd.17"}
+    values: '1.86x40'
+  alert_rule_test:
+  - eval_time: 14m
+    groupname: app-ceph-osd-primary-affinity
+    alertname: CephSlowOSDPrimaryAffinity
+    exp_alerts: []
+  - eval_time: 20m
+    groupname: app-ceph-osd-primary-affinity
+    alertname: CephSlowOSDPrimaryAffinity
+    exp_alerts:
+    - exp_labels:
+        ceph_daemon: osd.4
+        tier: slow
+        service: ceph
+        namespace: rook-ceph
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: 'Ceph slow OSD osd.4 is a PG primary again (primary_affinity 1)'
+        description: |
+          osd.4 is one of the DRAM-less consumer-SSD OSDs and its primary_affinity is 1 while it holds PGs (crush_weight > 0): PG primary reads are landing on a slow drive again, the cause of the cluster-wide IO stalls of 10-29..11-01 (infra-r9mzd.9/.19). The usual cause is a recreated OSD: a new OSD starts at affinity 1 and Rook does not manage the field.
+          Check: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd tree -f json  (the OSD's primary_affinity).
+          Fix, one host at a time: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd primary-affinity osd.4 0
+          Then confirm the slow-primary PG count fell back (ceph pg dump pgs_brief) and this alert clears on the next probe run. Probe: f/probe/ceph_primary_affinity.
+- name: probe-failure-fires-after-30m
+  interval: 1m
+  input_series:
+  - series: ceph_primary_affinity_probe_success
+    values: '0x45'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-ceph-osd-primary-affinity
+    alertname: CephPrimaryAffinityProbeFailing
+    exp_alerts: []
+  - eval_time: 40m
+    groupname: app-ceph-osd-primary-affinity
+    alertname: CephPrimaryAffinityProbeFailing
+    exp_alerts:
+    - exp_labels:
+        service: ceph
+        namespace: rook-ceph
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: 'f/probe/ceph_primary_affinity failed for 30 min: no primary-affinity guard'
+        description: |
+          The hourly probe could not read `ceph osd tree -f json` from the rook-ceph-tools pod, so no affinity reading exists (its gauges were cleared) and CephSlowOSDPrimaryAffinity is blind.
+          Usual causes: the toolbox pod is down (cluster alerts cover it), a slow-set OSD id is absent from the map because it was recreated under a new id (update SLOW_OSDS in the probe), or the heal worker SA lost its rook-ceph pods/exec grant (heal-ceph-exec-pin allows `ceph osd tree -f json`).
+          Read the last job log in Windmill (script f/probe/ceph_primary_affinity).

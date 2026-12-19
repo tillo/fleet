@@ -1,0 +1,859 @@
+# Estate-wide outages page once, not once per workload (2026-11-30; follows fleet!3052).
+# While >= 10 first-party probes fail together, the per-workload alerts that fan out during
+# the same events are held back too. Measured 11-23..11-30 (ALERTS): FilesDeploymentUnavailable
+# 62/62 episodes inside those windows, ImagePullFailureNoReadyReplicas 311/314,
+# BatchJobLastRunFailed 56/63, Oauth2ProxyRedisDegraded 16/16, KustodyanEndpointUnreachable 34/36,
+# BatchJobStale 37/41. The hold is estate:widespread_outage:holdback* (11-blackbox-alerts.yml):
+# the event plus a 15m tail. A workload still failing after that pages as before, after its own
+# for:. Mail is never held back (namespaces mail|mail-mcp, mail/dovecot/dmarc/rspamd/snds jobs).
+# Ten probes fail from minute 3 to 43 in the "still failing" cases (to the end in the "held"
+# ones): estate:widespread_outage:active lasts to ~63m, the hold to ~78m.
+# One case triple per alert: alone it pages / held during the event / still failing after it.
+rule_files:
+- monitoring-rules/11-blackbox-alerts.yml
+- monitoring-rules/04-files.yml
+- monitoring-rules/38-container-create-wedge.yml
+- monitoring-rules/43-bussola.yml
+- monitoring-rules/46-kustodyan-probes.yml
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1m
+tests:
+- name: files-deployment-unavailable-alone-pages-as-before
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x200
+  - series: kube_deployment_status_replicas_available{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x4 0+0x195
+  - series: kube_deployment_metadata_generation{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x200
+  - series: kube_namespace_status_phase{namespace="nextcloud",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-files.workload
+    alertname: FilesDeploymentUnavailable
+    exp_alerts:
+    - exp_labels: &id001
+        namespace: nextcloud
+        deployment: nextcloud-aio-nextcloud
+        service: nextcloud-aio-nextcloud
+        severity: critical
+        component: Files & Documents
+        statuspage: include
+        team: mdapi
+      exp_annotations: &id004
+        description: "File-storage component is degraded. Affected services:\n  Nextcloud  -> cloud.mdapi.ch (household) / cloud.envuassu.ch (PPE)\n  SFTPGo     -> *.files.mdapi.ch\n  Paperless  -> documents.mdapi.ch\
+          \ (DMS)\n  Mirror     -> mirror.mdapi.ch (public rsync/HTTP mirror: blackarch,\n                archstrike, ctan, gentoo-portage, gnu, slackware, tails)\n"
+        summary: 'nextcloud/nextcloud-aio-nextcloud: 1 replicas unavailable'
+- name: files-deployment-unavailable-is-held-back-during-an-estate-wide-probe-outage
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x200
+  - series: kube_deployment_spec_replicas{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x200
+  - series: kube_deployment_status_replicas_available{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x4 0+0x195
+  - series: kube_deployment_metadata_generation{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x200
+  - series: kube_namespace_status_phase{namespace="nextcloud",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-files.workload
+    alertname: FilesDeploymentUnavailable
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-files.workload
+    alertname: FilesDeploymentUnavailable
+    exp_alerts: []
+- name: files-deployment-unavailable-still-failing-after-the-event-pages
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x40 1x150
+  - series: kube_deployment_spec_replicas{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x200
+  - series: kube_deployment_status_replicas_available{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x4 0+0x195
+  - series: kube_deployment_metadata_generation{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x200
+  - series: kube_namespace_status_phase{namespace="nextcloud",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-files.workload
+    alertname: FilesDeploymentUnavailable
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-files.workload
+    alertname: FilesDeploymentUnavailable
+    exp_alerts:
+    - exp_labels: *id001
+      exp_annotations:
+        description: "File-storage component is degraded. Affected services:\n  Nextcloud  -> cloud.mdapi.ch (household) / cloud.envuassu.ch (PPE)\n  SFTPGo     -> *.files.mdapi.ch\n  Paperless  -> documents.mdapi.ch\
+          \ (DMS)\n  Mirror     -> mirror.mdapi.ch (public rsync/HTTP mirror: blackarch,\n                archstrike, ctan, gentoo-portage, gnu, slackware, tails)\n"
+        summary: 'nextcloud/nextcloud-aio-nextcloud: 1 replicas unavailable'
+- name: image-pull-failure-no-ready-replicas-alone-pages-as-before
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_waiting_reason{namespace="tv",pod="hook-1",container="hook",reason="ImagePullBackOff"}
+    values: 0+0x4 1+0x195
+  - series: kube_pod_owner{namespace="tv",pod="hook-1",owner_name="hook",owner_is_controller="true"}
+    values: 1+0x200
+  - series: kube_pod_status_ready{namespace="tv",pod="hook-1",condition="true"}
+    values: 0+0x200
+  - series: kube_namespace_status_phase{namespace="tv",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-k8s.container-create-wedge
+    alertname: ImagePullFailureNoReadyReplicas
+    exp_alerts:
+    - exp_labels:
+        namespace: tv
+        pod: hook-1
+        container: hook
+        reason: ImagePullBackOff
+        owner_name: hook
+        service: hook
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        description: "Container `hook` of pod `hook-1` has been\nin ImagePullBackOff for over 10 minutes, and its workload\n`tv/hook` has ZERO ready\nreplicas \u2014 so nothing has been serving this workload\
+          \ since it was\n(re)scheduled. This is the failure that stayed invisible for four days\non 2026-10-10..14.\n\nFirst check the pin, not the workload: a `@sha256:` digest on a MOVING\ntag dies silently\
+          \ when the upstream registry GCs the superseded\nmanifest. Docker Hub rebuilt library/python on 2026-10-04 and removed\nthe pinned manifests; every pod pinning them crashlooped with\nMANIFEST_UNKNOWN\
+          \ while the tag itself still resolved (ledger\next:zot-digest-pin-dead-upstream).\n\nConfirm before changing anything:\n  kubectl -n tv describe pod hook-1 | tail -30\n  # then, for the image\
+          \ named in the events, an anonymous HEAD by digest:\n  curl -sI https://registry-1.docker.io/v2/library/<repo>/manifests/<digest>\n\nFix forward by re-pinning to the digest the tag CURRENTLY resolves\
+          \ to,\nor by using the estate's dependency-proxy path\n(gitlab.mdapi.ch:443/mdapi/dependency_proxy/containers/<image>) \u2014\nwhich is what every other postgres/python consumer here uses.\n"
+        summary: 'tv/hook has no ready replica: hook-1 cannot pull its image (ImagePullBackOff)'
+- name: image-pull-failure-no-ready-replicas-is-held-back-during-an-estate-wide-probe-outage
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x200
+  - series: kube_pod_container_status_waiting_reason{namespace="tv",pod="hook-1",container="hook",reason="ImagePullBackOff"}
+    values: 0+0x4 1+0x195
+  - series: kube_pod_owner{namespace="tv",pod="hook-1",owner_name="hook",owner_is_controller="true"}
+    values: 1+0x200
+  - series: kube_pod_status_ready{namespace="tv",pod="hook-1",condition="true"}
+    values: 0+0x200
+  - series: kube_namespace_status_phase{namespace="tv",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-k8s.container-create-wedge
+    alertname: ImagePullFailureNoReadyReplicas
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-k8s.container-create-wedge
+    alertname: ImagePullFailureNoReadyReplicas
+    exp_alerts: []
+- name: image-pull-failure-no-ready-replicas-still-failing-after-the-event-pages
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x40 1x150
+  - series: kube_pod_container_status_waiting_reason{namespace="tv",pod="hook-1",container="hook",reason="ImagePullBackOff"}
+    values: 0+0x4 1+0x195
+  - series: kube_pod_owner{namespace="tv",pod="hook-1",owner_name="hook",owner_is_controller="true"}
+    values: 1+0x200
+  - series: kube_pod_status_ready{namespace="tv",pod="hook-1",condition="true"}
+    values: 0+0x200
+  - series: kube_namespace_status_phase{namespace="tv",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-k8s.container-create-wedge
+    alertname: ImagePullFailureNoReadyReplicas
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-k8s.container-create-wedge
+    alertname: ImagePullFailureNoReadyReplicas
+    exp_alerts:
+    - exp_labels:
+        namespace: tv
+        pod: hook-1
+        container: hook
+        reason: ImagePullBackOff
+        owner_name: hook
+        service: hook
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        description: "Container `hook` of pod `hook-1` has been\nin ImagePullBackOff for over 10 minutes, and its workload\n`tv/hook` has ZERO ready\nreplicas \u2014 so nothing has been serving this workload\
+          \ since it was\n(re)scheduled. This is the failure that stayed invisible for four days\non 2026-10-10..14.\n\nFirst check the pin, not the workload: a `@sha256:` digest on a MOVING\ntag dies silently\
+          \ when the upstream registry GCs the superseded\nmanifest. Docker Hub rebuilt library/python on 2026-10-04 and removed\nthe pinned manifests; every pod pinning them crashlooped with\nMANIFEST_UNKNOWN\
+          \ while the tag itself still resolved (ledger\next:zot-digest-pin-dead-upstream).\n\nConfirm before changing anything:\n  kubectl -n tv describe pod hook-1 | tail -30\n  # then, for the image\
+          \ named in the events, an anonymous HEAD by digest:\n  curl -sI https://registry-1.docker.io/v2/library/<repo>/manifests/<digest>\n\nFix forward by re-pinning to the digest the tag CURRENTLY resolves\
+          \ to,\nor by using the estate's dependency-proxy path\n(gitlab.mdapi.ch:443/mdapi/dependency_proxy/containers/<image>) \u2014\nwhich is what every other postgres/python consumer here uses.\n"
+        summary: 'tv/hook has no ready replica: hook-1 cannot pull its image (ImagePullBackOff)'
+- name: oauth2-proxy-redis-degraded-alone-pages-as-before
+  interval: 1m
+  input_series:
+  - series: kube_statefulset_replicas{namespace="oauth2-proxy",statefulset="oauth2-proxy-admin-redis-ha-server"}
+    values: 3+0x200
+  - series: kube_statefulset_status_replicas_ready{namespace="oauth2-proxy",statefulset="oauth2-proxy-admin-redis-ha-server"}
+    values: 3+0x4 2+0x195
+  - series: kube_namespace_status_phase{namespace="oauth2-proxy",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-bussola.oauth2-proxy-family
+    alertname: Oauth2ProxyRedisDegraded
+    exp_alerts:
+    - exp_labels: &id002
+        namespace: oauth2-proxy
+        statefulset: oauth2-proxy-admin-redis-ha-server
+        service: oauth2-proxy-admin-redis-ha-server
+        severity: warning
+        component: Sign-in (SSO)
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        description: "Il backing store delle sessioni ha perso repliche. Le sessioni gi\xE0\naperte reggono; il rischio \xE8 la perdita del quorum, che sloggerebbe\ntutti insieme dalle app protette.\n"
+        summary: 'oauth2-proxy/oauth2-proxy-admin-redis-ha-server: 1 repliche redis non pronte'
+- name: oauth2-proxy-redis-degraded-is-held-back-during-an-estate-wide-probe-outage
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x200
+  - series: kube_statefulset_replicas{namespace="oauth2-proxy",statefulset="oauth2-proxy-admin-redis-ha-server"}
+    values: 3+0x200
+  - series: kube_statefulset_status_replicas_ready{namespace="oauth2-proxy",statefulset="oauth2-proxy-admin-redis-ha-server"}
+    values: 3+0x4 2+0x195
+  - series: kube_namespace_status_phase{namespace="oauth2-proxy",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-bussola.oauth2-proxy-family
+    alertname: Oauth2ProxyRedisDegraded
+    exp_alerts: []
+  - eval_time: 110m
+    groupname: app-bussola.oauth2-proxy-family
+    alertname: Oauth2ProxyRedisDegraded
+    exp_alerts: []
+- name: oauth2-proxy-redis-degraded-still-failing-after-the-event-pages
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x40 1x150
+  - series: kube_statefulset_replicas{namespace="oauth2-proxy",statefulset="oauth2-proxy-admin-redis-ha-server"}
+    values: 3+0x200
+  - series: kube_statefulset_status_replicas_ready{namespace="oauth2-proxy",statefulset="oauth2-proxy-admin-redis-ha-server"}
+    values: 3+0x4 2+0x195
+  - series: kube_namespace_status_phase{namespace="oauth2-proxy",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-bussola.oauth2-proxy-family
+    alertname: Oauth2ProxyRedisDegraded
+    exp_alerts: []
+  - eval_time: 110m
+    groupname: app-bussola.oauth2-proxy-family
+    alertname: Oauth2ProxyRedisDegraded
+    exp_alerts:
+    - exp_labels: *id002
+      exp_annotations:
+        description: "Il backing store delle sessioni ha perso repliche. Le sessioni gi\xE0\naperte reggono; il rischio \xE8 la perdita del quorum, che sloggerebbe\ntutti insieme dalle app protette.\n"
+        summary: 'oauth2-proxy/oauth2-proxy-admin-redis-ha-server: 1 repliche redis non pronte'
+- name: kustodyan-endpoint-unreachable-alone-pages-as-before
+  interval: 1m
+  input_series:
+  - series: probe_success{purpose="kustodyan",instance="https://kustodyan.example",probe="kustodyan_x"}
+    values: 1x4 0x195
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-kustodyan.synthetic
+    alertname: KustodyanEndpointUnreachable
+    exp_alerts:
+    - exp_labels: &id003
+        purpose: kustodyan
+        instance: https://kustodyan.example
+        probe: kustodyan_x
+        service: https://kustodyan.example
+        severity: warning
+        component: Websites
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        description: "A blackbox probe against a public Kustodyan host has been mostly failing\nfor ten minutes. This is the OUTSIDE view: DNS, ingress, TLS, gating and\nNetworkPolicy are all in this path,\
+          \ and every one of them can break while\nthe workload rules in 45a stay green because the replicas are fine.\n\nIf the matching *WorkloadUnavailable alert is NOT also firing, the pods\nare\
+          \ up and the fault is in front of them. Check, in that order:\n  kubectl -n <ns> get ingress,certificate\n  kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --tail=50 | grep -i <host>\n\
+          \  curl -sSo /dev/null -w '%{http_code} %{ssl_verify_result}\\n' https://https://kustodyan.example\n\nExpected healthy answers (a CHANGE here is the finding, not the alert):\n  kustodyan-mcp.mdapi.ch               401  (bearer-gated)\n  paperless-kustodyan.mdapi.ch         302 -> /accounts/login/\n"
+        summary: 'Kustodyan: https://kustodyan.example unreachable from outside for 10m'
+- name: kustodyan-endpoint-unreachable-is-held-back-during-an-estate-wide-probe-outage
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x200
+  - series: probe_success{purpose="kustodyan",instance="https://kustodyan.example",probe="kustodyan_x"}
+    values: 1x4 0x195
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-kustodyan.synthetic
+    alertname: KustodyanEndpointUnreachable
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-kustodyan.synthetic
+    alertname: KustodyanEndpointUnreachable
+    exp_alerts: []
+- name: kustodyan-endpoint-unreachable-still-failing-after-the-event-pages
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{purpose="kustodyan",instance="https://kustodyan.example",probe="kustodyan_x"}
+    values: 1x4 0x195
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-kustodyan.synthetic
+    alertname: KustodyanEndpointUnreachable
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-kustodyan.synthetic
+    alertname: KustodyanEndpointUnreachable
+    exp_alerts:
+    - exp_labels: *id003
+      exp_annotations:
+        description: "A blackbox probe against a public Kustodyan host has been mostly failing\nfor ten minutes. This is the OUTSIDE view: DNS, ingress, TLS, gating and\nNetworkPolicy are all in this path,\
+          \ and every one of them can break while\nthe workload rules in 45a stay green because the replicas are fine.\n\nIf the matching *WorkloadUnavailable alert is NOT also firing, the pods\nare\
+          \ up and the fault is in front of them. Check, in that order:\n  kubectl -n <ns> get ingress,certificate\n  kubectl -n ingress-nginx logs deploy/ingress-nginx-controller --tail=50 | grep -i <host>\n\
+          \  curl -sSo /dev/null -w '%{http_code} %{ssl_verify_result}\\n' https://https://kustodyan.example\n\nExpected healthy answers (a CHANGE here is the finding, not the alert):\n  kustodyan-mcp.mdapi.ch               401  (bearer-gated)\n  paperless-kustodyan.mdapi.ch         302 -> /accounts/login/\n"
+        summary: 'Kustodyan: https://kustodyan.example unreachable from outside for 10m'
+- name: batch-job-last-run-failed-alone-pages-as-before
+  interval: 1m
+  input_series:
+  - series: report_x_last_run_success{job="report_x"}
+    values: 1+0x4 0+0x195
+  - series: report_x_last_run_timestamp_seconds{job="report_x"}
+    values: 946684800+60x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobLastRunFailed
+    exp_alerts:
+    - exp_labels:
+        job: report_x
+        service: report_x
+        namespace: windmill
+        severity: warning
+        team: mdapi
+        component: Platform
+        statuspage: exclude
+      exp_annotations:
+        description: 'The script''s `*_last_run_success` gauge is 0. Check its logs in Windmill.
+
+
+          Note the gauge only clears on the job''s NEXT run, so for a weekly
+
+          job this stays firing for up to a week. Re-run it by hand to clear
+
+          it rather than waiting.
+
+          '
+        summary: Batch job report_x reported a failed last run
+- name: batch-job-last-run-failed-is-held-back-during-an-estate-wide-probe-outage
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x200
+  - series: report_x_last_run_success{job="report_x"}
+    values: 1+0x4 0+0x195
+  - series: report_x_last_run_timestamp_seconds{job="report_x"}
+    values: 946684800+60x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobLastRunFailed
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobLastRunFailed
+    exp_alerts: []
+- name: batch-job-last-run-failed-still-failing-after-the-event-pages
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x40 1x150
+  - series: report_x_last_run_success{job="report_x"}
+    values: 1+0x4 0+0x195
+  - series: report_x_last_run_timestamp_seconds{job="report_x"}
+    values: 946684800+60x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobLastRunFailed
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobLastRunFailed
+    exp_alerts:
+    - exp_labels:
+        job: report_x
+        service: report_x
+        namespace: windmill
+        severity: warning
+        team: mdapi
+        component: Platform
+        statuspage: exclude
+      exp_annotations:
+        description: 'The script''s `*_last_run_success` gauge is 0. Check its logs in Windmill.
+
+
+          Note the gauge only clears on the job''s NEXT run, so for a weekly
+
+          job this stays firing for up to a week. Re-run it by hand to clear
+
+          it rather than waiting.
+
+          '
+        summary: Batch job report_x reported a failed last run
+- name: batch-job-stale-alone-pages-as-before
+  interval: 1m
+  input_series:
+  - series: report_x_last_run_timestamp_seconds{job="report_x"}
+    values: 946684800+0x200
+  - series: windmill_schedule_interval_seconds{script="report_x"}
+    values: 300+0x200
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobStale
+    exp_alerts:
+    - exp_labels:
+        job: report_x
+        service: report_x
+        namespace: windmill
+        severity: warning
+        team: mdapi
+        component: Platform
+        statuspage: exclude
+      exp_annotations:
+        description: "A scheduled job has stopped pushing its `*_last_run_timestamp_seconds`\nfor more than 2\xD7 its scheduled interval (one missed run of grace).\nThreshold is read live from `windmill_schedule_interval_seconds`,\n\
+          which f/probe/schedule_cadence_map publishes daily from the\nWindmill schedule list.\n\nEither the job is broken, its schedule was disabled, or its\nbasename(script_path) doesn't match the pushgateway\
+          \ job label.\n\nCheck Windmill (https://windmill.mdapi.ch) or the cron source.\n\n\u26D4 2026-10-04 \u2014 RULE OUT THE PUSHGATEWAY BEFORE CONCLUDING THE JOB IS DEAD.\nThis signal can be a lie.\
+          \ Pushgateway persists to a PVC only every\n--persistence.interval (monitoring-pushgateway/values.yml), so a push\naccepted just before the pod is\nreplaced is silently REVERTED to the group's previous value by the restart \u2014\
+          \nand the pusher was told 2xx (f/lib/mdapi.pushgw ends in raise_for_status), so\nthe job record stays green. On 2026-10-03 this rule fired for a 36h-stale\naudit that had run perfectly and whose\
+          \ push had been acknowledged (ledger\nalert:PVReclaimPolicyAuditStale).\n\nIf PushgatewayRestartRevertedPushes is firing too \u2014 or simply\npush_time_seconds{job=\"<this job>\"} < process_start_time_seconds{job=\"\
+          pushgateway\"} \u2014\nthen the gateway is what went wrong, not the job. Confirm against the job's\nown run record before debugging it. Same caveat applies to\nPushgatewayGroupStale, which keys\
+          \ on the same reverted push_time_seconds.\n"
+        summary: Batch job report_x hasn't pushed metrics in 1h 0m 0s
+- name: batch-job-stale-is-held-back-during-an-estate-wide-probe-outage
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x200
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x200
+  - series: report_x_last_run_timestamp_seconds{job="report_x"}
+    values: 946684800+0x200
+  - series: windmill_schedule_interval_seconds{script="report_x"}
+    values: 300+0x200
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobStale
+    exp_alerts: []
+  - eval_time: 130m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobStale
+    exp_alerts: []
+- name: batch-job-stale-still-failing-after-the-event-pages
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x40 1x150
+  - series: report_x_last_run_timestamp_seconds{job="report_x"}
+    values: 946684800+0x200
+  - series: windmill_schedule_interval_seconds{script="report_x"}
+    values: 300+0x200
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobStale
+    exp_alerts: []
+  - eval_time: 130m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobStale
+    exp_alerts:
+    - exp_labels:
+        job: report_x
+        service: report_x
+        namespace: windmill
+        severity: warning
+        team: mdapi
+        component: Platform
+        statuspage: exclude
+      exp_annotations:
+        description: "A scheduled job has stopped pushing its `*_last_run_timestamp_seconds`\nfor more than 2\xD7 its scheduled interval (one missed run of grace).\nThreshold is read live from `windmill_schedule_interval_seconds`,\n\
+          which f/probe/schedule_cadence_map publishes daily from the\nWindmill schedule list.\n\nEither the job is broken, its schedule was disabled, or its\nbasename(script_path) doesn't match the pushgateway\
+          \ job label.\n\nCheck Windmill (https://windmill.mdapi.ch) or the cron source.\n\n\u26D4 2026-10-04 \u2014 RULE OUT THE PUSHGATEWAY BEFORE CONCLUDING THE JOB IS DEAD.\nThis signal can be a lie.\
+          \ Pushgateway persists to a PVC only every\n--persistence.interval (monitoring-pushgateway/values.yml), so a push\naccepted just before the pod is\nreplaced is silently REVERTED to the group's previous value by the restart \u2014\
+          \nand the pusher was told 2xx (f/lib/mdapi.pushgw ends in raise_for_status), so\nthe job record stays green. On 2026-10-03 this rule fired for a 36h-stale\naudit that had run perfectly and whose\
+          \ push had been acknowledged (ledger\nalert:PVReclaimPolicyAuditStale).\n\nIf PushgatewayRestartRevertedPushes is firing too \u2014 or simply\npush_time_seconds{job=\"<this job>\"} < process_start_time_seconds{job=\"\
+          pushgateway\"} \u2014\nthen the gateway is what went wrong, not the job. Confirm against the job's\nown run record before debugging it. Same caveat applies to\nPushgatewayGroupStale, which keys\
+          \ on the same reverted push_time_seconds.\n"
+        summary: Batch job report_x hasn't pushed metrics in 2h 10m 0s
+- name: image-pull-failure-in-mail-is-not-held-back
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x40 1x150
+  - series: kube_pod_container_status_waiting_reason{namespace="mail",pod="hook-1",container="hook",reason="ImagePullBackOff"}
+    values: 0+0x4 1+0x195
+  - series: kube_pod_owner{namespace="mail",pod="hook-1",owner_name="hook",owner_is_controller="true"}
+    values: 1+0x200
+  - series: kube_pod_status_ready{namespace="mail",pod="hook-1",condition="true"}
+    values: 0+0x200
+  - series: kube_namespace_status_phase{namespace="mail",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-k8s.container-create-wedge
+    alertname: ImagePullFailureNoReadyReplicas
+    exp_alerts:
+    - exp_labels:
+        namespace: mail
+        pod: hook-1
+        container: hook
+        reason: ImagePullBackOff
+        owner_name: hook
+        service: hook
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        description: "Container `hook` of pod `hook-1` has been\nin ImagePullBackOff for over 10 minutes, and its workload\n`mail/hook` has ZERO ready\nreplicas \u2014 so nothing has been serving this workload\
+          \ since it was\n(re)scheduled. This is the failure that stayed invisible for four days\non 2026-10-10..14.\n\nFirst check the pin, not the workload: a `@sha256:` digest on a MOVING\ntag dies silently\
+          \ when the upstream registry GCs the superseded\nmanifest. Docker Hub rebuilt library/python on 2026-10-04 and removed\nthe pinned manifests; every pod pinning them crashlooped with\nMANIFEST_UNKNOWN\
+          \ while the tag itself still resolved (ledger\next:zot-digest-pin-dead-upstream).\n\nConfirm before changing anything:\n  kubectl -n mail describe pod hook-1 | tail -30\n  # then, for the image\
+          \ named in the events, an anonymous HEAD by digest:\n  curl -sI https://registry-1.docker.io/v2/library/<repo>/manifests/<digest>\n\nFix forward by re-pinning to the digest the tag CURRENTLY resolves\
+          \ to,\nor by using the estate's dependency-proxy path\n(gitlab.mdapi.ch:443/mdapi/dependency_proxy/containers/<image>) \u2014\nwhich is what every other postgres/python consumer here uses.\n"
+        summary: 'mail/hook has no ready replica: hook-1 cannot pull its image (ImagePullBackOff)'
+- name: a-failed-mail-batch-job-is-not-held-back
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w9.example",probe="pw9"}
+    values: 1x3 0x40 1x150
+  - series: mail_auth_health_last_run_success{job="mail_auth_health"}
+    values: 1+0x4 0+0x195
+  - series: mail_auth_health_last_run_timestamp_seconds{job="mail_auth_health"}
+    values: 946684800+60x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-batch-jobs.staleness
+    alertname: BatchJobLastRunFailed
+    exp_alerts:
+    - exp_labels:
+        job: mail_auth_health
+        service: mail_auth_health
+        namespace: windmill
+        severity: warning
+        team: mdapi
+        component: Platform
+        statuspage: exclude
+      exp_annotations:
+        description: 'The script''s `*_last_run_success` gauge is 0. Check its logs in Windmill.
+
+
+          Note the gauge only clears on the job''s NEXT run, so for a weekly
+
+          job this stays firing for up to a week. Re-run it by hand to clear
+
+          it rather than waiting.
+
+          '
+        summary: Batch job mail_auth_health reported a failed last run
+- name: nine-failing-probes-hold-nothing-back
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w0.example",probe="pw0"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w1.example",probe="pw1"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w2.example",probe="pw2"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w3.example",probe="pw3"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w4.example",probe="pw4"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w5.example",probe="pw5"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w6.example",probe="pw6"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w7.example",probe="pw7"}
+    values: 1x3 0x40 1x150
+  - series: probe_success{component="Websites",team="mdapi",instance="https://w8.example",probe="pw8"}
+    values: 1x3 0x40 1x150
+  - series: kube_deployment_spec_replicas{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x200
+  - series: kube_deployment_status_replicas_available{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x4 0+0x195
+  - series: kube_deployment_metadata_generation{namespace="nextcloud",deployment="nextcloud-aio-nextcloud"}
+    values: 1+0x200
+  - series: kube_namespace_status_phase{namespace="nextcloud",phase="Active"}
+    values: 1+0x200
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-files.workload
+    alertname: FilesDeploymentUnavailable
+    exp_alerts:
+    - exp_labels: *id001
+      exp_annotations: *id004

@@ -1,0 +1,60 @@
+## Access control for the LDAP service accounts (infra-r1xf.2.1).
+##
+## ou=Services, its three role groups and these ACLs existed ONLY inside the
+## openldap PVC (/data/config, /data/data). A rebuild on a fresh PVC restored
+## the image defaults: the accounts vanished, the ACLs reverted, and every
+## client that binds as svc-* (mail, roundcube, joplin, squid, Nextcloud,
+## Keycloak, LAM, Windmill) stopped working. Same class as infra-az8.50.
+##
+## This ConfigMap carries the NON-SECRET half: the four mdb rules and the
+## config-DB rule. The accounts and their passwords are created by
+## f/heal/ldap_service_accounts from /mdapi/ldap/service-accounts/<uid>, so a
+## fresh PVC still needs that job once — but it no longer needs a human with a
+## copy of an Akeyless note.
+##
+## Apply order matters: the mdb rule {2} names cn=ldap-password-readers. LDAP
+## resolves group membership at ACCESS time, so applying the ACLs before the
+## group exists is accepted; what must not happen is applying them AFTER a
+## client tries to read a hash for the first time.
+##
+## Verified against the live directory 2026-11-29 (values byte-identical to
+## `ldapsearch -o ldif-wrap=no -Y EXTERNAL -b olcDatabase={1}mdb,cn=config olcAccess`).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openldap-svc-acl
+  namespace: openldap
+  labels:
+    app: openldap
+data:
+  svc-acl.ldif: |
+    # ou=Services access control (infra-r1xf.2.1). Applied at container init
+    # after import.ldif, with peercred auth: cn=config accepts ONLY
+    # ldapi:/// EXTERNAL as root, and the container runs as root.
+    #
+    # {0}/{1}  ou=Services is invisible and unreadable to everyone but
+    #          cn=admin and the account itself, so a writer cannot rewrite a
+    #          peer's password.
+    # {2}      userPassword: self may change it, writers may set it, and ONLY
+    #          ldap-password-readers may READ a hash. dovecot's passdb is the
+    #          one consumer (auth_bind=no: it fetches the hash and compares it
+    #          itself). Removing that grant breaks every mail login with
+    #          "No password returned (and no nopassword)".
+    # {3}      the rest of the DIT: writers write, readers read, ordinary
+    #          users read (infra-az8.51, a human decision — do not tighten).
+    dn: olcDatabase={1}mdb,cn=config
+    changetype: modify
+    replace: olcAccess
+    olcAccess: {0}to dn.subtree="ou=Services,dc=mdapi,dc=ch" attrs=userPassword by dn.exact="cn=admin,dc=mdapi,dc=ch" write by self =xw by anonymous auth by * none
+    olcAccess: {1}to dn.subtree="ou=Services,dc=mdapi,dc=ch" by dn.exact="cn=admin,dc=mdapi,dc=ch" write by self read by * none
+    olcAccess: {2}to attrs=userPassword,shadowLastChange by self =xw by dn.exact="cn=admin,dc=mdapi,dc=ch" write by group.exact="cn=ldap-writers,ou=Services,dc=mdapi,dc=ch" write by group.exact="cn=ldap-password-readers,ou=Services,dc=mdapi,dc=ch" read by anonymous auth by * none
+    olcAccess: {3}to * by dn.exact="cn=admin,dc=mdapi,dc=ch" write by group.exact="cn=ldap-writers,ou=Services,dc=mdapi,dc=ch" write by group.exact="cn=ldap-readers,ou=Services,dc=mdapi,dc=ch" read by self read by * read
+
+    # The blank line above separates the two change records. Without it LDIF
+    # reads the next `dn:` as a continuation of this entry and ldapmodify dies
+    # with "wrong attributeType" — the trap that made the first version of this
+    # file fail (measured 2026-11-29).
+    dn: olcDatabase={0}config,cn=config
+    changetype: modify
+    replace: olcAccess
+    olcAccess: {0}to * by dn.exact="gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth" manage by * none

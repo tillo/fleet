@@ -1,0 +1,66 @@
+# ENFORCING ingress fence for Horizon's PKI MongoDB (NO authentication, so this fence is its only access control).
+# Replaces learn.horizon-mongodb-rs (infra-92dar; user baseline 2026-12-03: every database is fenced).
+# Learn window 2026-12-03 -> 12-16 (from 12-07 for the fences fleet !3493 moved), attributed
+# only in node-hours with no replayed rows (~/database-netpol-analysis-20261216.md).
+# Callers seen, each backed by config:
+#   horizon -> 27017; horizon-config-export CronJob, the horizon-check hook Job, the rs-init Job -> 27017;
+#   windmill workers default/heal (horizon_mongo_rs_heal) -> 27017 every hour; o2-dbmetrics-collector -> 27017
+# One-hour bursts from unrelated pods (showcase, harvester-webhook, descheduler, CI runners...)
+# were pod-IP reuse or replayed rows, not callers. Order 500; ends in Log + Deny so a block is
+# answerable in netpol_flows. Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.horizon-mongodb-rs
+  namespace: horizon
+spec:
+  order: 500
+  selector: app == "horizon-mongodb-rs"
+  types:
+    - Ingress
+  ingress:
+    # Horizon itself.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app.kubernetes.io/name == "horizon"
+      destination:
+        ports: [27017]
+    # The nightly config export.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app.kubernetes.io/name == "horizon-config-export"
+      destination:
+        ports: [27017]
+    # The chart's pre-upgrade horizon-check hook Job and the replica-set init Job (job-name label only).
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: job-name == "horizon-check" || job-name starts with "horizon-mongodb-rs-init-"
+      destination:
+        ports: [27017]
+    # Windmill workers (f/heal/horizon_mongo_rs_heal).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "windmill"
+        selector: app == "windmill-workers" && workerGroup in {"default", "heal"}
+      destination:
+        ports: [27017]
+    # OpenObserve dbmetrics collector (otelcol receivers).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "openobserve"
+        selector: app.kubernetes.io/name == "o2-dbmetrics-collector"
+      destination:
+        ports: [27017]
+    # Edge DAST probes every database port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

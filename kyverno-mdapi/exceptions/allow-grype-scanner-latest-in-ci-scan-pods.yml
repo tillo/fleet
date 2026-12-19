@@ -1,0 +1,38 @@
+## GitLab CI `scan` jobs (mdapi/ci-templates scan.yml, .grype-scan) run in
+## zot.mdapi.ch/mdapi/grype-scanner:latest on purpose: the tag moves when Anchore's
+## vulnerability DB does, so every job scans against the current DB and the kubelet
+## re-checks the manifest. A pinned version would scan against a stale DB until
+## someone bumped it. Scoped to GitLab runner job pods in bootstrap whose images are
+## only that scanner and the runner helper: any other :latest image in such a pod is
+## still a finding. Register contract: tests/test_kyverno_exceptions_are_registered.py.
+apiVersion: policies.kyverno.io/v1
+kind: PolicyException
+metadata:
+  name: allow-grype-scanner-latest-in-ci-scan-pods
+  namespace: kyverno
+  annotations:
+    mdapi.ch/exception-owner: Martino Dell'Ambrogio
+    mdapi.ch/exception-reason: >-
+      Every mdapi/* project's CI `scan` job runs grype-scanner:latest because the
+      tag follows Anchore's vulnerability DB; a pinned version would scan against a
+      stale DB. The job pod is created by the GitLab runner in bootstrap.
+    mdapi.ch/exception-bead: infra-yo6x7.5.1
+    mdapi.ch/exception-granted: "2026-12-18"
+    mdapi.ch/exception-expires: "2027-06-16"
+spec:
+  policyRefs:
+    - name: disallow-latest-tag
+      kind: ValidatingPolicy
+  matchConditions:
+    - name: ci-scan-pod-with-only-grype-scanner-latest
+      expression: >-
+        object.metadata.namespace == 'bootstrap' &&
+        has(object.metadata.labels) &&
+        'job.runner.gitlab.com/pod' in object.metadata.labels &&
+        'job.runner.gitlab.com/name' in object.metadata.labels &&
+        object.metadata.labels['job.runner.gitlab.com/name'] == 'scan' &&
+        (object.spec.containers
+          + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+          + (has(object.spec.ephemeralContainers) ? object.spec.ephemeralContainers : [])
+        ).all(c, c.image == 'zot.mdapi.ch/mdapi/grype-scanner:latest' ||
+                 c.image.startsWith('registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:'))

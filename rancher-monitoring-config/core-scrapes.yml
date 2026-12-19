@@ -1,0 +1,288 @@
+## Native VMServiceScrapes for the cluster's core targets (infra-r9mzd.129, 2026-12-07).
+##
+## Until now these six scrapes existed only as the VM operator's CONVERSIONS of
+## rancher-monitoring's ServiceMonitors (convertWithOwnerReferences: false, so a copy
+## outlived its source). That is what let deleted alerts and probes keep firing (the
+## Formbricks probes, 5 days), and it made the owner-reference switch unsafe: removing or
+## renaming one ServiceMonitor would have deleted kubelet/apiserver/KSM/node-exporter
+## scraping with it. The specs below are the live conversions copied verbatim (same
+## selectors, ports, jobLabel and relabelings, so every series keeps its labels); the
+## chart's ServiceMonitors are switched off in rancher-monitoring-helmchartconfig.yml in
+## the same change. The windows-exporter scrape is not carried: no Windows node exists.
+## Test: tests/test_core_scrapes_are_native.py
+##
+## ── Moved from rancher-monitoring-helmchartconfig.yml with the relabelings they explain ──
+## ── apiserver histograms nothing reads (infra-8f4.51, 2026-11-07) ────────
+## The apiserver scrape (job=apiserver, 3 instances, the ONLY job carrying
+## these; no duplicate scrape) put ~240k series into vmsingle through these
+## 8 _bucket metrics alone (TSDB status 2026-11-07, of 1.08M):
+##   apiserver_request_duration_seconds_bucket       54.3k
+##   apiserver_request_body_size_bytes_bucket        40.1k
+##   etcd_request_duration_seconds_bucket            34.5k
+##   apiserver_request_sli_duration_seconds_bucket   30.7k
+##   apiserver_watch_list_duration_seconds_bucket    27.9k
+##   apiserver_response_sizes_bucket                 20.5k
+##   apiserver_watch_cache_read_wait_seconds_bucket  19.3k
+##   apiserver_watch_events_sizes_bucket             12.5k
+## Consumers checked, all ZERO: every live VMRule/PrometheusRule (the
+## kube-apiserver SLO/burnrate recording pyramid is NOT deployed: defaultRules
+## create:false below, and monitoring-rules/35 deliberately skips it), all 75
+## Grafana dashboards in grafana-pg + the 32 dashboard ConfigMaps, Grafana alert
+## rules (0), ~/windmill, ~/fleet, the vmagent→O2 keep-list (only
+## apiserver_admission_webhook_request_total), and vmsingle top_queries (last
+## 20k queries / 7 d). The "Kubernetes / API server" dashboard's SLI panels read
+## the never-deployed recording rules and were already dark; its Work Queue
+## Latency panel reads workqueue_*_bucket, which is KEPT.
+## Only the buckets go: _sum/_count stay, so mean latency/size per verb and
+## resource remains queryable. To restore the SLO pyramid, drop the first rule
+## (and expect +~85k series for request_duration + request_sli).
+## This list REPLACES the chart default (Helm replaces lists): the last rule is
+## the chart's own, copied verbatim from `helm get values rancher-monitoring
+## --all` (108.0.2+up77.9.1-rancher.11); re-check it on a chart bump.
+##
+## The kubelet's eviction signal (infra-8f4.40). The chart's last cadvisor rule,
+## drop [id, pod] =~ '.+;', drops EVERY pod-less cgroup -- including the root
+## cgroup (id="/") whose working set IS the kubelet's memory.available input
+## (capacity - root working set). Keeping the whole root cgroup costs ~12.8k
+## series per node (fs/blkio per device, measured on qua 2026-11-04), so exactly
+## ONE series is kept: container_memory_working_set_bytes{id="/"}. A temp label
+## marks it, the drop spares the marked series, the marker is removed.
+## This list REPLACES the chart default (Helm replaces lists), so the first seven
+## rules are the chart's own, copied verbatim from
+## `helm get values rancher-monitoring --all` (108.0.2+up77.9.1-rancher.11);
+## re-check them on a chart bump. Recording rule:
+## monitoring-rules/81-kubelet-memory-available.yml.
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: core-apiserver
+  namespace: cattle-monitoring-system
+spec:
+  attach_metadata: {}
+  endpoints:
+  - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    metricRelabelConfigs:
+    - action: drop
+      regex: (apiserver_request_duration_seconds|apiserver_request_sli_duration_seconds|apiserver_request_body_size_bytes|apiserver_response_sizes|apiserver_watch_list_duration_seconds|apiserver_watch_cache_read_wait_seconds|apiserver_watch_events_sizes|etcd_request_duration_seconds)_bucket
+      sourceLabels:
+      - __name__
+    - action: drop
+      regex: (etcd_request|apiserver_request_slo|apiserver_request_sli|apiserver_request)_duration_seconds_bucket;(0\.15|0\.2|0\.3|0\.35|0\.4|0\.45|0\.6|0\.7|0\.8|0\.9|1\.25|1\.5|1\.75|2|3|3\.5|4|4\.5|6|7|8|9|15|20|40|45|50)(\.0)?
+      sourceLabels:
+      - __name__
+      - le
+    port: https
+    scheme: https
+    tlsConfig:
+      ca: {}
+      caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      cert: {}
+      serverName: kubernetes
+  jobLabel: component
+  namespaceSelector:
+    matchNames:
+    - default
+  selector:
+    matchLabels:
+      component: apiserver
+      provider: kubernetes
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: core-coredns
+  namespace: cattle-monitoring-system
+spec:
+  attach_metadata: {}
+  endpoints:
+  - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    port: http-metrics
+  jobLabel: jobLabel
+  namespaceSelector:
+    matchNames:
+    - kube-system
+  selector:
+    matchLabels:
+      app: rancher-monitoring-coredns
+      release: rancher-monitoring
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: core-kube-state-metrics
+  namespace: cattle-monitoring-system
+spec:
+  attach_metadata: {}
+  endpoints:
+  - honorLabels: true
+    port: http
+  jobLabel: app.kubernetes.io/name
+  namespaceSelector: {}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: rancher-monitoring
+      app.kubernetes.io/name: kube-state-metrics
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: core-kubelet
+  namespace: cattle-monitoring-system
+spec:
+  attach_metadata:
+    node: false
+  endpoints:
+  - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    honorLabels: true
+    honorTimestamps: true
+    metricRelabelConfigs:
+    - action: drop
+      regex: (csi_operations|storage_operation_duration)_seconds_bucket;(0.25|2.5|15|25|120|600)(\.0)?
+      sourceLabels:
+      - __name__
+      - le
+    port: https-metrics
+    relabelConfigs:
+    - action: replace
+      sourceLabels:
+      - __metrics_path__
+      targetLabel: metrics_path
+    scheme: https
+    tlsConfig:
+      ca: {}
+      caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      cert: {}
+      insecureSkipVerify: true
+  - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    honorLabels: true
+    honorTimestamps: true
+    interval: 10s
+    metricRelabelConfigs:
+    - action: drop
+      regex: container_cpu_(cfs_throttled_seconds_total|load_average_10s|system_seconds_total|user_seconds_total)
+      sourceLabels:
+      - __name__
+    - action: drop
+      regex: container_fs_(io_current|io_time_seconds_total|io_time_weighted_seconds_total|reads_merged_total|sector_reads_total|sector_writes_total|writes_merged_total)
+      sourceLabels:
+      - __name__
+    - action: drop
+      regex: container_memory_(mapped_file|swap)
+      sourceLabels:
+      - __name__
+    - action: drop
+      regex: container_(file_descriptors|tasks_state|threads_max)
+      sourceLabels:
+      - __name__
+    - action: drop
+      regex: container_memory_failures_total;hierarchy
+      sourceLabels:
+      - __name__
+      - scope
+    - action: drop
+      regex: container_network_.*;(cali|cilium|cni|lxc|nodelocaldns|tunl).*
+      sourceLabels:
+      - __name__
+      - interface
+    - action: drop
+      regex: container_spec.*
+      sourceLabels:
+      - __name__
+    - action: replace
+      regex: container_memory_working_set_bytes;/
+      replacement: keep
+      sourceLabels:
+      - __name__
+      - id
+      targetLabel: __tmp_kubelet_root
+    - action: drop
+      regex: .+;;
+      sourceLabels:
+      - id
+      - pod
+      - __tmp_kubelet_root
+    - action: labeldrop
+      regex: __tmp_kubelet_root
+    path: /metrics/cadvisor
+    port: https-metrics
+    relabelConfigs:
+    - action: replace
+      sourceLabels:
+      - __metrics_path__
+      targetLabel: metrics_path
+    scheme: https
+    tlsConfig:
+      ca: {}
+      caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      cert: {}
+      insecureSkipVerify: true
+  - bearerTokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token
+    honorLabels: true
+    honorTimestamps: true
+    path: /metrics/probes
+    port: https-metrics
+    relabelConfigs:
+    - action: replace
+      sourceLabels:
+      - __metrics_path__
+      targetLabel: metrics_path
+    scheme: https
+    tlsConfig:
+      ca: {}
+      caFile: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+      cert: {}
+      insecureSkipVerify: true
+  jobLabel: k8s-app
+  namespaceSelector:
+    matchNames:
+    - kube-system
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kubelet
+      k8s-app: kubelet
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: core-operator
+  namespace: cattle-monitoring-system
+spec:
+  attach_metadata: {}
+  endpoints:
+  - honorLabels: true
+    port: https
+    scheme: https
+    tlsConfig:
+      ca:
+        secret:
+          key: ca
+          name: rancher-monitoring-admission
+          optional: false
+      cert: {}
+      serverName: rancher-monitoring-operator
+  namespaceSelector:
+    matchNames:
+    - cattle-monitoring-system
+  selector:
+    matchLabels:
+      app: rancher-monitoring-operator
+      release: rancher-monitoring
+---
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMServiceScrape
+metadata:
+  name: core-prometheus-node-exporter
+  namespace: cattle-monitoring-system
+spec:
+  attach_metadata:
+    node: false
+  endpoints:
+  - port: http-metrics
+    scheme: http
+  jobLabel: jobLabel
+  namespaceSelector: {}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: rancher-monitoring
+      app.kubernetes.io/name: prometheus-node-exporter

@@ -1,0 +1,83 @@
+# Keep the .191 ingress VIP on rke2-ingress-nginx: no Service named kube-system/rke2-traefik
+# (infra-cfpax).
+#
+# ROOT CAUSE (Harvester v1.9.1 source, pkg/controller/master/rancher/register.go +
+# daemonset.go): registerExposeService() treats the EXISTENCE of Service
+# kube-system/rke2-traefik as "Harvester's ingress is traefik now". It then DELETES
+# kube-system/ingress-expose (cleanupIngressExpose) and patches rke2-traefik to
+# type LoadBalancer + kube-vip.io/loadbalancerIPs=192.168.1.191 (from configmap
+# harvester-system/vip), then restarts kube-vip. It runs at every Harvester pod start
+# (Register) and on every rke2-traefik DaemonSet change, so every node reboot re-took .191:
+# 11-27 x2, 11-28, 11-29 x2 (managedFields: manager "harvester" wrote the annotation at
+# 2026-11-29T13:59:06Z; ingress-expose re-created by fleetagent at 16:15Z).
+# `service.type: ClusterIP` in the chart config does not help: Harvester overwrites the type.
+#
+# FIX: the chart renders no Service at all (traefik chart 40.x templates/service.yaml:
+# `if ne $service.enabled false`). With the Service gone, doesTraefikExist() is false and
+# Harvester takes its nginx path: it only CREATES ingress-expose if it is missing (Fleet's
+# own object, same name) and never touches the VIP. Nothing uses the Service: it is
+# ClusterIP, the four rke2-ingress-nginx-migration ingresses are reached only while traefik
+# holds .191, and the netpols select traefik PODS by label. The Harvester DaemonSet handler
+# then logs "error fetching traefik service" on traefik DS events and retries: noise, not harm.
+#
+# WHY A CLOUDINIT: the HelmChartConfig is an RKE2 addon applied by the deploy controller
+# from /var/lib/rancher/rke2/server/manifests/rke2-traefik-config.yaml on each server; a
+# hand edit of the object is reverted when rke2-server re-reads the file. Writing the file
+# at initramfs (before rke2-server) makes git the source on every boot. The values below
+# are the live 2026-11-30 valuesContent plus `service.enabled: false`; `type: ClusterIP`
+# stays so a Harvester upgrade that drops `enabled` still does not get a LoadBalancer from
+# the chart.
+#
+# ROLLOUT: the CR writes /oem/99_mdapi_traefik_service_off.yaml now; the manifest is
+# rewritten at each server's next boot. The live object was patched to the same values
+# on 2026-11-30, so the cluster is already in this state.
+# VERIFY:
+#   kubectl get cloudinit mdapi-traefik-service-off -o jsonpath='{.status.rollouts}'   # Present x3
+#   kubectl -n kube-system get svc rke2-traefik                 # NotFound
+#   alert IngressVipTraefikServicePresent stays inactive (monitoring-rules/batch-jobs/14-*)
+# ⚠️ A Harvester upgrade from 1.8.x applies its own default traefik config with
+#   service.type LoadBalancer (package/upgrade/upgrade_manifests.sh); from 1.9.x it skips it.
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-traefik-service-off
+spec:
+  matchSelector:
+    node-role.kubernetes.io/control-plane: "true"
+  filename: 99_mdapi_traefik_service_off.yaml
+  contents: |
+    # Managed by CloudInit mdapi-traefik-service-off (fleet harvester-node-config/traefik-service-off.yml).
+    # harvester-node-manager reverts local edits: change it in git.
+    name: "mdapi rke2-traefik without a Service (fleet harvester-node-config, infra-cfpax)"
+    stages:
+      initramfs:
+        - name: "rke2 addon manifest rke2-traefik-config.yaml"
+          files:
+            - path: /var/lib/rancher/rke2/server/manifests/rke2-traefik-config.yaml
+              permissions: 384
+              owner: 0
+              group: 0
+              content: |
+                # Written at every boot from /oem/99_mdapi_traefik_service_off.yaml
+                # (CloudInit mdapi-traefik-service-off, fleet harvester-node-config).
+                # Local edits are lost at the next boot.
+                apiVersion: helm.cattle.io/v1
+                kind: HelmChartConfig
+                metadata:
+                  name: rke2-traefik
+                  namespace: kube-system
+                spec:
+                  valuesContent: |-
+                    service:
+                      enabled: false
+                      type: ClusterIP
+                    ports:
+                      web:
+                        hostPort: 8000
+                      websecure:
+                        hostPort: 8443
+                    providers:
+                      kubernetesIngressNginx:
+                        enabled: true
+                        ingressClass: "rke2-ingress-nginx-migration"
+                        controllerClass: "rke2.cattle.io/ingress-nginx-migration"

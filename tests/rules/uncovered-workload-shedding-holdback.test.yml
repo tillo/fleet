@@ -1,0 +1,233 @@
+# Designed shedding is not an outage (o2 infra-pkafi, user decision 2026-12-08).
+# When a node is lost, higher-priority pods fail over onto the survivors and preempt
+# mdapi-low ones (tv/tdarr-node-quarto on 12-04 and 12-08: "Preempted", then
+# "Insufficient memory", Pending for hours). The coverage backstops hold such
+# workloads while any node is NotReady or cordoned and for 3 h after
+# (estate:node_loss:holdback); one still down after that fires as before, and
+# workloads at any other priority are never held.
+rule_files:
+- monitoring-rules/100-node-maintenance.yml
+- monitoring-rules/40-alert-coverage.yml
+evaluation_interval: 1m
+tests:
+- name: mdapi-low-deployment-shed-during-node-loss-is-quiet
+  interval: 1m
+  input_series:
+  - series: kube_node_status_condition{node="qua",condition="Ready",status="true"}
+    values: 1x30 0x10 1x290
+  - series: kube_deployment_spec_replicas{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x330
+  - series: kube_deployment_status_replicas_available{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x32 0x178 1x120
+  - series: alert_coverage_uncovered{kind="Deployment",namespace="tv",workload="tdarr-node-quarto"}
+    values: 1x330
+  - series: kube_pod_info{namespace="tv",pod="tdarr-node-quarto-5d9f7b-abcde",priority_class="mdapi-low",created_by_kind="ReplicaSet",created_by_name="tdarr-node-quarto-5d9f7b"}
+    values: 1x330
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredWorkloadUnavailable
+    exp_alerts: []
+  - eval_time: 150m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredWorkloadUnavailable
+    exp_alerts: []
+  - eval_time: 215m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredWorkloadUnavailable
+    exp_alerts: []
+- name: mdapi-low-deployment-still-down-after-the-hold-fires
+  interval: 1m
+  input_series:
+  - series: kube_node_status_condition{node="qua",condition="Ready",status="true"}
+    values: 1x30 0x10 1x290
+  - series: kube_deployment_spec_replicas{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x330
+  - series: kube_deployment_status_replicas_available{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x32 0x298
+  - series: alert_coverage_uncovered{kind="Deployment",namespace="tv",workload="tdarr-node-quarto"}
+    values: 1x330
+  - series: kube_pod_info{namespace="tv",pod="tdarr-node-quarto-5d9f7b-abcde",priority_class="mdapi-low",created_by_kind="ReplicaSet",created_by_name="tdarr-node-quarto-5d9f7b"}
+    values: 1x330
+  alert_rule_test:
+  - eval_time: 235m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredWorkloadUnavailable
+    exp_alerts: []
+  - eval_time: 245m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredWorkloadUnavailable
+    exp_alerts:
+    - exp_labels:
+        namespace: tv
+        deployment: tdarr-node-quarto
+        service: alert-coverage
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: tv/tdarr-node-quarto is unavailable and no other alert covers it
+        description: 'This Deployment has been below its replica count for 20 minutes and the
+
+          coverage probe reports that no availability rule selects it — so without
+
+          this backstop, nothing would have said anything.
+
+
+          Two things to do, in this order. Deal with the outage; then decide whether
+
+          this workload deserves a real rule of its own. If it does, add it and this
+
+          alert stops matching it automatically. If it does not, that is a legitimate
+
+          answer too — the point is that the decision gets made once, deliberately,
+
+          instead of by omission.
+
+
+          Current uncovered population: alert_coverage_uncovered_total by tier.
+
+          '
+- name: mdapi-low-deployment-down-with-every-node-up-fires
+  interval: 1m
+  input_series:
+  - series: kube_node_status_condition{node="qua",condition="Ready",status="true"}
+    values: 1x330
+  - series: kube_deployment_spec_replicas{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x330
+  - series: kube_deployment_status_replicas_available{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x32 0x298
+  - series: alert_coverage_uncovered{kind="Deployment",namespace="tv",workload="tdarr-node-quarto"}
+    values: 1x330
+  - series: kube_pod_info{namespace="tv",pod="tdarr-node-quarto-5d9f7b-abcde",priority_class="mdapi-low",created_by_kind="ReplicaSet",created_by_name="tdarr-node-quarto-5d9f7b"}
+    values: 1x330
+  alert_rule_test:
+  - eval_time: 55m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredWorkloadUnavailable
+    exp_alerts:
+    - exp_labels:
+        namespace: tv
+        deployment: tdarr-node-quarto
+        service: alert-coverage
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: tv/tdarr-node-quarto is unavailable and no other alert covers it
+        description: 'This Deployment has been below its replica count for 20 minutes and the
+
+          coverage probe reports that no availability rule selects it — so without
+
+          this backstop, nothing would have said anything.
+
+
+          Two things to do, in this order. Deal with the outage; then decide whether
+
+          this workload deserves a real rule of its own. If it does, add it and this
+
+          alert stops matching it automatically. If it does not, that is a legitimate
+
+          answer too — the point is that the decision gets made once, deliberately,
+
+          instead of by omission.
+
+
+          Current uncovered population: alert_coverage_uncovered_total by tier.
+
+          '
+- name: normal-priority-deployment-during-node-loss-still-fires
+  interval: 1m
+  input_series:
+  - series: kube_node_status_condition{node="qua",condition="Ready",status="true"}
+    values: 1x30 0x10 1x290
+  - series: kube_deployment_spec_replicas{namespace="portal",deployment="portal"}
+    values: 1x330
+  - series: kube_deployment_status_replicas_available{namespace="portal",deployment="portal"}
+    values: 1x32 0x298
+  - series: alert_coverage_uncovered{kind="Deployment",namespace="portal",workload="portal"}
+    values: 1x330
+  - series: kube_pod_info{namespace="portal",pod="portal-5d9f7b-abcde",priority_class="",created_by_kind="ReplicaSet",created_by_name="portal-5d9f7b"}
+    values: 1x330
+  alert_rule_test:
+  - eval_time: 55m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredWorkloadUnavailable
+    exp_alerts:
+    - exp_labels:
+        namespace: portal
+        deployment: portal
+        service: alert-coverage
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: portal/portal is unavailable and no other alert covers it
+        description: 'This Deployment has been below its replica count for 20 minutes and the
+
+          coverage probe reports that no availability rule selects it — so without
+
+          this backstop, nothing would have said anything.
+
+
+          Two things to do, in this order. Deal with the outage; then decide whether
+
+          this workload deserves a real rule of its own. If it does, add it and this
+
+          alert stops matching it automatically. If it does not, that is a legitimate
+
+          answer too — the point is that the decision gets made once, deliberately,
+
+          instead of by omission.
+
+
+          Current uncovered population: alert_coverage_uncovered_total by tier.
+
+          '
+- name: mdapi-low-statefulset-shed-during-node-loss-is-quiet
+  interval: 1m
+  input_series:
+  - series: kube_node_status_condition{node="qua",condition="Ready",status="true"}
+    values: 1x30 0x10 1x290
+  - series: kube_statefulset_replicas{namespace="demo",statefulset="lowdb"}
+    values: 1x330
+  - series: kube_statefulset_status_replicas_ready{namespace="demo",statefulset="lowdb"}
+    values: 1x32 0x178 1x120
+  - series: alert_coverage_uncovered{kind="StatefulSet",namespace="demo",workload="lowdb"}
+    values: 1x330
+  - series: kube_pod_info{namespace="demo",pod="lowdb-0",priority_class="mdapi-low",created_by_kind="StatefulSet",created_by_name="lowdb"}
+    values: 1x330
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredStatefulSetUnavailable
+    exp_alerts: []
+  - eval_time: 150m
+    groupname: app-monitoring.coverage
+    alertname: UncoveredStatefulSetUnavailable
+    exp_alerts: []
+- name: node-loss-holdback-record-window
+  interval: 1m
+  input_series:
+  - series: kube_node_status_condition{node="qua",condition="Ready",status="true"}
+    values: 1x30 0x10 1x290
+  - series: kube_node_spec_unschedulable{node="qua"}
+    values: '0x120'
+  metricsql_expr_test:
+  - expr: estate:node_loss:holdback
+    eval_time: 20m
+  - expr: estate:node_loss:holdback
+    eval_time: 35m
+    exp_samples:
+    - labels: estate:node_loss:holdback
+      value: 1
+  - expr: estate:node_loss:holdback
+    eval_time: 215m
+    exp_samples:
+    - labels: estate:node_loss:holdback
+      value: 1
+  - expr: estate:node_loss:holdback
+    eval_time: 225m

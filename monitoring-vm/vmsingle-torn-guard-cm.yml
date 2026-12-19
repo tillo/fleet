@@ -1,0 +1,165 @@
+## vmsingle torn-part guard (infra-ufnp6.5). Run by the VMSingle initContainer in
+## vmsingle.yml before vmsingle opens its data. Tests: tests/test_vmsingle_torn_part_guard.py.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: vmsingle-torn-guard
+  namespace: monitoring
+data:
+  guard.py: |
+    """vmsingle torn-part guard: runs as an initContainer before vmsingle opens its data.
+
+    After an unclean stop (node reset, Longhorn detach) VictoriaMetrics can find
+      * a torn `data/small/<month>/parts.json` (truncated JSON): vmsingle panics on start;
+      * LISTED parts whose metadata.json counts rows but whose timestamps.bin/values.bin
+        are empty: vmsingle panics when a query or merge reads them.
+    Both were repaired by hand on 2026-10-03 and 2026-12-08 (infra-ufnp6.5). This does
+    the same repair before every start, and moves nothing it cannot prove unreadable:
+      * a parts.json that does not parse is moved aside; vmsingle then rebuilds the part
+        list from the directories on disk (what the manual fix relied on);
+      * a listed part with rows but an empty timestamps.bin or values.bin is moved out
+        and dropped from its month's list (a `.before` copy of the list is kept);
+      * a listed name with no directory is dropped from the list.
+    Everything goes to <root>/quarantine-<stamp>-auto/. Unlisted directories are left
+    alone. It never fails the pod: any error is logged and vmsingle starts as before.
+    """
+    import fcntl
+    import json
+    import os
+    import sys
+    import time
+
+    KINDS = (("small", "Small"), ("big", "Big"))
+
+
+    def torn(part):
+        """True when metadata.json counts rows but a data file is empty."""
+        try:
+            with open(os.path.join(part, "metadata.json")) as fh:
+                rows = json.load(fh).get("RowsCount", 0)
+        except (OSError, ValueError, AttributeError):
+            return False
+        sizes = [os.path.getsize(os.path.join(part, f))
+                 for f in ("timestamps.bin", "values.bin") if os.path.exists(os.path.join(part, f))]
+        return rows > 0 and bool(sizes) and min(sizes) == 0
+
+
+    def read_list(path):
+        """The month's part list, or None when it is missing or does not parse."""
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not all(isinstance(data.get(k, []), list) for _, k in KINDS):
+            return None
+        return data
+
+
+    def candidates(mdir, names):
+        """Names to check: the listed ones, or every directory when there is no list."""
+        if names is not None:
+            return names
+        return sorted(os.listdir(mdir)) if os.path.isdir(mdir) else []
+
+
+    def plan_month(root, month, listed):
+        """(torn part paths, (kind, name) pairs to drop from the list) for one month."""
+        moves, drop = [], set()
+        for sub, key in KINDS:
+            names = None if listed is None else listed.get(key, [])
+            mdir = os.path.join(root, "data", sub, month)
+            for name in candidates(mdir, names):
+                part = os.path.join(mdir, name)
+                if not os.path.isdir(part):
+                    if names is not None:
+                        drop.add((key, name))
+                elif torn(part):
+                    moves.append(part)
+                    drop.add((key, name))
+        return moves, drop
+
+
+    def write_atomic(path, data):
+        with open(path + ".tmp", "w") as fh:
+            json.dump(data, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.rename(path + ".tmp", path)
+
+
+    class Quarantine:
+        def __init__(self, root, stamp):
+            self.dir = os.path.join(root, f"quarantine-{stamp}-auto")
+
+        def move(self, src, name):
+            os.makedirs(self.dir, exist_ok=True)
+            os.rename(src, os.path.join(self.dir, name))
+
+
+    def rewrite_list(pj, month, listed, drop, q):
+        """Keep a .before copy in quarantine, then drop the names atomically."""
+        os.makedirs(q.dir, exist_ok=True)
+        with open(os.path.join(q.dir, f"parts.json.small-{month}.before"), "w") as fh:
+            json.dump(listed, fh)
+        write_atomic(pj, {k: [n for n in v if (k, n) not in drop] if isinstance(v, list) else v
+                          for k, v in listed.items()})
+
+
+    def repair_month(root, month, q, stats):
+        pj = os.path.join(root, "data", "small", month, "parts.json")
+        listed = read_list(pj)
+        if listed is None and os.path.exists(pj):
+            q.move(pj, f"parts.json.small-{month}.torn")
+            stats["lists_torn"] += 1
+        moves, drop = plan_month(root, month, listed)
+        if listed is not None and drop:
+            rewrite_list(pj, month, listed, drop, q)
+            stats["names_dropped"] += len(drop)
+        for part in moves:
+            q.move(part, "-".join(part.split(os.sep)[-3:]))
+        stats["parts_quarantined"] += len(moves)
+
+
+    def months(root):
+        seen = set()
+        for sub, _ in KINDS:
+            d = os.path.join(root, "data", sub)
+            if os.path.isdir(d):
+                seen.update(m for m in os.listdir(d) if os.path.isdir(os.path.join(d, m)))
+        return sorted(seen)
+
+
+    def guard(root, stamp):
+        stats = {"months": 0, "lists_torn": 0, "names_dropped": 0, "parts_quarantined": 0}
+        q = Quarantine(root, stamp)
+        for month in months(root):
+            stats["months"] += 1
+            repair_month(root, month, q, stats)
+        os.sync()
+        return stats
+
+
+    def run(root):
+        """Hold vmsingle's flock.lock for the whole repair; skip if someone else holds it."""
+        with open(os.path.join(root, "flock.lock"), "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                return f"skipped, flock.lock is held ({exc})"
+            stats = guard(root, time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()))
+        changed = any(stats[k] for k in ("lists_torn", "parts_quarantined", "names_dropped"))
+        return ("REPAIRED " if changed else "clean ") + " ".join(f"{k}={v}" for k, v in stats.items())
+
+
+    def main(argv):
+        root = argv[1] if len(argv) > 1 else "/victoria-metrics-data"
+        try:
+            print("vm-torn-guard: " + run(root))
+        except Exception as exc:  # never block vmsingle from starting
+            print(f"vm-torn-guard: ERROR {type(exc).__name__}: {exc}; starting vmsingle unchanged")
+        return 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main(sys.argv))

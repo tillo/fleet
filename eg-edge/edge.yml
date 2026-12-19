@@ -1,0 +1,176 @@
+## GatewayClass for the production edge. A second class bound to the same
+## controller is allowed (Gateway API keys on the controllerName); it keeps the
+## production Gateway's lifecycle out of the eg-poc bundle that .10 retires.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: edge
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+## How Envoy Gateway shapes the production Envoy Deployment.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: edge-proxy
+  namespace: eg-edge
+spec:
+  ## Every Envoy worker thread instantiates its own wasm VM, each holding the
+  ## whole compiled CRS. Two keep the WAF's memory bounded and measurable
+  ## (the PoC's measurement, eg-poc/gateway.yml).
+  concurrency: 2
+  ## buffer (body cap, 413) -> wasm (WAF) -> ext_authz (oauth2-proxy): the same
+  ## order the PoC proved, so a host behaves the same after it moves.
+  filterOrder:
+    - name: envoy.filters.http.wasm
+      before: envoy.filters.http.ext_authz
+    - name: envoy.filters.http.buffer
+      before: envoy.filters.http.wasm
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        ## Its own MetalLB address, never .191 (user decision 2026-12-14,
+        ## infra-qwet.12): Harvester's registerExposeService and
+        ## f/heal/ingress_vip_guard keep .191 on ingress-expose, so the
+        ## cutover flips the bpi-r4 80/443 DNATs to this VIP instead, and
+        ## flipping them back is the global rollback. .68: in no Service, file
+        ## or doc and no ARP answer on bpi-r4 (2026-12-14), next to the PoC's .67.
+        ## ⛔ loadBalancerClass is immutable once set: MetalLB is opt-in here
+        ## (controller --lb-class=metallb).
+        type: LoadBalancer
+        loadBalancerClass: metallb
+        annotations:
+          metallb.io/loadBalancerIPs: 192.168.1.68
+        ## Local keeps the client source address, which the WAF logs and the
+        ## whitelist Ingresses depend on. It is also why the Envoy pods must be
+        ## spread: with ETP Local, a lost pod takes its node's share with it.
+        externalTrafficPolicy: Local
+      envoyDeployment:
+        replicas: 2
+        ## A rollout must never take the last serving Envoy down.
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+        pod:
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      gateway.envoyproxy.io/owning-gateway-name: edge
+                      gateway.envoyproxy.io/owning-gateway-namespace: eg-edge
+        container:
+          resources:
+            requests:
+              cpu: 200m
+              ## Sized for the wasm CRS: the PoC holds the whole compiled rule
+              ## set per worker thread.
+              memory: 512Mi
+            limits:
+              memory: 1Gi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: eg-edge
+spec:
+  gatewayClassName: edge
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: edge-proxy
+  ## ⛔ Fail closed: only namespaces labelled edge.mdapi.ch/listeners="true"
+  ## may attach a ListenerSet. The waves add the label per namespace as they
+  ## migrate, and a tenant namespace never gets it implicitly.
+  allowedListeners:
+    namespaces:
+      from: Selector
+      selector:
+        matchLabels:
+          edge.mdapi.ch/listeners: "true"
+  listeners:
+    ## No hostname: any SNI this Gateway terminates is matched here. Hosts are
+    ## added as HTTPRoutes (per host) once their wave runs; until then the
+    ## listener serves nothing.
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              edge.mdapi.ch/listeners: "true"
+    ## TLS passthrough for every host that has NOT migrated: the SNI splitter
+    ## from the cutover design. The TLSRoute list is generated from the Ingress
+    ## hosts at cutover, so this listener stays empty until then.
+    - name: passthru
+      protocol: TLS
+      port: 443
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        kinds:
+          - kind: TLSRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              edge.mdapi.ch/listeners: "true"
+---
+## One eviction at a time still leaves an Envoy on the node that keeps serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: edge-proxy
+  namespace: eg-edge
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      gateway.envoyproxy.io/owning-gateway-name: edge
+      gateway.envoyproxy.io/owning-gateway-namespace: eg-edge
+---
+## The PoC's body-buffer findings, carried over unchanged: Envoy Gateway's
+## 32 KiB listener and upstream defaults turn every body over ~64 KiB behind
+## the WAF into a 413 before any rule runs (measured 2026-11-25).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: edge-buffers
+  namespace: eg-edge
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: edge
+  connection:
+    bufferLimit: 1Mi
+  http2:
+    initialStreamWindowSize: 1Mi
+    initialConnectionWindowSize: 2Mi
+  ## ⛔ Envoy Gateway's default is UnescapeAndRedirect: a %2F in the path gets a
+  ## 307 instead of the app. GitLab's API names projects group%2Fproject, so
+  ## every such call would break after the move (WAF shadow, 2026-12-14: 88/88
+  ## gitlab 307s carried %2F). nginx passes the path unchanged; so must the edge.
+  path:
+    escapedSlashesAction: KeepUnchanged
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: edge-buffers
+  namespace: eg-edge
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: edge
+  connection:
+    bufferLimit: 1Mi

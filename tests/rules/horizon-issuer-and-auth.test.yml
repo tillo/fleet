@@ -1,0 +1,98 @@
+# HorizonIssuerNotReady / HorizonApiAuthFailing / HorizonIssuerProbeBlind
+# (infra-b2bz6.2). On 2026-12-06 Horizon's database was wiped and re-bootstrapped with
+# a new administrator: both cert-manager Horizon ClusterIssuers sat at Ready=False and
+# the probe's key got 401 for 20.5 h, and nothing paged. f/probe/horizon_license_usage
+# now publishes the three gauges these rules read, including on the run that fails.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1m
+tests:
+- name: an-issuer-not-ready-for-15m-fires
+  interval: 1m
+  input_series:
+  - series: 'horizon_issuer_ready{job="horizon_license_usage",issuer="horizon-private"}'
+    values: '0x30'
+  alert_rule_test:
+  - groupname: app-batch-jobs.horizon-issuers
+    eval_time: 16m
+    alertname: HorizonIssuerNotReady
+    exp_alerts:
+    - exp_labels: {issuer: horizon-private, job: horizon_license_usage, service: horizon,
+                   namespace: horizon, severity: critical, component: Platform,
+                   statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "Horizon ClusterIssuer horizon-private is not Ready: cert-manager cannot issue from it"
+        description: |
+          cert-manager's Horizon issuer horizon-private reports Ready=False, so every
+          Certificate it backs can neither be issued nor renewed. Read the reason with
+          `kubectl get clusterissuers.horizon.evertrust.io horizon-private -o yaml`. A 401
+          in the message means Horizon no longer knows the issuer's credentials: check
+          HorizonApiAuthFailing and whether Horizon's database was reset (infra-b2bz6).
+- name: a-short-blip-stays-silent
+  interval: 1m
+  input_series:
+  - series: 'horizon_issuer_ready{job="horizon_license_usage",issuer="horizon-private"}'
+    values: '1 0x5 1x20'
+  alert_rule_test:
+  - groupname: app-batch-jobs.horizon-issuers
+    eval_time: 10m
+    alertname: HorizonIssuerNotReady
+    exp_alerts: []
+- name: a-ready-issuer-is-silent
+  interval: 1m
+  input_series:
+  - series: 'horizon_issuer_ready{job="horizon_license_usage",issuer="horizon-private"}'
+    values: '1x30'
+  alert_rule_test:
+  - groupname: app-batch-jobs.horizon-issuers
+    eval_time: 20m
+    alertname: HorizonIssuerNotReady
+    exp_alerts: []
+- name: the-probe-key-refused-fires-at-once
+  interval: 1m
+  input_series:
+  - series: 'horizon_api_auth_ok{job="horizon_license_usage"}'
+    values: '0x10'
+  alert_rule_test:
+  - groupname: app-batch-jobs.horizon-issuers
+    eval_time: 1m
+    alertname: HorizonApiAuthFailing
+    exp_alerts:
+    - exp_labels: {job: horizon_license_usage, service: horizon, namespace: horizon,
+                   severity: critical, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "Horizon refuses the administrator API key: its database may have been reset"
+        description: |
+          f/probe/horizon_license_usage got 401/403 from Horizon with the administrator
+          key in evertrust-mcp/horizon-mcp-secrets. On 2026-12-06 exactly this meant the
+          PKI database had been wiped and Horizon had bootstrapped a fresh administrator
+          (infra-b2bz6). Check horizon-0's log for "bootstrap account successfully
+          created" and the horizon-mongodb PVC's creation time before anything else.
+- name: an-unreadable-issuer-list-is-blind-after-2h
+  interval: 1m
+  input_series:
+  - series: 'horizon_issuer_read_ok{job="horizon_license_usage"}'
+    values: '0x150'
+  alert_rule_test:
+  - groupname: app-batch-jobs.horizon-issuers
+    eval_time: 130m
+    alertname: HorizonIssuerProbeBlind
+    exp_alerts:
+    - exp_labels: {job: horizon_license_usage, service: horizon, namespace: horizon,
+                   severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "horizon_license_usage cannot list the Horizon ClusterIssuers: HorizonIssuerNotReady is blind"
+        description: |
+          The probe could not read clusterissuers.horizon.evertrust.io (RBAC or API
+          error), so it publishes no horizon_issuer_ready series and a broken issuer
+          would not page. Read the probe's Windmill log for the error.
+- name: an-unreadable-list-for-under-2h-is-silent
+  interval: 1m
+  input_series:
+  - series: 'horizon_issuer_read_ok{job="horizon_license_usage"}'
+    values: '0x100'
+  alert_rule_test:
+  - groupname: app-batch-jobs.horizon-issuers
+    eval_time: 100m
+    alertname: HorizonIssuerProbeBlind
+    exp_alerts: []

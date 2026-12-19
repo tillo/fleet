@@ -1,0 +1,50 @@
+# The GPS host must not take its own clock from the chrony it hosts (infra-ufnp6).
+#
+# Every node gets `NTP=192.168.1.58` from Harvester's /oem/99_settings.yaml. 192.168.1.58 is the
+# ntppool chrony, pinned to qui (the GPS is on qui's USB) and run with control of the system clock
+# disabled (-x): it serves qui's own system clock plus its estimate of that clock's error. When qui
+# also syncs from it, the loop closes. On 2026-12-08 the receiver cold-started with whole-second
+# errors after qui's boots; timesyncd stepped qui's clock to what chrony served ("Time jumped
+# backwards" 11:50:00Z), chrony saw its own clock jump ("Forward/Backward time jump detected"
+# 11:55:39/11:59:41Z), lost agreement among its sources, swung by up to -15 s, and every node
+# followed: ceph MON_CLOCK_SKEW after each qui boot (12-01 06:44, 12-08 02:04-04:50, 10:36-10:56,
+# 11:42-13:22). Until that day qui could not reach the LoadBalancer IP it announces, which broke the
+# loop by accident (harvester-node-rescue: "NTP VIP unreachable from the node that announces it").
+#
+# So qui takes its time straight from public servers (the same ones chrony uses, by IP so a cold
+# boot does not depend on cluster DNS). A drop-in in timesyncd.conf.d that first resets the lists
+# (empty NTP= / FallbackNTP=) replaces the main file's servers, so 99_settings.yaml stays
+# Harvester's. The selector must follow ntppool/chrony-deploy.yml's nodeSelector:
+# tests/test_gps_host_not_synced_from_own_chrony.py.
+#
+# Applied at each boot; set live once with the same file + `systemctl restart systemd-timesyncd`.
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-gps-host-timesyncd
+spec:
+  matchSelector:
+    kubernetes.io/hostname: qui
+  # Keep the .yaml: the node-manager webhook appends it to a bare name, and Fleet would then see
+  # the object as permanently Modified.
+  filename: 95c_gps_host_timesyncd.yaml
+  contents: |
+    # Managed by CloudInit mdapi-gps-host-timesyncd (fleet harvester-node-config/gps-host-timesyncd.yml).
+    # harvester-node-manager reverts local edits: change it in git.
+    name: "GPS host (qui) takes its time from public NTP servers, not from the chrony on 192.168.1.58 that rides on qui's own clock (infra-ufnp6)."
+    stages:
+      boot:
+        - name: "timesyncd drop-in: public servers on the GPS host"
+          files:
+            - path: /etc/systemd/timesyncd.conf.d/50-gps-host-not-own-chrony.conf
+              permissions: 0644
+              content: |
+                [Time]
+                # An empty assignment resets the list from timesyncd.conf: assignments are additive,
+                # and without it 192.168.1.58 stays first (seen live on qui 2026-12-08).
+                NTP=
+                NTP=192.33.96.101 193.5.68.2 194.242.34.149 193.134.29.11
+                FallbackNTP=
+                FallbackNTP=192.33.96.102 84.16.73.33 81.94.123.16
+          commands:
+            - systemctl try-restart systemd-timesyncd || true
