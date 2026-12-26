@@ -1,0 +1,111 @@
+## NixOS lab VM: a machine to learn NixOS on. Its whole configuration is the
+## flake in mdapi/nixos-lab; this manifest only gives it a disk, a NIC on the
+## LAN and a cloud-init user. Change it from inside with
+##   sudo nixos-rebuild switch --flake git+https://gitlab.mdapi.ch/mdapi/nixos-lab#lab
+## and roll back with `nixos-rebuild switch --rollback` or the GRUB menu.
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: nixos-lab
+  namespace: nixos-lab
+  labels:
+    harvesterhci.io/creator: harvester
+    harvesterhci.io/os: linux
+  annotations:
+    ## Harvester requires the boot PVC to use the StorageClass generated for the
+    ## backing image, named lh-<image UID>, which only exists once the image is
+    ## imported. It is a pin, like a container tag: re-importing
+    ## nixos-lab-image.yml mints a new UID and this must be bumped with it.
+    harvesterhci.io/volumeClaimTemplates: |
+      [{"metadata": {"name": "nixos-lab-disk-0",
+        "annotations": {"harvesterhci.io/imageId": "nixos-lab/nixos-lab"}},
+        "spec": {"accessModes": ["ReadWriteMany"],
+        "resources": {"requests": {"storage": "20Gi"}},
+        "volumeMode": "Block",
+        "storageClassName": "lh-c0c65deb-9ecf-443d-af2b-33b36a61f862"}}]
+    ## Pinned so a recreate keeps the same L2 identity. Locally administered
+    ## unicast address, next to atlas-probe's :01.
+    harvesterhci.io/mac-address: '{"lan":"26:ac:71:5a:10:02"}'
+    network.harvesterhci.io/ips: '[]'
+spec:
+  runStrategy: Always
+  template:
+    metadata:
+      labels:
+        harvesterhci.io/vmName: nixos-lab
+      annotations:
+        harvesterhci.io/sshNames: '[]'
+    spec:
+      priorityClassName: mdapi-low
+      architecture: amd64
+      hostname: nixos-lab
+      evictionStrategy: LiveMigrateIfPossible
+      terminationGracePeriodSeconds: 120
+
+      ## Injected by the Harvester network controller for VMs on a mgmt-network
+      ## NAD. Declared so the manifest is what actually lands.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: network.harvesterhci.io/mgmt
+                    operator: In
+                    values:
+                      - "true"
+
+      domain:
+        cpu:
+          ## The newest model all four nodes run (qui/quo/qua report IvyBridge-IBRS),
+          ## so the VM live-migrates both ways (infra-zbsi).
+          model: IvyBridge-IBRS
+          cores: 2
+          sockets: 1
+          threads: 1
+          ## KubeVirt defaults this to `sockets` and writes it back.
+          maxSockets: 1
+        memory:
+          guest: 4Gi
+        ## Limits only: Harvester's overcommit webhook derives the requests.
+        resources:
+          limits:
+            cpu: "2"
+            memory: 4Gi
+        ## Pinned so the guest keeps a stable DMI identity across a recreate.
+        firmware:
+          uuid: f2b10edf-0e91-4a18-8334-a604a707d20d
+          serial: 560900cb-75fe-4b08-bd36-b6d72a10babc
+        features:
+          acpi:
+            enabled: true
+        machine:
+          type: q35
+        devices:
+          disks:
+            - name: disk-0
+              bootOrder: 1
+              disk:
+                bus: virtio
+            - name: cloudinitdisk
+              disk:
+                bus: virtio
+          interfaces:
+            - name: lan
+              model: virtio
+              macAddress: "26:ac:71:5a:10:02"
+              bridge: {}
+
+      networks:
+        - name: lan
+          multus:
+            networkName: default/lan
+
+      volumes:
+        - name: disk-0
+          persistentVolumeClaim:
+            claimName: nixos-lab-disk-0
+        - name: cloudinitdisk
+          cloudInitNoCloud:
+            secretRef:
+              name: nixos-lab-cloudinit

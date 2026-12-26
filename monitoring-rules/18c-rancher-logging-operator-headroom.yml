@@ -1,0 +1,56 @@
+## Early warning for the rancher-logging operator (logging-operator 4.10.0).
+## Its controller-runtime cache watches every Secret in the cluster, so its
+## memory follows the estate's Helm release history (infra-dghdy). After an
+## apiserver or watch disruption it re-lists every informer while the old
+## cache is still live, which roughly doubles its working set for a minute.
+##
+## WHY THIS EXISTS. Under the old 1Gi limit the operator was OOMKilled 46 times
+## in 7 days (infra-r9mzd.114). fleet !3259 raised the limit to 2Gi with
+## GOMEMLIMIT 1600MiB. Measured 2026-12-15: steady working set median 592 MiB,
+## re-list peak 1252 MiB, and there were 4331 Helm release Secrets, up from
+## 3781 on 12-04. PodOOMKilled reports the kill afterwards; this rule fires
+## while the steady level is still low enough to fix.
+##
+## Threshold: the 6 h median working set above 40% of the memory limit
+## (~820 MiB at 2Gi). A re-list doubles that and lands on GOMEMLIMIT. The
+## median ignores the re-list spikes themselves. Backtest on this expression:
+## 0.40 on 2026-12-01 and 0.50 on 12-03 (the OOM loop), 0.29-0.32 after !3259.
+## The denominator is KSM, as in 18b: cAdvisor's spec limit is not scraped here.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: rancher-logging-operator-headroom
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: rancher-logging-operator.headroom
+    interval: 5m
+    rules:
+    - alert: RancherLoggingOperatorMemoryHeadroomLow
+      expr: |
+        (
+          max by (namespace, pod, container) (quantile_over_time(0.5, container_memory_working_set_bytes{namespace="cattle-logging-system", container="rancher-logging"}[6h]))
+          /
+          max by (namespace, pod, container) (kube_pod_container_resource_limits{namespace="cattle-logging-system", container="rancher-logging", resource="memory"})
+        ) > 0.40
+      for: 1h
+      labels:
+        service: rancher-logging
+        severity: warning
+        component: Logging
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "rancher-logging operator steady memory above 40% of its limit; the next re-list can OOM it"
+        description: |
+          The operator's 6 h median working set is above 40% of its memory limit.
+          An apiserver or watch disruption re-lists every informer and roughly
+          doubles that, which reaches GOMEMLIMIT and then the limit.
+
+          The usual cause is Helm release history growing, because the operator
+          caches every Secret in the cluster (infra-dghdy). Count it:
+            kubectl get secrets -A -l owner=helm --no-headers | wc -l
+          Lower maxHistory on the heaviest bundles in ~/fleet before raising the
+          limit in monitoring-logging/addon.yml (and GOMEMLIMIT with it).

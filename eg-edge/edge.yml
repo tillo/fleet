@@ -1,0 +1,349 @@
+## GatewayClass for the production edge. A second class bound to the same
+## controller is allowed (Gateway API keys on the controllerName); it keeps the
+## production Gateway's lifecycle out of the eg-poc bundle that .10 retires.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: edge
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+## How Envoy Gateway shapes the production Envoy Deployment.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: edge-proxy
+  namespace: eg-edge
+spec:
+  ## Every Envoy worker thread instantiates its own wasm VM, each holding the
+  ## whole compiled CRS. Two keep the WAF's memory bounded and measurable
+  ## (the PoC's measurement, eg-poc/gateway.yml).
+  concurrency: 2
+  ## buffer (body cap, 413) -> wasm (WAF) -> ext_authz (oauth2-proxy): the same
+  ## order the PoC proved, so a host behaves the same after it moves.
+  ## lua before ext_authz (infra-qwet.14): the Lua request filter sets
+  ## X-Auth-Request-Redirect, which oauth2-proxy needs to send a logged-out
+  ## browser back to the full original URL. Envoy Gateway's default order puts
+  ## lua after ext_authz, where the header would arrive too late.
+  filterOrder:
+    - name: envoy.filters.http.wasm
+      before: envoy.filters.http.ext_authz
+    - name: envoy.filters.http.buffer
+      before: envoy.filters.http.wasm
+    - name: envoy.filters.http.lua
+      before: envoy.filters.http.ext_authz
+  ## Access log (infra-qwet.9): Envoy Gateway's built-in JSON format, written out
+  ## because one host must not have its PATH logged. rules.mdapi.ch serves the
+  ## Little Snitch rules at a bearer-capability URL (mac-rules/lsrules-es.yml), and
+  ## nginx runs with enable-access-log "false" for it. The stdout line passes
+  ## through fluentd and Cribl (monitoring-logging-flows/flow-all.yml) before the
+  ## envoy_access parser drops the path, so the redaction has to happen here.
+  ## - Listener lines (TLS passthrough, no-route): default format, NO condition.
+  ##   They carry no request host, so a Host expression must not reach them.
+  ## - Route lines: written exactly once, by one of two complementary Host regex
+  ##   matches; the redacted one differs only by a constant path.
+  ## Proven on the PoC gateway 2026-12-22 (HTTPS + :80, any case, with a port;
+  ## other hosts, NR and passthrough lines intact). A route-name match dropped
+  ## lines and was rejected. tests/test_eg_edge_install_shape.py pins all of it,
+  ## and the format keys Cribl's parser reads.
+  telemetry:
+    accessLog:
+      settings:
+        - type: Listener
+          format:
+            type: JSON
+            json:
+              ":authority": "%REQ(:AUTHORITY)%"
+              "bytes_received": "%BYTES_RECEIVED%"
+              "bytes_sent": "%BYTES_SENT%"
+              "connection_termination_details": "%CONNECTION_TERMINATION_DETAILS%"
+              "downstream_local_address": "%DOWNSTREAM_LOCAL_ADDRESS%"
+              "downstream_remote_address": "%DOWNSTREAM_REMOTE_ADDRESS%"
+              "duration": "%DURATION%"
+              "method": "%REQ(:METHOD)%"
+              "protocol": "%PROTOCOL%"
+              "requested_server_name": "%REQUESTED_SERVER_NAME%"
+              "response_code": "%RESPONSE_CODE%"
+              "response_code_details": "%RESPONSE_CODE_DETAILS%"
+              "response_flags": "%RESPONSE_FLAGS%"
+              "route_name": "%ROUTE_NAME%"
+              "start_time": "%START_TIME%"
+              "upstream_cluster": "%UPSTREAM_CLUSTER%"
+              "upstream_host": "%UPSTREAM_HOST%"
+              "upstream_local_address": "%UPSTREAM_LOCAL_ADDRESS%"
+              "upstream_transport_failure_reason": "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
+              "user-agent": "%REQ(USER-AGENT)%"
+              "x-envoy-origin-path": "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+              "x-envoy-upstream-service-time": "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+              "x-forwarded-for": "%REQ(X-FORWARDED-FOR)%"
+              "x-request-id": "%REQ(X-REQUEST-ID)%"
+          sinks:
+            - type: File
+              file:
+                path: /dev/stdout
+        - type: Route
+          matches:
+            - "!request.host.matches('(?i)^rules[.]mdapi[.]ch(:[0-9]+)?$')"
+          format:
+            type: JSON
+            json:
+              ":authority": "%REQ(:AUTHORITY)%"
+              "bytes_received": "%BYTES_RECEIVED%"
+              "bytes_sent": "%BYTES_SENT%"
+              "connection_termination_details": "%CONNECTION_TERMINATION_DETAILS%"
+              "downstream_local_address": "%DOWNSTREAM_LOCAL_ADDRESS%"
+              "downstream_remote_address": "%DOWNSTREAM_REMOTE_ADDRESS%"
+              "duration": "%DURATION%"
+              "method": "%REQ(:METHOD)%"
+              "protocol": "%PROTOCOL%"
+              "requested_server_name": "%REQUESTED_SERVER_NAME%"
+              "response_code": "%RESPONSE_CODE%"
+              "response_code_details": "%RESPONSE_CODE_DETAILS%"
+              "response_flags": "%RESPONSE_FLAGS%"
+              "route_name": "%ROUTE_NAME%"
+              "start_time": "%START_TIME%"
+              "upstream_cluster": "%UPSTREAM_CLUSTER%"
+              "upstream_host": "%UPSTREAM_HOST%"
+              "upstream_local_address": "%UPSTREAM_LOCAL_ADDRESS%"
+              "upstream_transport_failure_reason": "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
+              "user-agent": "%REQ(USER-AGENT)%"
+              "x-envoy-origin-path": "%REQ(X-ENVOY-ORIGINAL-PATH?:PATH)%"
+              "x-envoy-upstream-service-time": "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+              "x-forwarded-for": "%REQ(X-FORWARDED-FOR)%"
+              "x-request-id": "%REQ(X-REQUEST-ID)%"
+          sinks:
+            - type: File
+              file:
+                path: /dev/stdout
+        - type: Route
+          matches:
+            - "request.host.matches('(?i)^rules[.]mdapi[.]ch(:[0-9]+)?$')"
+          format:
+            type: JSON
+            json:
+              ":authority": "%REQ(:AUTHORITY)%"
+              "bytes_received": "%BYTES_RECEIVED%"
+              "bytes_sent": "%BYTES_SENT%"
+              "connection_termination_details": "%CONNECTION_TERMINATION_DETAILS%"
+              "downstream_local_address": "%DOWNSTREAM_LOCAL_ADDRESS%"
+              "downstream_remote_address": "%DOWNSTREAM_REMOTE_ADDRESS%"
+              "duration": "%DURATION%"
+              "method": "%REQ(:METHOD)%"
+              "protocol": "%PROTOCOL%"
+              "requested_server_name": "%REQUESTED_SERVER_NAME%"
+              "response_code": "%RESPONSE_CODE%"
+              "response_code_details": "%RESPONSE_CODE_DETAILS%"
+              "response_flags": "%RESPONSE_FLAGS%"
+              "route_name": "%ROUTE_NAME%"
+              "start_time": "%START_TIME%"
+              "upstream_cluster": "%UPSTREAM_CLUSTER%"
+              "upstream_host": "%UPSTREAM_HOST%"
+              "upstream_local_address": "%UPSTREAM_LOCAL_ADDRESS%"
+              "upstream_transport_failure_reason": "%UPSTREAM_TRANSPORT_FAILURE_REASON%"
+              "user-agent": "%REQ(USER-AGENT)%"
+              "x-envoy-origin-path": "/-redacted-"
+              "x-envoy-upstream-service-time": "%RESP(X-ENVOY-UPSTREAM-SERVICE-TIME)%"
+              "x-forwarded-for": "%REQ(X-FORWARDED-FOR)%"
+              "x-request-id": "%REQ(X-REQUEST-ID)%"
+          sinks:
+            - type: File
+              file:
+                path: /dev/stdout
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        ## Its own MetalLB address, never .191 (user decision 2026-12-14,
+        ## infra-qwet.12): Harvester's registerExposeService and
+        ## f/heal/ingress_vip_guard keep .191 on ingress-expose, so the
+        ## cutover flips the bpi-r4 80/443 DNATs to this VIP instead, and
+        ## flipping them back is the global rollback. .68: in no Service, file
+        ## or doc and no ARP answer on bpi-r4 (2026-12-14), next to the PoC's .67.
+        ## ⛔ loadBalancerClass is immutable once set: MetalLB is opt-in here
+        ## (controller --lb-class=metallb).
+        type: LoadBalancer
+        loadBalancerClass: metallb
+        annotations:
+          metallb.io/loadBalancerIPs: 192.168.1.68
+        ## Local keeps the client source address, which the WAF logs and the
+        ## whitelist Ingresses depend on. It is also why the Envoy pods must be
+        ## spread: with ETP Local, a lost pod takes its node's share with it.
+        externalTrafficPolicy: Local
+      envoyDeployment:
+        ## 3, one per node: with 2, quo and quarto going NotReady together (12:00Z on
+        ## 2026-12-25) took both Envoys and all public HTTPS (infra-qwet.9). The third
+        ## fits on qui or qua (1536Mi request), and surge still finds the fourth node.
+        replicas: 3
+        ## infra-qwet.22: EG's default Envoy liveness is /ready with 1 s x 3 (30 s). A node
+        ## stall on quo (etcd page-cache refaults, the seat's RSS: 12-25 12:05, 15:35, 16:55,
+        ## 12-26 00:40, 01:45) failed every pod's probes there, liveness killed Envoy, and
+        ## the restart refetched the wasm WAF, fail-closed until loaded. Liveness now waits
+        ## 5 s x 12 x 10 s (2 min) before a restart. Readiness is left as EG sets it, so a
+        ## stalled Envoy still leaves traffic within seconds.
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              template:
+                spec:
+                  containers:
+                    - name: envoy
+                      livenessProbe:
+                        timeoutSeconds: 5
+                        periodSeconds: 10
+                        failureThreshold: 12
+        ## A rollout must never take the last serving Envoy down.
+        strategy:
+          type: RollingUpdate
+          rollingUpdate:
+            maxUnavailable: 0
+            maxSurge: 1
+        pod:
+          ## Bumped on purpose to cold-start the Envoys one at a time (surge) and
+          ## measure the boot memory peak against the limit (infra-qwet.9; .15).
+          annotations:
+            edge.mdapi.ch/coldstart-probe: "2026-12-24-chart-hosts"
+          affinity:
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      gateway.envoyproxy.io/owning-gateway-name: edge
+                      gateway.envoyproxy.io/owning-gateway-namespace: eg-edge
+        container:
+          resources:
+            requests:
+              cpu: 200m
+              ## Sized for the wasm CRS: warm 600-720 Mi, boot peak 1350 Mi with
+              ## the Gateway-wide WAF over ~55 host filter chains (2026-12-23).
+              memory: 1536Mi
+            limits:
+              ## A cold start costs memory per host filter chain: each chain carries
+              ## its own wasm filter and Envoy 1.40.2 fetches the remote module once
+              ## per filter, all at once (infra-qwet.15). ~30 Mi per chain with the
+              ## 18.7 MB module (mdapi.178), ~5 Mi with mdapi.183 (no DWARF, 5.2 MB).
+              ## 1Gi OOM-looped 54x on 12-22; 2Gi would not hold the remaining waves.
+              memory: 3Gi
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: eg-edge
+spec:
+  gatewayClassName: edge
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: edge-proxy
+  ## ⛔ Fail closed: only namespaces labelled edge.mdapi.ch/listeners="true"
+  ## may attach a ListenerSet. The waves add the label per namespace as they
+  ## migrate, and a tenant namespace never gets it implicitly.
+  allowedListeners:
+    namespaces:
+      from: Selector
+      selector:
+        matchLabels:
+          edge.mdapi.ch/listeners: "true"
+  listeners:
+    ## No hostname: any SNI this Gateway terminates is matched here. Hosts are
+    ## added as HTTPRoutes (per host) once their wave runs; until then the
+    ## listener serves nothing.
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              edge.mdapi.ch/listeners: "true"
+    ## TLS passthrough for every host that has NOT migrated: the SNI splitter
+    ## from the cutover design. The TLSRoute list is generated from the Ingress
+    ## hosts at cutover, so this listener stays empty until then.
+    - name: passthru
+      protocol: TLS
+      port: 443
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        kinds:
+          - kind: TLSRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              edge.mdapi.ch/listeners: "true"
+---
+## One eviction at a time still leaves an Envoy on the node that keeps serving.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: edge-proxy
+  namespace: eg-edge
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      gateway.envoyproxy.io/owning-gateway-name: edge
+      gateway.envoyproxy.io/owning-gateway-namespace: eg-edge
+---
+## The PoC's body-buffer findings, carried over unchanged: Envoy Gateway's
+## 32 KiB listener and upstream defaults turn every body over ~64 KiB behind
+## the WAF into a 413 before any rule runs (measured 2026-11-25).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: edge-buffers
+  namespace: eg-edge
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: edge
+  connection:
+    bufferLimit: 1Mi
+  http2:
+    initialStreamWindowSize: 1Mi
+    initialConnectionWindowSize: 2Mi
+  ## ⛔ Envoy Gateway's default is UnescapeAndRedirect: a %2F in the path gets a
+  ## 307 instead of the app. GitLab's API names projects group%2Fproject, so
+  ## every such call would break after the move (WAF shadow, 2026-12-14: 88/88
+  ## gitlab 307s carried %2F). nginx passes the path unchanged; so must the edge.
+  path:
+    escapedSlashesAction: KeepUnchanged
+  ## The edge security headers nginx sets with more_set_headers (spec:
+  ## tests/test_edge_security_headers.py). Late headers reach local replies too
+  ## (SSO 302, WAF 403). Hosts moved 2026-12-20..22 went without them until
+  ## this was added. X-Frame-Options is conditional (the app's own XFO or CSP
+  ## frame-ancestors wins), so it is not set here. HSTS also lands on :80
+  ## replies, where browsers ignore it (RFC 6797 8.1).
+  ## ⚠️ A listener-level ClientTrafficPolicy REPLACES this one: tools/edge_host.py
+  ## repeats every field (EDGE_BUFFERS), tests/test_edge_hosts.py checks it.
+  headers:
+    lateResponseHeaders:
+      set:
+        - name: Strict-Transport-Security
+          value: max-age=31536000; includeSubDomains
+        - name: X-Content-Type-Options
+          value: nosniff
+      ## ingress-nginx clears the backend's Server header on every response
+      ## (server-tokens false, its default); Envoy passed it through, versions
+      ## included (2026-12-24: 39 of 95 hosts).
+      remove:
+        - Server
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: edge-buffers
+  namespace: eg-edge
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: edge
+  connection:
+    bufferLimit: 1Mi

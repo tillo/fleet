@@ -1,0 +1,89 @@
+# openobserve/vm-exporter health (infra-4b4ei.1): OpenObserveVmExporterStale and
+# OpenObserveVmExporterQueryFailing.
+#
+# The CronJob runs every 5 min and imports o2_exporter_last_run_timestamp_seconds (the run's
+# wall clock) plus o2_exporter_query_success{query} per query. The Grafana dashboards that
+# replace the OpenObserve ones read nothing else, so a dead job blanks all of them at once.
+#
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/101-openobserve-vm-exporter.yml
+evaluation_interval: 1m
+tests:
+# The job stops at t=10m; its last timestamp is 946685400. Stale after 20 min, held 10 min.
+- name: stopped-exporter-warns
+  interval: 1m
+  input_series:
+  - series: o2_exporter_last_run_timestamp_seconds
+    values: '946684800+60x10 946685400x60'
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: openobserve-vm-exporter
+    alertname: OpenObserveVmExporterStale
+    exp_alerts: []
+  - eval_time: 45m
+    groupname: openobserve-vm-exporter
+    alertname: OpenObserveVmExporterStale
+    exp_alerts:
+    - exp_labels:
+        service: openobserve-vm-exporter
+        namespace: openobserve
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "OpenObserve→VictoriaMetrics exporter has not run for 35m 0s"
+        description: "The openobserve-vm-exporter CronJob last imported 35m 0s ago. Every Grafana panel built on\no2_* gauges (Technitium query log, NetFlow, Media, Sites, DMARC) is frozen or empty.\n  kubectl --context mdapi-prod-direct -n openobserve get jobs -l app.kubernetes.io/name=openobserve-vm-exporter\n  kubectl --context mdapi-prod-direct -n openobserve logs job/<newest>\n"
+# A healthy job keeps the timestamp fresh: nothing fires.
+- name: running-exporter-is-quiet
+  interval: 5m
+  input_series:
+  - series: o2_exporter_last_run_timestamp_seconds
+    values: '946684800+300x24'
+  alert_rule_test:
+  - eval_time: 115m
+    groupname: openobserve-vm-exporter
+    alertname: OpenObserveVmExporterStale
+    exp_alerts: []
+# A query that worked, then fails every run (a stream renamed, a grant removed): it warns once
+# a full hour holds no success. (A query broken from its very first run warns sooner: the
+# hour then only holds failures. That is wanted.)
+- name: query-failing-for-an-hour-warns
+  interval: 5m
+  input_series:
+  - series: o2_exporter_query_success{query="dns_rcode"}
+    values: '1x6 0x20'
+  - series: o2_exporter_query_success{query="plex_status"}
+    values: '1x26'
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: openobserve-vm-exporter
+    alertname: OpenObserveVmExporterQueryFailing
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: openobserve-vm-exporter
+    alertname: OpenObserveVmExporterQueryFailing
+    exp_alerts:
+    - exp_labels:
+        query: dns_rcode
+        service: openobserve-vm-exporter
+        namespace: openobserve
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "OpenObserve→VictoriaMetrics query dns_rcode has failed for 1 h"
+        description: "Query dns_rcode in openobserve/vm-exporter/script.yml (queries.yaml) has failed on every\nrun for an hour; its o2_dns_rcode_* gauges are stale. The job log names the O2 error\n(a renamed stream, a field gone, or a missing logs:<stream> grant on role vm_exporter).\n"
+# A single failed run in an hour is a blip, not a broken query.
+- name: one-failed-run-is-quiet
+  interval: 5m
+  input_series:
+  - series: o2_exporter_query_success{query="dns_rcode"}
+    values: '1x6 0 1x13'
+  alert_rule_test:
+  - eval_time: 90m
+    groupname: openobserve-vm-exporter
+    alertname: OpenObserveVmExporterQueryFailing
+    exp_alerts: []

@@ -1,0 +1,174 @@
+## The egress proxy (infra-qo96q.3). Phase 1: observe. It tunnels every CONNECT and
+## logs the requested host; nothing is enforced yet and nothing is routed through it.
+##
+## The host allow-list lives in allowlist.yml and is rendered into the config below
+## between the GENERATED markers by tools/egress_allowlist.py; a fleet test fails when
+## the two disagree. Envoy, not nginx or squid, because the estate will run Envoy at
+## the edge anyway and its access log carries the dynamic-forward-proxy host field.
+##
+## Image: pinned by digest from docker.io (zot does not mirror envoyproxy/envoy yet;
+## the follow-up is a pull-through prefix, see the bead). Size ~35 MB compressed.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: egress-proxy-config
+  namespace: egress-proxy
+data:
+  envoy.yaml: |
+    admin:
+      address: {socket_address: {address: 127.0.0.1, port_value: 9901}}
+    static_resources:
+      listeners:
+        - name: proxy
+          address: {socket_address: {address: 0.0.0.0, port_value: 3128}}
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: egress
+                    use_remote_address: true
+                    access_log:
+                      - name: envoy.access_loggers.stdout
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                          log_format:
+                            json_format:
+                              ts: "%START_TIME%"
+                              host: "%REQ(:AUTHORITY)%"
+                              sni_or_authority: "%DYNAMIC_METADATA(envoy.filters.http.dynamic_forward_proxy:host)%"
+                              method: "%REQ(:METHOD)%"
+                              status: "%RESPONSE_CODE%"
+                              details: "%RESPONSE_CODE_DETAILS%"
+                              bytes_sent: "%BYTES_SENT%"
+                              client: "%DOWNSTREAM_REMOTE_ADDRESS%"
+                    http_filters:
+                      - name: envoy.filters.http.dynamic_forward_proxy
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+                          dns_cache_config:
+                            name: egress_dns
+                            dns_lookup_family: V4_PREFERRED
+                            dns_refresh_rate: 60s
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                    route_config:
+                      name: egress
+                      virtual_hosts:
+                        - name: egress
+                          domains: ["*"]
+                          routes:
+                            - match: {connect_matcher: {}}
+                              # connect_config lives INSIDE the upgrade entry (proto:
+                              # RouteAction.UpgradeConfig.connect_config). With the upgrade
+                              # alone Envoy forwards CONNECT as a request and the origin
+                              # resets it (503 connection_termination); with connect_config
+                              # Envoy answers 200 and tunnels the bytes. Proven on a
+                              # scratch pod: https://api.github.com via the proxy is 200.
+                              route:
+                                cluster: dynamic_egress
+                                upgrade_configs:
+                                  - upgrade_type: CONNECT
+                                    connect_config: {}
+                            - match: {prefix: "/"}
+                              route: {cluster: dynamic_egress}
+      clusters:
+        - name: dynamic_egress
+          connect_timeout: 10s
+          lb_policy: CLUSTER_PROVIDED
+          cluster_type:
+            name: envoy.clusters.dynamic_forward_proxy
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+              dns_cache_config:
+                name: egress_dns
+                dns_lookup_family: V4_PREFERRED
+                dns_refresh_rate: 60s
+              # BEGIN GENERATED allow_dynamic_hosts (tools/egress_allowlist.py)
+              # mode: observe — no allow_dynamic_hosts, so every host is tunnelled and logged
+              # END GENERATED allow_dynamic_hosts
+          # No upstream TLS context: a CONNECT tunnel carries the client's own TLS end to
+          # end, so the proxy never terminates it (and `auto_sni` is not a field of
+          # UpstreamTlsContext in this Envoy).
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress-proxy
+  namespace: egress-proxy
+  labels: {app.kubernetes.io/name: egress-proxy}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: egress-proxy}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: egress-proxy}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: envoy
+          # renovate: datasource=docker depName=envoyproxy/envoy
+          image: docker.io/envoyproxy/envoy:v1.40.2@sha256:49d3e8b6246d1a804acffaebe42f2799edc77b77a37a97709ef742af90b6d223
+          imagePullPolicy: IfNotPresent
+          args: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "info", "--disable-hot-restart"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          ports:
+            - {name: proxy, containerPort: 3128}
+            - {name: metrics, containerPort: 9901}
+          # tcpSocket on the proxy port: the admin port is loopback-only on purpose, so a
+          # kubelet http probe there can never succeed and the pod would never be Ready.
+          readinessProbe:
+            tcpSocket: {port: proxy}
+            initialDelaySeconds: 3
+          volumeMounts:
+            - {name: config, mountPath: /etc/envoy, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: egress-proxy-config}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress-proxy
+  namespace: egress-proxy
+spec:
+  selector: {app.kubernetes.io/name: egress-proxy}
+  ports:
+    - {name: proxy, port: 3128, targetPort: proxy}
+---
+## Phase 1 admitted only this namespace's own probe. Phase 2a adds ns jump: its tools go
+## through with HTTP(S)_PROXY while the allow-list is still observe, so the proxy's log
+## names the hosts a real workload uses. ⚠️ Any pod added here can tunnel anywhere until
+## allowlist.yml flips to enforce — add namespaces only together with their own deny of
+## direct public egress, and never widen this list "to see what happens".
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-proxy-ingress
+  namespace: egress-proxy
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: egress-proxy}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: egress-probe}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: jump}}
+      ports:
+        - {protocol: TCP, port: 3128}
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+      ports:
+        - {protocol: TCP, port: 9901}

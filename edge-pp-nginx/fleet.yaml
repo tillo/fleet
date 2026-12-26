@@ -1,0 +1,208 @@
+# PROXY-speaking ingress-nginx behind the eg-edge passthrough (bead infra-qwet.12).
+#
+# eg-edge holds its own VIP (.68) and the router DNATs flip to it at cutover.
+# Every SNI not yet migrated to an HTTPRoute is passed through untouched to
+# THIS controller, which requires PROXY v2 on :80/:443, so nginx keeps the real
+# client address for its WAF, its access log and whitelist-source-range.
+# Production nginx on .191 is untouched: LAN, sslh and Harvester keep reaching
+# it without PROXY (user decision 2026-12-14, own VIP over taking .191).
+#
+# It serves the production IngressClass `nginx` (without owning the
+# IngressClass object), never writes Ingress status, has no admission webhook,
+# no hostPort and a ClusterIP Service only.
+#
+# ⛔ nameOverride MUST NOT be rke2-ingress-nginx: kube-system/ingress-expose
+# (.191) selects name=rke2-ingress-nginx + component=controller, and the chart
+# hard-codes component=controller, so that name would put a PROXY-only
+# listener behind .191 and break every LAN client. Policies that admit nginx
+# by label therefore list BOTH names.
+#
+# config, WAF volumes, probes and resources are production's
+# (rke2-ingress-nginx-config/ingress-nginx-helmchartconfig.yml) plus the two
+# PROXY overrides; tests/test_edge_pp_nginx.py fails when they drift, and when
+# any policy admits production nginx but not this one. Retired with nginx in
+# infra-qwet.10.
+defaultNamespace: kube-system
+helm:
+  maxHistory: 5  # infra-dghdy
+  releaseName: edge-pp-nginx
+  repo: https://kubernetes.github.io/ingress-nginx
+  chart: ingress-nginx
+  version: 4.15.1
+  values:
+    nameOverride: edge-pp-nginx
+    fullnameOverride: edge-pp-nginx
+    controller:
+      image:
+        registry: docker.io
+        image: rancher/nginx-ingress-controller
+        tag: v1.14.5-hardened2
+        digest: ''
+      containerName: rke2-ingress-nginx-controller
+      ingressClass: nginx
+      ingressClassResource:
+        name: nginx
+        controllerValue: k8s.io/ingress-nginx
+        enabled: false
+        default: false
+      watchIngressWithoutClass: true
+      electionID: edge-pp-nginx-leader
+      allowSnippetAnnotations: true
+      admissionWebhooks:
+        enabled: false
+      kind: Deployment
+      replicaCount: 3
+      updateStrategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxUnavailable: 0
+          maxSurge: 1
+      minAvailable: 1
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: edge-pp-nginx
+                app.kubernetes.io/instance: edge-pp-nginx
+                app.kubernetes.io/component: controller
+      hostPort:
+        enabled: false
+      service:
+        type: ClusterIP
+      config:
+        annotations-risk-level: Critical
+        enable-modsecurity: 'true'
+        enable-opentelemetry: 'true'
+        enable-owasp-modsecurity-crs: 'true'
+        ## $edge_public_port + `set $pass_server_port $edge_public_port;` in the
+        ## location snippet: Envoy's PROXY v2 destination port is its in-pod
+        ## listener (10080/10443), not the 80/443 the client dialled, and
+        ## ingress-nginx sets X-Forwarded-Port from $proxy_protocol_server_port.
+        ## Keycloak (KC_HOSTNAME_BACKCHANNEL_DYNAMIC) echoed :10443 into the OIDC
+        ## discovery token_endpoint, so browser PKCE logins died on the callback
+        ## (dtrack.mdapi.ch, 2026-12-17). ⛔ Set $pass_server_port, NOT $pass_port:
+        ## the template's rewrite_by_lua_file (lua_ingress.rewrite) runs after the
+        ## rewrite-module `set`s and overwrites $pass_port from $pass_server_port.
+        http-snippet: |
+          map $http_accept $rum_accept_encoding {
+              default        $http_accept_encoding;
+              "~*text/html"  "";
+          }
+          map $https $edge_hsts {
+              on       "max-age=31536000; includeSubDomains";
+              default  "";
+          }
+          map $host $edge_frame_guard {
+              default  "on";
+          }
+          map "$edge_frame_guard|$upstream_http_x_frame_options|$upstream_http_content_security_policy" $edge_xfo {
+              "~^off\|(?<up>[^|]*)\|"  $up;
+              "~^on\|(?<up>[^|]+)\|"   $up;
+              "~*frame-ancestors"      "";
+              default                  "SAMEORIGIN";
+          }
+          more_set_headers "Strict-Transport-Security: $edge_hsts";
+          more_set_headers "X-Content-Type-Options: nosniff";
+          more_set_headers "X-Frame-Options: $edge_xfo";
+          map "$content_length$http_transfer_encoding" $waf_shadow_cl {
+              ""      "";
+              default "0";
+          }
+          map $scheme $edge_public_port {
+              https   443;
+              default 80;
+          }
+        location-snippet: |
+          mirror /_waf_shadow_mirror;
+          mirror_request_body off;
+          set $pass_server_port $edge_public_port;
+        log-format-escape-json: 'true'
+        log-format-upstream: '{"time":"$time_iso8601","remote_addr":"$remote_addr", "x_forwarded_for":"$proxy_add_x_forwarded_for","host":"$host", "method":"$request_method","uri":"$uri","request_uri":"$request_uri",
+          "protocol":"$server_protocol","status":$status, "body_bytes_sent":$body_bytes_sent,"request_length":$request_length, "request_time":$request_time,"referer":"$http_referer", "user_agent":"$http_user_agent","namespace":"$namespace",
+          "ingress":"$ingress_name","service":"$service_name", "upstream_name":"$proxy_upstream_name","upstream_addr":"$upstream_addr", "upstream_status":"$upstream_status", "upstream_response_time":"$upstream_response_time","req_id":"$req_id"}'
+        modsecurity-snippet: |
+          Include /etc/nginx/modsec-global/modsec-global.conf
+        opentelemetry-operation-name: $request_method $ingress_name
+        opentelemetry-trust-incoming-span: 'false'
+        otel-sampler: TraceIdRatioBased
+        otel-sampler-parent-based: 'true'
+        otel-sampler-ratio: '0.5'
+        otel-service-name: ingress-nginx
+        otlp-collector-host: otel-collector.openobserve.svc.cluster.local
+        otlp-collector-port: '4317'
+        proxy-real-ip-cidr: 10.52.0.0/16
+        server-snippet: |
+          location = /_waf_shadow_mirror {
+              internal;
+              modsecurity off;
+              access_log off;
+              proxy_pass http://waf-shadow.eg-poc.svc.cluster.local:8080$request_uri;
+              proxy_http_version 1.1;
+              proxy_pass_request_body off;
+              proxy_set_header Content-Length $waf_shadow_cl;
+              proxy_set_header Host $host;
+              proxy_set_header X-Waf-Shadow-Id $req_id;
+              proxy_connect_timeout 100ms;
+              proxy_send_timeout 500ms;
+              proxy_read_timeout 500ms;
+              proxy_next_upstream off;
+          }
+        use-forwarded-headers: 'false'
+        use-http2: 'false'
+        worker-processes: '2'
+        worker-shutdown-timeout: 60s
+        use-proxy-protocol: 'true'
+      extraArgs:
+        default-ssl-certificate: cattle-system/tls-ingress
+        dynamic-configuration-retries: '30'
+        update-status: 'false'
+      extraVolumes:
+      - configMap:
+          name: nextcloud-rule-exclusions-plugin
+        name: modsec-plugins
+      - configMap:
+          name: ingress-modsec-global
+        name: modsec-global
+      extraVolumeMounts:
+      - mountPath: /etc/nginx/modsec-plugins
+        name: modsec-plugins
+        readOnly: true
+      - mountPath: /etc/nginx/modsec-global
+        name: modsec-global
+        readOnly: true
+      livenessProbe:
+        failureThreshold: 5
+        initialDelaySeconds: 120
+        periodSeconds: 10
+        successThreshold: 1
+        timeoutSeconds: 1
+      readinessProbe:
+        failureThreshold: 5
+        initialDelaySeconds: 120
+        periodSeconds: 10
+        successThreshold: 1
+        timeoutSeconds: 1
+      resources:
+        limits:
+          memory: 2Gi
+        requests:
+          cpu: 100m
+          memory: 512Mi
+      metrics:
+        enabled: true
+      podSecurityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 101
+        capabilities:
+          drop:
+          - ALL
+          add:
+          - NET_BIND_SERVICE
+    defaultBackend:
+      enabled: false

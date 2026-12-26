@@ -1,0 +1,153 @@
+## A TLS front for the registry, for clients that cannot use the ingress path.
+##
+## infra-qwet.8. Envoy Gateway fetches the WAF wasm image over HTTPS only. zot
+## has ONE plain-HTTP listener on :5000, and the ingress zot.mdapi.ch backends
+## on it, so turning on TLS there would break every image pull in the estate.
+## This front is additive: nginx terminates TLS and forwards to the same
+## plain-HTTP registry; nothing zot or the ingress does changes.
+##
+## Why a pinned ClusterIP: the controller must resolve zot.internal.mdapi.ch to
+## this Service, not to the public *.mdapi.ch wildcard. The split-horizon
+## record (split-horizon/unbound-cm.yml) carries the literal address, so the
+## two must agree; tests/test_zot_internal_tls_front.py fails if they drift.
+##
+## The certificate is letsencrypt-prod (DNS-01 through the mdapi.ch rfc2136
+## solver), so the controller needs no CA change: a public issuer it already
+## trusts.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zot-internal
+  namespace: zot
+data:
+  nginx.conf: |
+    worker_processes 1;
+    error_log /dev/stderr warn;
+    pid /tmp/nginx.pid;
+    events { worker_connections 1024; }
+    http {
+      access_log /dev/stdout;
+      client_max_body_size 0;
+      proxy_request_buffering off;
+      proxy_buffering off;
+      server {
+        listen 8443 ssl;
+        ssl_certificate /etc/nginx/tls/tls.crt;
+        ssl_certificate_key /etc/nginx/tls/tls.key;
+        location / {
+          proxy_pass http://zot.zot.svc.cluster.local:5000;
+          proxy_http_version 1.1;
+          proxy_set_header Host $http_host;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          ## Blob uploads and large layer reads are slow, not stuck.
+          proxy_read_timeout 900s;
+          proxy_send_timeout 900s;
+        }
+      }
+    }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: zot-internal
+  namespace: zot
+spec:
+  secretName: zot-internal-tls
+  issuerRef:
+    kind: ClusterIssuer
+    name: letsencrypt-prod
+  dnsNames:
+    - "zot.internal.mdapi.ch"
+  renewBefore: 720h0m0s                # canonical Go-duration form so Fleet sees no drift
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zot-internal
+  namespace: zot
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: zot-internal
+  template:
+    metadata:
+      labels:
+        app: zot-internal
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app: zot-internal
+      containers:
+        - name: nginx
+          ## The same pinned image the PoC stubs use.
+          image: docker.io/nginx/nginx-unprivileged:1.31-alpine-slim@sha256:41186d0f4620ce732fbd36d2119ddc33df5b8e608cebbda849bf46ffbbfa2eaa
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: https
+              containerPort: 8443
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          readinessProbe:
+            tcpSocket:
+              port: https
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+            - name: tls
+              mountPath: /etc/nginx/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: zot-internal
+        - name: tls
+          secret:
+            secretName: zot-internal-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: zot-internal
+  namespace: zot
+spec:
+  type: ClusterIP
+  ## Pinned: the split-horizon record carries this literal address.
+  clusterIP: 10.53.250.10
+  selector:
+    app: zot-internal
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: zot-internal
+  namespace: zot
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: zot-internal

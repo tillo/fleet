@@ -1,0 +1,89 @@
+# Keeps the CRITICAL zot-served images that git pins as ONE `image:` line cached on every
+# node (infra-8f4.68, option A of ~/decision-cards/zot-registry-ceph-dependency-2026-11-21.md):
+# Keycloak (the estate SSO), Unbound (split-horizon DNS), the public BIND nameserver, and
+# OpenBao. zot stores in Ceph RGW, so a Ceph outage stops every zot pull (2026-11-21).
+#
+# ⛔ Each `image:` line below is IDENTICAL to its consumer's line (keycloak/keycloak-deploy.yml,
+# split-horizon/unbound-deploy.yml, nameserver/nameserver-deploy.yml,
+# openbao-bootstrap/openbao-bootstrap-cronjob.yml). These are re-pinned almost daily, so
+# Renovate stays ON for this file: it rewrites every occurrence of a package in one MR, and
+# tests/test_zot_critical_images_are_prepulled.py fails if a consumer line is missing here.
+# Never edit one side alone.
+#
+# A SEPARATE DaemonSet from the seat and recovery pre-pullers: while zot is down THIS
+# pod's rollout stalls, never theirs. Holders are main containers (parallel pulls) running
+# `busybox sleep` from a static busybox staged into an emptyDir (several images are
+# distroless). A running container keeps kubelet image GC (85/80 %) off the image;
+# maxUnavailable 0 + maxSurge 1 keeps the old images until the new ones are pulled.
+# The other critical zot images (oauth2-proxy, redis, VictoriaMetrics) are in
+# zot-critical-live-prepull.yml; alert ZotCriticalImageNotPrepulled covers both.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: zot-critical-image-prepull
+  namespace: jump
+  labels: { app: zot-critical-image-prepull }
+spec:
+  selector:
+    matchLabels: { app: zot-critical-image-prepull }
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels: { app: zot-critical-image-prepull }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 1      # sleep as PID 1 ignores SIGTERM
+      imagePullSecrets:
+        - name: zot-pull                    # zot-pull-secrets bundle (infra-8f4.54)
+      tolerations:
+        - operator: Exists                  # every node, whatever it is tainted with
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: hold
+          emptyDir: { sizeLimit: 8Mi }
+      initContainers:
+        - name: stage-busybox
+          image: docker.io/library/busybox:1.38.0-musl@sha256:d08c8fa1bd2ff48a2e28bab531d5076edf66eed42730a526557206210ebe529c
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/cp", "/bin/busybox", "/hold/busybox"]
+          volumeMounts: [{ name: hold, mountPath: /hold }]
+          securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+          resources: { requests: { cpu: 1m, memory: 2Mi }, limits: { memory: 16Mi } }
+      containers:
+      - name: keycloak
+        image: zot.mdapi.ch/mdapi/keycloak:latest@sha256:1536a9162c10b4fc56e74135fb34ad9e75ed46d3e88c9fbdb183fa3a2c27c372
+        imagePullPolicy: IfNotPresent
+        command: ["/hold/busybox", "sleep", "2147483647"]
+        volumeMounts: [{ name: hold, mountPath: /hold, readOnly: true }]
+        securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+        resources: { requests: { cpu: 1m, memory: 2Mi }, limits: { memory: 16Mi } }
+      - name: unbound
+        image: zot.mdapi.ch/mdapi/unbound:1.26.3-mdapi.1318@sha256:adbdca76f598111aa7b16d5300ee1c75ea7e491e86fddb51554a69f4d92c5540
+        imagePullPolicy: IfNotPresent
+        command: ["/hold/busybox", "sleep", "2147483647"]
+        volumeMounts: [{ name: hold, mountPath: /hold, readOnly: true }]
+        securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+        resources: { requests: { cpu: 1m, memory: 2Mi }, limits: { memory: 16Mi } }
+      - name: nameserver
+        image: zot.mdapi.ch/mdapi/nameserver:9.20.30-mdapi.1397@sha256:5c5ccaeccc71328c41b3f28717a343960de0b2a23357a12c4b8dc21099c07630
+        imagePullPolicy: IfNotPresent
+        command: ["/hold/busybox", "sleep", "2147483647"]
+        volumeMounts: [{ name: hold, mountPath: /hold, readOnly: true }]
+        securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+        resources: { requests: { cpu: 1m, memory: 2Mi }, limits: { memory: 16Mi } }
+      - name: openbao
+        image: zot.mdapi.ch/openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
+        imagePullPolicy: IfNotPresent
+        command: ["/hold/busybox", "sleep", "2147483647"]
+        volumeMounts: [{ name: hold, mountPath: /hold, readOnly: true }]
+        securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } }
+        resources: { requests: { cpu: 1m, memory: 2Mi }, limits: { memory: 16Mi } }

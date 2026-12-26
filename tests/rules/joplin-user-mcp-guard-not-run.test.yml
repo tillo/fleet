@@ -1,0 +1,57 @@
+# JoplinUserMcpGuardNonMemberUnverified (infra-vfzri, o2 row infra-mkoya).
+#
+# f/probe/joplin_user_mcp_guard logs in the non-member canary oauth-canary-b to prove
+# Keycloak's gate refuses it. Every gate deny counts as a failed login, so canary B is
+# locked ~15 min after each run, and Keycloak answers a locked account exactly like a
+# wrong password. The probe then pushes _not_run{check="non_member_denied"} 1 and no
+# _ok series for that check. One such run is a manual run too soon after another, and
+# must stay quiet. Hours of it mean the gate is no longer proven at all (the canary's
+# password or account is broken), and that must alert.
+#
+# The gauge is pushed once an hour and scraped every minute.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1m
+tests:
+- name: one-locked-run-stays-quiet
+  interval: 1m
+  input_series:
+  - series: joplin_user_mcp_guard_not_run{check="non_member_denied",job="joplin_user_mcp_guard"}
+    values: '0x59 1x59 0x239'
+  alert_rule_test:
+  - eval_time: 1h50m
+    groupname: app-batch-jobs.joplin-user-mcp-guard
+    alertname: JoplinUserMcpGuardNonMemberUnverified
+    exp_alerts: []
+  - eval_time: 4h50m
+    groupname: app-batch-jobs.joplin-user-mcp-guard
+    alertname: JoplinUserMcpGuardNonMemberUnverified
+    exp_alerts: []
+
+- name: three-hours-unverified-alerts
+  interval: 1m
+  input_series:
+  - series: joplin_user_mcp_guard_not_run{check="non_member_denied",job="joplin_user_mcp_guard"}
+    values: '0x59 1x299'
+  alert_rule_test:
+  - eval_time: 3h50m
+    groupname: app-batch-jobs.joplin-user-mcp-guard
+    alertname: JoplinUserMcpGuardNonMemberUnverified
+    exp_alerts: []
+  - eval_time: 4h10m
+    groupname: app-batch-jobs.joplin-user-mcp-guard
+    alertname: JoplinUserMcpGuardNonMemberUnverified
+    exp_alerts:
+    - exp_labels:
+        alertname: JoplinUserMcpGuardNonMemberUnverified
+        check: non_member_denied
+        job: joplin_user_mcp_guard
+        service: joplin-mcp-user
+        namespace: joplin-mcp-user
+        severity: warning
+        component: Security
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "Per-user Joplin guard: the non-member gate has not been tested for 3 h (canary B cannot log in)"
+        description: "oauth-canary-b has been turned away at the Keycloak login form on\nevery run for 3 h, so nothing proves that a person outside\ncn=ChatNotes is still refused. The probe's `NOT-RUN\ncheck=non_member_denied` line:\n\n  https://windmill.mdapi.ch/runs?path=f/probe/joplin_user_mcp_guard\n\nRead the user's brute-force state (admin API\nattack-detection/brute-force/users/<id>, realm tilloch). If it is\nnot locked, its password in LDAP no longer matches Akeyless\n/mdapi/mail/oauth-canary-b/password, or the account is disabled.\n"

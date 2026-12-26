@@ -1,0 +1,62 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: threadfin
+  namespace: tv
+spec:
+  selector:
+    matchLabels:
+      app: threadfin
+  ## STOPPED 2026-12-14 (infra-ufnp6.6, infra-qauj4, user decision): threadfin is a
+  ## mdapi-low burster (2-4.4 GiB RSS per pod over 7 d, ~75 pods). Its +2.5 GiB burst
+  ## on quo at 2026-12-13 23:04Z set off a node memory/sda-refault stall that failed
+  ## 14 probes estate-wide. Plex live TV (pms -> threadfin) is down while this is 0.
+  ## Turn it back on with replicas: 1 only once the big nodes have page-cache margin.
+  replicas: 0
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: threadfin
+    spec:
+      ## SA tv/default holds no Role and the app has no Kubernetes client:
+      ## the token is unused (infra-p6q07.6).
+      automountServiceAccountToken: false
+      priorityClassName: mdapi-low
+      containers:
+      - name: threadfin
+        image: zot.mdapi.ch/mdapi/threadfin:latest@sha256:649c0d8c44bcf7fc59361a51165aa99edb0db9ca991f2acf1fb32b044873f042
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 34400
+        resources:
+          requests:
+            cpu: 100m
+            memory: 2Gi
+          # Bumped 3Gi → 6Gi on 2026-05-15 after OOMKilled crashloop
+          # (26 restarts in 2h). XMLTV parse pass loads 15 k channels +
+          # 40 k+ programs into memory at peak; 3 Gi was sometimes
+          # enough but not always. 6 Gi gives generous headroom for
+          # provider feed growth.
+          limits:
+            cpu: 1
+            memory: 6Gi
+        env:
+        - name: TZ
+          value: Europe/Zurich
+        - name: PUID
+          value: '1001'
+        - name: PGID
+          value: '1001'
+        - name: THREADFIN_PORT
+          value: '34400'
+        volumeMounts:
+        - name: threadfin-config
+          mountPath: /home/threadfin/conf
+      volumes:
+      - name: threadfin-config
+        persistentVolumeClaim:
+          claimName: threadfin-config
+      imagePullSecrets:
+      - name: zot-pull

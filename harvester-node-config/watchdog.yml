@@ -1,0 +1,58 @@
+# systemd drives the hardware watchdog (infra-nqfj).
+#
+# RuntimeWatchdogSec=120: a hung kernel is hardware-reset within ~2 min instead of sitting frozen
+# (the panic-on-ERST hang that froze qua 2026-06-07). On a node without /dev/watchdog0 systemd
+# logs and carries on. 95b_lockup_panic.yaml (lockup-panic.yml) turns soft hangs into panics so
+# this watchdog actually fires.
+#
+# A 9 s pretimeout (RuntimeWatchdogPreSec), GATED on kdumptimeout (infra-m42.10, 2026-11-21;
+# gate 2026-12-13). hpwdt raises an NMI that panics 9 s before the reset, so the panic gets time
+# to write its trace to ERST. But with hpwdt.kdumptimeout=-1 (the default; read-only, boot-time)
+# its NMI handler calls hpwdt_stop() BEFORE panicking (v6.12 drivers/watchdog/hpwdt.c), so a
+# panic that hangs writing ERST leaves the node with no hardware reset: qui and quo, 2026-09-03,
+# ~55 min. The boot stage therefore writes RuntimeWatchdogPreSec=9s to /run ONLY when
+# /sys/module/hpwdt/parameters/kdumptimeout reads >= 0, and removes the drop-in otherwise. A node
+# arms itself at the first boot after `hpwdt.kdumptimeout=0` is appended to /oem/grubenv
+# third_party_kernel_args; no file can arm the pretimeout while the driver would stop the
+# watchdog. tests/test_freeze_capture_leaves_the_box.py runs both branches of the gate.
+#
+# ADOPTED, not new: /etc/systemd/system.conf.d/10-watchdog.conf is still byte-identical to the
+# hand-placed /oem/95_watchdog.yaml found on all four nodes on 2026-10-27 (sha256 86d81b82...),
+# plus the two "Managed by" lines. The boot stage gained the gated pretimeout command on
+# 2026-12-13; the /etc file did not change.
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-watchdog
+spec:
+  matchSelector:
+    harvesterhci.io/managed: "true"
+  filename: 95_watchdog.yaml
+  contents: |
+    # Managed by CloudInit mdapi-watchdog (fleet harvester-node-config/watchdog.yml).
+    # harvester-node-manager reverts local edits: change it in git.
+    name: "hardware watchdog: systemd drives hpwdt /dev/watchdog0 so a hung kernel (e.g. the panic-on-ERST hang that froze qua 2026-06-07) is hardware-reset within ~2min instead of frozen indefinitely. RuntimeWatchdogSec=120, plus a 9 s pretimeout only when hpwdt.kdumptimeout>=0."
+    stages:
+      boot:
+        - name: "enable systemd runtime watchdog (hpwdt)"
+          files:
+            - path: /etc/systemd/system.conf.d/10-watchdog.conf
+              permissions: 0644
+              content: |
+                [Manager]
+                RuntimeWatchdogSec=120
+                RebootWatchdogSec=10min
+          commands:
+            - |
+              # Arm the 9 s pretimeout only when the driver no longer stops the
+              # watchdog before panicking (header of this file). kdumptimeout is
+              # 0444 and boot-time only, so this is re-evaluated at every boot.
+              kdt="$(cat "${KDUMPTIMEOUT_PATH:-/sys/module/hpwdt/parameters/kdumptimeout}" 2>/dev/null)"
+              runconf="${SYSTEMD_RUN_CONF:-/run/systemd/system.conf.d}"
+              if [ -n "$kdt" ] && [ "$kdt" -ge 0 ] 2>/dev/null; then
+                mkdir -p "$runconf"
+                printf '[Manager]\nRuntimeWatchdogPreSec=9s\n' > "$runconf/20-pretimeout.conf"
+              else
+                rm -f "$runconf/20-pretimeout.conf"
+              fi
+              systemctl daemon-reexec || true

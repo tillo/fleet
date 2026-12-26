@@ -1,0 +1,43 @@
+# ENFORCING ingress fence for Paperless kustodyan's valkey.
+# Replaces learn.paperless-kustodyan-valkey (infra-92dar; user baseline 2026-12-03: every database is fenced).
+# Learn window 2026-12-03 -> 12-16 (from 12-07 for the fences fleet !3493 moved), attributed
+# only in node-hours with no replayed rows (~/database-netpol-analysis-20261216.md).
+# Callers seen, each backed by config:
+#   paperless-kustodyan -> 6379; o2-dbmetrics-collector -> 6379
+# One-hour bursts from unrelated pods (showcase, harvester-webhook, descheduler, CI runners...)
+# were pod-IP reuse or replayed rows, not callers. Order 500; ends in Log + Deny so a block is
+# answerable in netpol_flows. Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.paperless-kustodyan-valkey
+  namespace: paperless-kustodyan
+spec:
+  order: 500
+  selector: app == "paperless-kustodyan-valkey"
+  types:
+    - Ingress
+  ingress:
+    # Paperless kustodyan.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app == "paperless-kustodyan"
+      destination:
+        ports: [6379]
+    # OpenObserve dbmetrics collector (otelcol receivers).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "openobserve"
+        selector: app.kubernetes.io/name == "o2-dbmetrics-collector"
+      destination:
+        ports: [6379]
+    # Edge DAST probes every database port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

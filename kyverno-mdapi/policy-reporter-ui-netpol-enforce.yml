@@ -1,0 +1,44 @@
+# ENFORCING (bead infra-ckjqo). The Kyverno Policy Reporter UI (policy-reporter.mdapi.ch)
+# has no login of its own: oauth2-proxy-admin at the edge is its only gate, and without
+# this fence any pod could read every policy violation on the cluster.
+#
+# Written from learn.kyverno-isolation, which has logged every caller of ns kyverno since
+# 2026-12-03: the UI's current pod (up since 2026-12-19) received ZERO connections from
+# anything that policy logs, while a probe from the jump pod on 2026-12-24 did leave a row,
+# so the capture was not blind. Its only legitimate caller is the edge:
+#   1. rke2-ingress-nginx, its PROXY clone edge-pp-nginx, rke2-traefik (1.9 dual list)
+#   2. the eg-edge Envoy, for when the host moves off nginx
+#   3. Log then Deny: anything else is refused and leaves a netpol_flows row.
+# Kubelet probes are not policed (host -> local workload without a HostEndpoint).
+# Order 500 runs before learn.kyverno-isolation (600), whose trailing Allow would
+# otherwise admit everything. Egress stays with that learn policy.
+#
+# Revert: git revert this change (Fleet re-creates the object; a kubectl delete buys ~90 s).
+# Pinned by tests/test_policy_reporter_ui_enforce_policy.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.policy-reporter-ui
+  namespace: kyverno
+spec:
+  order: 500
+  selector: app.kubernetes.io/name == "policy-reporter-ui" && app.kubernetes.io/instance == "policy-reporter"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "edge-pp-nginx", "rke2-traefik"}
+      destination:
+        ports: [8080]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "eg-edge"
+        selector: gateway.envoyproxy.io/owning-gateway-name == "edge"
+      destination:
+        ports: [8080]
+    - action: Log
+    - action: Deny

@@ -1,0 +1,35 @@
+# LEARN MODE: logs every new INBOUND connection to Frigate (UI 5000, RTSP 8554, go2rtc 1984) that does not come
+# from an edge proxy, and blocks NOTHING (bead infra-ckjqo).
+# Why: the login for this app lives only at the edge (oauth2-proxy / basic auth / eg-edge
+# ext_authz); an unauthenticated GET at the Service returned the full UI on 2026-12-04, so
+# any pod in the cluster is its admin. This window names the in-cluster callers an
+# enforcing allow-list must admit. After >= 7 days: /netpol-learn-analyse frigate, then
+# replace this file with a hand-written enforce.frigate ending in Log + Deny, in the same
+# change that deletes it.
+# Pre-allowed unlogged (known callers, the bulk of the traffic): rke2-ingress-nginx and
+# its PROXY clone edge-pp-nginx, rke2-traefik (1.9 dual list) and the eg-edge Envoy.
+# ⛔ MUST NOT BLOCK: keep Log then the trailing unconditional Allow.
+# Test: tests/test_ckjqo_sso_app_learn_policies_never_block.py
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: learn.frigate
+  namespace: frigate
+spec:
+  order: 500
+  selector: app == "frigate"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "edge-pp-nginx", "rke2-traefik"}
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "eg-edge"
+        selector: gateway.envoyproxy.io/owning-gateway-name == "edge"
+    - action: Log
+    - action: Allow

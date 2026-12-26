@@ -1,0 +1,71 @@
+## Barman archive for shortlinks-pg, to its own Ceph RGW bucket over TLS.
+##
+## The `data:` block is NOT optional: left off, CNPG applies one upload worker and
+## no base-backup compression, and `wal.compression` is a different key that makes
+## the config look complete (5 of 6 clusters shipped that way; ha-recorder grew
+## 1.68 TiB for a 17 GB database).
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: shortlinks-pg
+  namespace: shortlinks
+spec:
+  configuration:
+    destinationPath: s3://cnpg-shortlinks-pg
+    endpointURL: https://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:443
+    endpointCA:
+      name: rgw-transit-ca
+      key: ca.crt
+    s3Credentials:
+      accessKeyId:
+        name: cnpg-shortlinks-pg
+        key: AWS_ACCESS_KEY_ID
+      secretAccessKey:
+        name: cnpg-shortlinks-pg
+        key: AWS_SECRET_ACCESS_KEY
+      region:
+        name: cnpg-rgw-region
+        key: REGION
+    data:
+      compression: gzip
+      jobs: 1
+    wal:
+      compression: gzip
+  ## Retention lives on the STORE with the plugin; left off, nothing prunes.
+  retentionPolicy: "14d"
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: shortlinks-pg-daily
+  namespace: shortlinks
+spec:
+  schedule: "0 40 3 * * *"
+  backupOwnerReference: self
+  ## WAL archiving alone is not a backup: take the first base backup now.
+  immediate: true
+  cluster:
+    name: shortlinks-pg
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+---
+## Creates the bucket AND a credential scoped to it (secret cnpg-shortlinks-pg).
+## The offsite grant is declared here so Rook owns it: the OBC reconciler deletes
+## any bucket policy it does not declare.
+##
+## ⚠️ The bucket is also named in the Windmill variable
+## g/all/RGW_OFFSITE_ENCRYPT_BUCKETS, so the off-site copy is written encrypted.
+## That is deliberate: a barman dump of this database contains the mesh invite
+## links themselves. The standing rule is satisfied — the crypt material is on the
+## recovery card in the operator's password manager, outside this estate.
+apiVersion: objectbucket.io/v1alpha1
+kind: ObjectBucketClaim
+metadata:
+  name: cnpg-shortlinks-pg
+  namespace: shortlinks
+spec:
+  bucketName: cnpg-shortlinks-pg
+  storageClassName: ceph-bucket
+  additionalConfig:
+    bucketPolicy: '{"Version":"2012-10-17","Statement":[{"Sid":"OffsiteSweepRead","Effect":"Allow","Principal":{"AWS":["arn:aws:iam:::user/offsite"]},"Action":["s3:ListBucket","s3:GetObject"],"Resource":["arn:aws:s3:::cnpg-shortlinks-pg","arn:aws:s3:::cnpg-shortlinks-pg/*"]}]}'

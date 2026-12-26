@@ -1,0 +1,111 @@
+# Envoy Gateway edge WAF canary (bead infra-qwet.7). Same contract as the nginx
+# rules (WafNotEnforcing / WafCanaryBlind) but keyed on the `edge` label, so a
+# second edge is watched without touching the nginx rules: the canary 2xx/3xx
+# while its control succeeds = the WAF on THAT edge stopped enforcing.
+rule_files:
+- monitoring-rules/11-blackbox-alerts.yml
+evaluation_interval: 1m
+tests:
+- name: eg-canary-passes-through-fires
+  interval: 5m
+  input_series:
+  - series: probe_http_status_code{probe="eg-waf-canary",edge="envoy-gateway"}
+    values: '200x8'
+  - series: probe_success{probe="eg-waf-canary",edge="envoy-gateway"}
+    values: '0x8'
+  - series: probe_success{probe="eg-waf-canary-control",edge="envoy-gateway"}
+    values: '1x8'
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: app-blackbox.waf-edges
+    alertname: EdgeWafNotEnforcing
+    exp_alerts:
+    - exp_labels:
+        edge: envoy-gateway
+        service: envoy-gateway
+        namespace: eg-poc
+        severity: info
+        component: Platform
+        subsystem: waf
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "WAF on edge envoy-gateway is not enforcing: the CRS canary got HTTP 200 instead of 403"
+        description: "The eg-waf-canary probe sends the estate canary payload through the\nenvoy-gateway edge and it was answered 2xx/3xx for >15m while the control\nrequest on the same edge succeeds. Likely: the wasm WAF policy is Invalid\n(image fetch, Lua/feature gate, missing CRS Includes) or detached from the route.\nCheck:\n  kubectl --context mdapi-prod-direct -n eg-poc get envoyextensionpolicy -o wide\n  DOM=eg.mdapi.ch VIP=192.168.1.67 ~/kgw-poc/matrix.sh\nMemory: envoy_gateway_v110_lua_off_oom_wasm_via_vip_2026_11_30.\n"
+- name: eg-canary-blocked-is-silent
+  interval: 5m
+  input_series:
+  - series: probe_http_status_code{probe="eg-waf-canary",edge="envoy-gateway"}
+    values: '403x8'
+  - series: probe_success{probe="eg-waf-canary",edge="envoy-gateway"}
+    values: '1x8'
+  - series: probe_success{probe="eg-waf-canary-control",edge="envoy-gateway"}
+    values: '1x8'
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: app-blackbox.waf-edges
+    alertname: EdgeWafNotEnforcing
+    exp_alerts: []
+- name: eg-edge-down-is-not-a-waf-fault
+  interval: 5m
+  input_series:
+  - series: probe_http_status_code{probe="eg-waf-canary",edge="envoy-gateway"}
+    values: '0x8'
+  - series: probe_success{probe="eg-waf-canary",edge="envoy-gateway"}
+    values: '0x8'
+  - series: probe_success{probe="eg-waf-canary-control",edge="envoy-gateway"}
+    values: '0x8'
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: app-blackbox.waf-edges
+    alertname: EdgeWafNotEnforcing
+    exp_alerts: []
+- name: nginx-canary-does-not-trip-the-edge-rule
+  interval: 5m
+  input_series:
+  - series: probe_http_status_code{probe="waf-canary"}
+    values: '200x8'
+  - series: probe_success{probe="waf-canary-control"}
+    values: '1x8'
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: app-blackbox.waf-edges
+    alertname: EdgeWafNotEnforcing
+    exp_alerts: []
+- name: eg-canary-absent-is-blind
+  interval: 5m
+  input_series:
+  - series: probe_success{probe="eg-waf-canary-control",edge="envoy-gateway"}
+    values: '1x12'
+  alert_rule_test:
+  - eval_time: 50m
+    groupname: app-blackbox.waf-edges
+    alertname: EdgeWafCanaryBlind
+    exp_alerts:
+    - exp_labels:
+        probe: eg-waf-canary
+        edge: envoy-gateway
+        service: envoy-gateway
+        namespace: eg-poc
+        severity: info
+        component: Platform
+        subsystem: waf
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "WAF canary on an edge is blind: enforcement is not being checked"
+        description: "A canary probe of a non-nginx edge is absent or keeps failing for a\nreason other than a pass-through (timeout, 5xx, 000). EdgeWafNotEnforcing\ncannot fire meanwhile. Probes: monitoring-rules/10-blackbox-probes.yml\n(eg-waf-canary, eg-waf-canary-control).\n"
+- name: eg-canary-healthy-is-not-blind
+  interval: 5m
+  input_series:
+  - series: probe_http_status_code{probe="eg-waf-canary",edge="envoy-gateway"}
+    values: '403x16'
+  - series: probe_success{probe="eg-waf-canary",edge="envoy-gateway"}
+    values: '1x16'
+  - series: probe_success{probe="eg-waf-canary-control",edge="envoy-gateway"}
+    values: '1x16'
+  alert_rule_test:
+  - eval_time: 75m
+    groupname: app-blackbox.waf-edges
+    alertname: EdgeWafCanaryBlind
+    exp_alerts: []

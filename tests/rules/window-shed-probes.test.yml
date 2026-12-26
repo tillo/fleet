@@ -1,0 +1,107 @@
+# A node-window shed (~/bin/window_shed.py, infra-8f4.74) takes ~9 first-party probes down
+# on purpose: tv's *arr UIs, chat/search, stream. While shed, the script pushes
+# window_shed_host{host=...} for each host it took down. Those probes must not count toward
+# the estate-wide outage threshold (10), or a single unrelated failure during the window
+# would hold back every per-target alert and page each component critical on the
+# status page. The per-target alerts of shed probes are silenced in Alertmanager by the
+# script itself. A shed left in place for 12h raises WindowShedForgotten.
+rule_files:
+- monitoring-rules/11-blackbox-alerts.yml
+- monitoring-rules/100-node-maintenance.yml
+evaluation_interval: 1m
+tests:
+- name: shed-probes-do-not-count-toward-the-estate-wide-threshold
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Media",team="mdapi",instance="https://media0.example",probe="pmedia0"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media1.example",probe="pmedia1"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media2.example",probe="pmedia2"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media3.example",probe="pmedia3"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media4.example",probe="pmedia4"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media5.example",probe="pmedia5"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media6.example",probe="pmedia6"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media7.example",probe="pmedia7"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media8.example",probe="pmedia8"}
+    values: 1x2 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites0.example/path",probe="pwebsites0"}
+    values: 1x2 0x60
+  - series: window_shed_host{job="window_shed",host="media0.example"}
+    values: 1x63
+  - series: window_shed_host{job="window_shed",host="media1.example"}
+    values: 1x63
+  alert_rule_test:
+  - eval_time: 15m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbesWidespreadFailing
+    exp_alerts: []
+  metricsql_expr_test:
+  - expr: estate:widespread_outage:active
+    eval_time: 15m
+    exp_samples: []
+- name: the-same-ten-probes-without-a-shed-are-still-an-estate-wide-event
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Media",team="mdapi",instance="https://media0.example",probe="pmedia0"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media1.example",probe="pmedia1"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media2.example",probe="pmedia2"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media3.example",probe="pmedia3"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media4.example",probe="pmedia4"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media5.example",probe="pmedia5"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media6.example",probe="pmedia6"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media7.example",probe="pmedia7"}
+    values: 1x2 0x60
+  - series: probe_success{component="Media",team="mdapi",instance="https://media8.example",probe="pmedia8"}
+    values: 1x2 0x60
+  - series: probe_success{component="Websites",team="mdapi",instance="https://websites0.example/path",probe="pwebsites0"}
+    values: 1x2 0x60
+  metricsql_expr_test:
+  - expr: estate:widespread_outage:active
+    eval_time: 15m
+    exp_samples:
+    - labels: 'estate:widespread_outage:active'
+      value: 10
+- name: a-shed-older-than-12h-is-forgotten
+  interval: 1m
+  input_series:
+  - series: push_time_seconds{job="window_shed"}
+    values: 946684800x800
+  alert_rule_test:
+  - eval_time: 11h
+    groupname: estate.node-maintenance
+    alertname: WindowShedForgotten
+    exp_alerts: []
+  - eval_time: 12h30m
+    groupname: estate.node-maintenance
+    alertname: WindowShedForgotten
+    exp_alerts:
+    - exp_labels:
+        job: window_shed
+        service: window-shed
+        namespace: tv
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "A node-window shed has been in place for 12h+"
+        description: |
+          ~/bin/window_shed.py shed scaled the window list to 0 (tv, CI builders, dast,
+          kagent, defectdojo, dependency-track, kgw-poc, openwebui, stream) and nothing has
+          restored it. On the jump seat:
+            ~/bin/window_shed.py status    # which node, which bead, what is still shed
+            ~/bin/window_shed.py restore   # once the window is really over

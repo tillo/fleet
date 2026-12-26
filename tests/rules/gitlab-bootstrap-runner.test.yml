@@ -1,0 +1,143 @@
+# app-gitlab.runner (infra-3rm.39): the shared bootstrap runner is up but takes no jobs.
+# Fast arm: its request_job polls stop getting a 2xx (token revoked = 403, GitLab
+# unreachable = -1, a hung poller sends nothing, a blind scrape has no series).
+# Slow arm: no job pod created in bootstrap for 6h (also catches a PAUSED runner,
+# which keeps getting 204 "no job").
+rule_files:
+- monitoring-rules/03-gitlab.yml
+evaluation_interval: 1m
+tests:
+- name: a-polling-runner-stays-quiet
+  interval: 1m
+  input_series:
+  - series: gitlab_runner_api_request_statuses_total{namespace="bootstrap",pod="r",exported_endpoint="request_job",status="204"}
+    values: 0+20x60
+  - series: gitlab_runner_api_request_statuses_total{namespace="bootstrap",pod="r",exported_endpoint="request_job",status="201"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 50m
+    groupname: app-gitlab.runner
+    alertname: GitLabBootstrapRunnerNotPolling
+    exp_alerts: []
+- name: a-revoked-token-fires-within-20m
+  interval: 1m
+  input_series:
+  - series: gitlab_runner_api_request_statuses_total{namespace="bootstrap",pod="r",exported_endpoint="request_job",status="204"}
+    values: 0+20x10 200x50
+  - series: gitlab_runner_api_request_statuses_total{namespace="bootstrap",pod="r",exported_endpoint="request_job",status="403"}
+    values: 0x10 0+20x50
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: app-gitlab.runner
+    alertname: GitLabBootstrapRunnerNotPolling
+    exp_alerts: []
+  - eval_time: 35m
+    groupname: app-gitlab.runner
+    alertname: GitLabBootstrapRunnerNotPolling
+    exp_alerts:
+    - exp_labels:
+        service: gitlab-gitlab-runner
+        namespace: bootstrap
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: GitLab bootstrap runner got no 2xx from request_job for 15m (CI jobs are not being picked up)
+        description: 'The shared runner bootstrap/gitlab-gitlab-runner is not getting jobs from GitLab.
+
+          See what it gets instead:
+
+          `sum by (status) (increase(gitlab_runner_api_request_statuses_total{namespace="bootstrap",exported_endpoint="request_job"}[15m]))`
+
+          403 = runner token revoked or runner deleted (re-register, update the runner Secret);
+
+          -1 = GitLab unreachable from the runner; no series at all = the poller hung or
+
+          the VMPodScrape gitlab-bootstrap-runner is blind (check the pod''s :9252/metrics).
+
+          `kubectl -n bootstrap logs deploy/gitlab-gitlab-runner --tail 50` names the error.
+
+          '
+- name: a-blind-scrape-fires
+  interval: 1m
+  input_series:
+  - series: gitlab_runner_api_request_statuses_total{namespace="gitlab-runner-builder",pod="spot",exported_endpoint="request_job",status="204"}
+    values: 0+20x60
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-gitlab.runner
+    alertname: GitLabBootstrapRunnerNotPolling
+    exp_alerts:
+    - exp_labels:
+        service: gitlab-gitlab-runner
+        namespace: bootstrap
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: GitLab bootstrap runner got no 2xx from request_job for 15m (CI jobs are not being picked up)
+        description: 'The shared runner bootstrap/gitlab-gitlab-runner is not getting jobs from GitLab.
+
+          See what it gets instead:
+
+          `sum by (status) (increase(gitlab_runner_api_request_statuses_total{namespace="bootstrap",exported_endpoint="request_job"}[15m]))`
+
+          403 = runner token revoked or runner deleted (re-register, update the runner Secret);
+
+          -1 = GitLab unreachable from the runner; no series at all = the poller hung or
+
+          the VMPodScrape gitlab-bootstrap-runner is blind (check the pod''s :9252/metrics).
+
+          `kubectl -n bootstrap logs deploy/gitlab-gitlab-runner --tail 50` names the error.
+
+          '
+- name: new-job-pods-keep-the-slow-arm-quiet
+  interval: 1m
+  input_series:
+  - series: kube_pod_created{namespace="bootstrap",pod="runner-a"}
+    values: 946684800x480
+  - series: kube_pod_created{namespace="bootstrap",pod="runner-b"}
+    values: _x349 946705800x130
+  alert_rule_test:
+  - eval_time: 7h
+    groupname: app-gitlab.runner
+    alertname: GitLabBootstrapRunnerNoJobs
+    exp_alerts: []
+- name: six-hours-without-a-job-pod-fires
+  interval: 1m
+  input_series:
+  - series: kube_pod_created{namespace="bootstrap",pod="runner-a"}
+    values: 946684800x480
+  - series: kube_pod_created{namespace="bootstrap",pod="gitlab-gitlab-runner-x"}
+    values: 946700000x480
+  alert_rule_test:
+  - eval_time: 5h
+    groupname: app-gitlab.runner
+    alertname: GitLabBootstrapRunnerNoJobs
+    exp_alerts: []
+  - eval_time: 6h20m
+    groupname: app-gitlab.runner
+    alertname: GitLabBootstrapRunnerNoJobs
+    exp_alerts:
+    - exp_labels:
+        service: gitlab-gitlab-runner
+        namespace: bootstrap
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: GitLab bootstrap runner started no CI job pod for 6h
+        description: 'No `runner-*` job pod was created in bootstrap for 6 hours, against ~1,760 a day
+
+          normally. If GitLabBootstrapRunnerNotPolling is quiet too, the runner is
+
+          polling and getting "no job": check in GitLab Admin > Runners whether it is
+
+          PAUSED, or whether its tags no longer match the jobs that are pending.
+
+          Otherwise follow GitLabBootstrapRunnerNotPolling.
+
+          '

@@ -1,0 +1,43 @@
+# ENFORCING ingress fence for Nextcloud AIO's Redis.
+# Replaces learn.nextcloud-aio-redis (infra-92dar; user baseline 2026-12-03: every database is fenced).
+# Learn window 2026-12-03 -> 12-16 (from 12-07 for the fences fleet !3493 moved), attributed
+# only in node-hours with no replayed rows (~/database-netpol-analysis-20261216.md).
+# Callers seen, each backed by config:
+#   nextcloud-aio-nextcloud -> 6379 every hour; notify-push -> 6379; o2-dbmetrics-collector -> 6379
+# One-hour bursts from unrelated pods (showcase, harvester-webhook, descheduler, CI runners...)
+# were pod-IP reuse or replayed rows, not callers. Order 500; ends in Log + Deny so a block is
+# answerable in netpol_flows. Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.nextcloud-aio-redis
+  namespace: nextcloud
+spec:
+  order: 500
+  selector: io.kompose.service == "nextcloud-aio-redis"
+  types:
+    - Ingress
+  ingress:
+    # Nextcloud and notify-push.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: io.kompose.service in {"nextcloud-aio-nextcloud", "nextcloud-aio-notify-push"}
+      destination:
+        ports: [6379]
+    # OpenObserve dbmetrics collector (otelcol receivers).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "openobserve"
+        selector: app.kubernetes.io/name == "o2-dbmetrics-collector"
+      destination:
+        ports: [6379]
+    # Edge DAST probes every database port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

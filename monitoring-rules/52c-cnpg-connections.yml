@@ -1,0 +1,57 @@
+## CNPG connection saturation (infra-m08j4.6).
+##
+## Found by the Postgres (CNPG) dashboard 2026-12-03: openfga/openfga-pg ran at up
+## to 96 % of max_connections (50) and spent ~10 h of 7 days above 90 %. At 100 %
+## Postgres refuses new connections ("too many clients already") and OpenFGA authz
+## checks fail. No rule read cnpg_backends_total, so nothing fired.
+##
+## Primary only: a standby holds read-only sessions and inherits the primary's
+## max_connections, so its ratio says nothing about whether writes get a slot.
+## cnpg_collector_up is the only CNPG series carrying `cluster`; joined on
+## (namespace, pod) as in 52b.
+##
+## Calibrated on VictoriaMetrics 2026-12-01..12-08 (5 min steps, primaries): openfga
+## above 0.90 in 60 samples, every other cluster at most 0.90 (ha-recorder-pg) and
+## the next 0.78 (grafana-pg). for: 30m keeps a rollout's brief extra pool quiet.
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-cnpg-connections
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: cnpg-connections.saturation
+      rules:
+        - alert: CnpgConnectionsNearLimit
+          expr: |
+            (
+              (
+                sum by (namespace, pod) (cnpg_backends_total)
+                / on (namespace, pod)
+                max by (namespace, pod) (cnpg_pg_settings_setting{name="max_connections"})
+              )
+              and on (namespace, pod) (max by (namespace, pod) (cnpg_pg_replication_in_recovery) == 0)
+            )
+            * on (namespace, pod) group_left (cluster)
+            group by (namespace, pod, cluster) (cnpg_collector_up)
+            > 0.9
+          for: 30m
+          labels:
+            service: '{{ $labels.cluster }}'
+            severity: warning
+            component: Storage
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "CNPG {{ $labels.namespace }}/{{ $labels.cluster }}: the primary uses {{ $value | humanizePercentage }} of max_connections"
+            description: |
+              The primary {{ $labels.namespace }}/{{ $labels.pod }} holds {{ $value | humanizePercentage }} of max_connections. At 100% Postgres
+              refuses new connections with "too many clients already", and the application fails
+              whatever it was doing. See who holds them:
+                kubectl -n {{ $labels.namespace }} exec {{ $labels.pod }} -c postgres -- psql -c "select usename, application_name, state, count(*) from pg_stat_activity group by 1,2,3 order by 4 desc"
+              Fix the side that grew: cap the application's connection pool below the limit
+              (per replica, counting a rollout's extra pod), or raise max_connections in the
+              Cluster's postgresql.parameters (a restart, done by CNPG with a switchover).

@@ -1,0 +1,86 @@
+# PINNED render of this chart bundle's HTTPRoute, Ingress and the Services
+# they name, labels dropped (infra-qwet.18). Read by tests/test_edge_hosts.py
+# and the fence test; CI fails when it drifts from `helm template`. Re-pin with
+# tools/ci/edge_chart_pins.py --rendered <dir> --write horizon
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/modsecurity-transaction-id: $request_id
+  name: horizon
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: horizon.mdapi.ch
+    http:
+      paths:
+      - backend:
+          service:
+            name: horizon
+            port:
+              name: http
+        path: /
+        pathType: Prefix
+  tls:
+  - hosts:
+    - horizon.mdapi.ch
+    secretName: horizon.mdapi.ch-tls
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    nginx.ingress.kubernetes.io/auth-tls-pass-certificate-to-upstream: 'true'
+    nginx.ingress.kubernetes.io/auth-tls-secret: horizon/est-client-ca
+    nginx.ingress.kubernetes.io/auth-tls-verify-client: optional
+    nginx.ingress.kubernetes.io/auth-tls-verify-depth: '2'
+  name: horizon-acme
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: horizon.mdapi.ch
+    http:
+      paths:
+      - backend:
+          service:
+            name: horizon
+            port:
+              name: http
+        path: /acme
+        pathType: Prefix
+      - backend:
+          service:
+            name: horizon
+            port:
+              name: http
+        path: /.well-known/est
+        pathType: Prefix
+  tls:
+  - hosts:
+    - horizon.mdapi.ch
+    secretName: horizon.mdapi.ch-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: horizon
+spec:
+  ports:
+  - name: http
+    port: 9000
+    protocol: TCP
+    targetPort: http
+  - name: https
+    port: 9443
+    protocol: TCP
+    targetPort: https
+  - name: kamon
+    port: 9095
+    protocol: TCP
+    targetPort: 9095
+  selector:
+    app.kubernetes.io/instance: horizon
+    app.kubernetes.io/name: horizon
+  type: ClusterIP

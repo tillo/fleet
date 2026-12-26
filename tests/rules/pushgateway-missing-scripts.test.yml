@@ -1,0 +1,48 @@
+# PushgatewayMissingScripts vs one failed pushgateway scrape (infra-te3rj).
+#
+# WHY (2026-12-21): the pushgateway scrape hits its 10 s timeout now and then (median
+# 0.09 s, 7 timeouts 2026-12-19..21). One failed scrape writes staleness markers for
+# every *_last_run_timestamp_seconds series, so absent() is true for that single
+# evaluation and the rule, which had no `for:`, fired for 30-60 s each time: 6 O2
+# incidents in 7 days. The rule exists for "nothing has pushed for a long time", so a
+# gap of one scrape must stay silent and a real, lasting absence must still fire.
+#
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/16-monitor-the-monitoring.yml
+evaluation_interval: 1m
+tests:
+# The 2026-12-21 shape: one scrape missing, pushgateway up for days. Silent.
+- name: one-missed-scrape-is-silent
+  interval: 1m
+  input_series:
+  - series: backup_last_run_timestamp_seconds{job="pushgateway",exported_job="backup"}
+    values: '946684800x9 stale 946684800x20'
+  - series: kube_pod_start_time{namespace="monitoring",pod="pushgateway-abc"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: meta-monitoring.workload
+    alertname: PushgatewayMissingScripts
+    exp_alerts: []
+
+# Nothing pushing for good. Fires.
+- name: lasting-absence-fires
+  interval: 1m
+  input_series:
+  - series: kube_pod_start_time{namespace="monitoring",pod="pushgateway-abc"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 40m
+    groupname: meta-monitoring.workload
+    alertname: PushgatewayMissingScripts
+    exp_alerts:
+    - exp_labels:
+        service: vmagent-mdapi
+        namespace: monitoring
+        severity: info
+        component: Platform
+        team: mdapi
+      exp_annotations:
+        summary: "pushgateway has no jobs pushing"
+        description: "Pushgateway is up but no batch jobs are publishing *_last_run_timestamp_seconds. Either nothing's been migrated yet, or every script has stopped running."

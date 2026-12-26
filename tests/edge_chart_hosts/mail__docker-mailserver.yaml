@@ -1,0 +1,55 @@
+# PINNED render of this chart bundle's HTTPRoute, Ingress and the Services
+# they name, labels dropped (infra-qwet.18). Read by tests/test_edge_hosts.py
+# and the fence test; CI fails when it drifts from `helm template`. Re-pin with
+# tools/ci/edge_chart_pins.py --rendered <dir> --write mail__docker-mailserver
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/auth-response-headers: Authorization
+    nginx.ingress.kubernetes.io/auth-signin: https://auth.mdapi.ch/admin/oauth2/start?rd=https://$host$escaped_request_uri
+    nginx.ingress.kubernetes.io/auth-url: http://oauth2-proxy-admin.oauth2-proxy.svc.cluster.local/admin/oauth2/auth
+    nginx.ingress.kubernetes.io/modsecurity-transaction-id: $request_id
+  name: docker-mailserver-rspamd
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: rspamd.mdapi.ch
+    http:
+      paths:
+      - backend:
+          service:
+            name: docker-mailserver-internal
+            port:
+              name: rspamd
+        path: /
+        pathType: Prefix
+  tls:
+  - hosts:
+    - rspamd.mdapi.ch
+    secretName: rspamd-cert
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    prometheus.io/path: /metrics
+    prometheus.io/port: '9102'
+    prometheus.io/probe: 'false'
+    prometheus.io/scrape: 'true'
+  name: docker-mailserver-internal
+spec:
+  ipFamilyPolicy: SingleStack
+  ports:
+  - name: rspamd
+    port: 11334
+    targetPort: rspamd
+  - name: metrics
+    port: 9102
+    targetPort: metrics
+  selector:
+    app.kubernetes.io/name: docker-mailserver
+    release: docker-mailserver
+  type: ClusterIP

@@ -1,0 +1,63 @@
+## A container thrashing at its own memory limit. Its anonymous memory fills the cgroup,
+## so the kernel evicts the container's own binaries and file pages and reads them back
+## from disk in a loop. The node can have plenty of free memory and still die of it:
+## the re-reads saturate the system disk.
+##
+## WHY THIS EXISTS. 2026-12-22 (infra-45nwo): qua went NotReady on PLEG at 20:47Z with
+## 19-23 GiB MemAvailable. vmalert (RSS 247 of 256 MiB), external-dns (124 of 128) and
+## the kyverno background controller (working set 116-128 of 128) re-read 100 + 37 + 36
+## MB/s from sda5, which ran at 99% util with load 282. Their per-container memory stall
+## rose from 0 to 7-22% between 20:05Z and 20:50Z. Neither PodOOMKilled (no kill
+## happens) nor NodeMemoryStallPSI (node-wide memory was fine) saw it coming.
+##
+## Two conditions, both needed. An estate-wide working-set ratio alone would be
+## wallpaper: many workloads sit near their limits by design (18b). Stall alone also
+## fires when the NODE is short of memory, which NodeMemoryStallPSI already covers.
+## Backtest 2026-12-15..22: one other episode (kgw-poc coraza on quarto, 25 min, 12-16).
+## The denominator is KSM: cAdvisor's container_spec_memory_limit_bytes is not scraped.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: container-memcg-thrash
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: container-memcg-thrash
+    interval: 1m
+    rules:
+    - alert: ContainerMemcgThrash
+      expr: |
+        (
+          max by (namespace, pod, container, node) (
+            rate(container_pressure_memory_stalled_seconds_total{container!="", container!="POD"}[5m])
+          ) > 0.05
+        )
+        and on (namespace, pod, container)
+        (
+          max by (namespace, pod, container) (container_memory_working_set_bytes{container!="", container!="POD"})
+          /
+          max by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory"})
+        ) > 0.90
+      for: 10m
+      labels:
+        service: '{{ $labels.container }}'
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) on {{ $labels.node }} is thrashing at its memory limit"
+        description: |
+          Container {{ $labels.container }} in {{ $labels.namespace }}/{{ $labels.pod }} has spent more than 5% of the
+          last 5 minutes fully stalled on memory, with its working set above 90%
+          of its limit, for 10 minutes. Its anonymous memory leaves no room for its
+          own page cache, so the kernel keeps evicting its file pages and reading
+          them back from disk. On 2026-12-22 three such containers saturated qua's
+          disk and the node went NotReady on PLEG (infra-45nwo).
+
+          Raise the memory limit to at least 2x the RSS peak:
+            max_over_time(container_memory_rss{namespace="{{ $labels.namespace }}", container="{{ $labels.container }}"}[30d])
+          Relief now: delete the pod so it restarts with an empty page cache, on a
+          less loaded node if the disk is saturated.

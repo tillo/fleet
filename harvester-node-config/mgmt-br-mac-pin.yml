@@ -1,0 +1,66 @@
+# Pin mgmt-br's MAC to the mgmt-bo bond (infra-nqfj).
+#
+# A Linux bridge with no explicit MAC floats to the lowest MAC among its ports. Harvester
+# bridges VM veths into mgmt-br, so a VM start/stop/migrate can drag mgmt-br's MAC onto a veth;
+# MetalLB's L2 responder keeps announcing the dead MAC and every LoadBalancer VIP black-holes.
+# This installs a NetworkManager dispatcher that re-pins the bridge to the bond MAC.
+#
+# ADOPTED on 2026-10-27 from the hand-placed /oem/91-pin-mgmt-br-mac.yaml found on
+# qua/qui/quo/quarto (sha256 3c75eca4...); same filename, so the CR took the hand copy over.
+#
+# 2026-12-23 (infra-b70q6): the script used to pin only when the bridge MAC differed from the
+# bond's. A bridge that inherits the bond MAC by itself is not marked as set and still floats;
+# ours escaped only because mgmt-br boots with a random MAC (harvester/docs#1049 has the
+# v1.10.0-rc4 reproducer). It now also pins when addr_assign_type is not 3. The dispatcher
+# never runs on veth add/remove and does not need to: once set, the address stays.
+# tests/test_mgmt_br_mac_pin_marks_the_address_set.py runs the script as shipped.
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-mgmt-br-mac-pin
+spec:
+  matchSelector:
+    harvesterhci.io/managed: "true"
+  filename: 91-pin-mgmt-br-mac.yaml
+  contents: |
+    # Managed by CloudInit mdapi-mgmt-br-mac-pin (fleet harvester-node-config/mgmt-br-mac-pin.yml).
+    # harvester-node-manager reverts local edits: change it in git.
+    name: Pin mgmt-br MAC to bond
+    stages:
+        initramfs:
+            - name: pin-mgmt-br-mac
+              files:
+                - path: /etc/NetworkManager/dispatcher.d/90-pin-mgmt-br-mac
+                  permissions: 493
+                  owner: 0
+                  group: 0
+                  content: |
+                    #!/bin/sh
+                    # Pin mgmt-br's MAC to the mgmt-bo bond MAC.
+                    #
+                    # A Linux bridge with no explicitly-set MAC floats its address
+                    # to the lowest MAC among enslaved ports. Harvester bridges VM
+                    # veths into mgmt-br (the lan/dmz/adlan NADs use bridge:mgmt-br),
+                    # so a VM start/stop/migrate can drag mgmt-br's MAC onto a veth.
+                    # MetalLB's L2 ARP responder caches the announce-interface MAC
+                    # and then keeps advertising that (now dead) address -> all
+                    # LoadBalancer VIPs black-hole.
+                    #
+                    # This is the NetworkManager-era replacement for the wicked
+                    # /etc/wicked/scripts/setup_bond.sh post-up hook, which is dead
+                    # code since the wicked->NetworkManager migration.
+                    [ -f /sys/class/net/mgmt-bo/address ] || exit 0
+                    [ -f /sys/class/net/mgmt-br/address ] || exit 0
+                    BOND_MAC=$(cat /sys/class/net/mgmt-bo/address)
+                    BR_MAC=$(cat /sys/class/net/mgmt-br/address)
+                    # addr_assign_type 3 (NET_ADDR_SET): the address was set explicitly
+                    # and the kernel no longer recalculates it from the ports. A bridge
+                    # that inherited the bond MAC on its own looks right but still
+                    # floats, so pin it in that case too (infra-b70q6).
+                    BR_TYPE=$(cat /sys/class/net/mgmt-br/addr_assign_type)
+                    if [ -n "$BOND_MAC" ] && { [ "$BOND_MAC" != "$BR_MAC" ] || [ "$BR_TYPE" != 3 ]; }; then
+                        logger -t pin-mgmt-br-mac "mgmt-br MAC $BR_MAC (addr_assign_type $BR_TYPE) -> bond $BOND_MAC; pinning"
+                        ip link set dev mgmt-br address "$BOND_MAC"
+                    fi
+                  encoding: ""
+                  ownerstring: ""

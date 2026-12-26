@@ -1,0 +1,43 @@
+# Every node keeps a time source when qui, the GPS host, is gone (infra-pn35l).
+#
+# Harvester's /oem/99_settings.yaml gives every node NTP=192.168.1.58: the ntppool chrony, which is
+# pinned to qui because the GPS receiver sits on qui's USB. timesyncd reads FallbackNTP= only while
+# NTP= is empty, so when qui was cordoned by the 2026-11-27 upgrade (chrony Pending) quo, qua and
+# quarto had no server at all, exactly while nodes were rebooting.
+#
+# This drop-in appends the bpi-r4 router, 192.168.1.254. Its chrony serves the LAN, follows
+# 192.168.1.58 while that answers and keeps four internet peers of its own (stratum 2 either way),
+# so it does not depend on the cluster. timesyncd stays on the first server that answers and moves
+# down the list when it stops answering: in normal operation nothing changes.
+#
+# On qui the GPS host's own drop-in (50-, gps-host-timesyncd.yml) sorts after this 40- and resets
+# the list, so qui keeps public servers only and never loops through the router back to its own
+# chrony. tests/test_node_time_survives_gps_host_loss.py checks both outcomes.
+#
+# Applied at each boot; set live once with the same file + `systemctl try-restart systemd-timesyncd`.
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-ntp-router-fallback
+spec:
+  matchSelector:
+    harvesterhci.io/managed: "true"
+  # Keep the .yaml: the node-manager webhook appends it to a bare name, and Fleet would then see
+  # the object as permanently Modified.
+  filename: 95b_ntp_router_fallback.yaml
+  contents: |
+    # Managed by CloudInit mdapi-ntp-router-fallback (fleet harvester-node-config/ntp-router-fallback.yml).
+    # harvester-node-manager reverts local edits: change it in git.
+    name: "Every node falls back to the bpi-r4 router for time when the GPS chrony on qui (192.168.1.58) is gone (infra-pn35l)."
+    stages:
+      boot:
+        - name: "timesyncd drop-in: router as second server"
+          files:
+            - path: /etc/systemd/timesyncd.conf.d/40-ntp-router-fallback.conf
+              permissions: 0644
+              content: |
+                [Time]
+                # No reset: assignments add up, so this follows 192.168.1.58 from timesyncd.conf.
+                NTP=192.168.1.254
+          commands:
+            - systemctl try-restart systemd-timesyncd || true

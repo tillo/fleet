@@ -1,0 +1,275 @@
+## Alertmanager webhook -> ntfy relay.
+##
+## Alertmanager's webhook body is its own JSON payload (alerts/labels/annotations);
+## ntfy's JSON publish format is a different shape (topic/message/title/priority).
+## This is the ONE translator between them, and since 2026-12-15 the failover
+## switch too: Alertmanager sends it EVERY critical, and it publishes only while
+## vmalert says Pushover cannot deliver.
+##
+## Pure render() + a thin HTTP shell: the test drives render() directly and the
+## handler end-to-end against a fake ntfy.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ntfy-relay
+  namespace: ntfy
+data:
+  relay.py: |
+    #!/usr/bin/env python3
+    """
+    Alertmanager webhook -> ntfy relay for pager-health alerts (infra-7lybm).
+
+    WHY. The estate's phone page is Pushover, and its monthly pool is
+    ACCOUNT-WIDE. When the pool is exhausted every page is dropped with a 429.
+    Until 2026-12-15 only the pager-health alerts came here, so the phone heard
+    "Pushover is empty" and nothing else: no failover at all.
+
+    Now every critical comes here AND goes to Pushover. The relay asks vmalert
+    whether a Pushover-health alert is firing (PUSHOVER_DOWN). Firing: publish.
+    Not firing: answer 200 and publish nothing, so a working Pushover does not
+    buzz the phone twice. vmalert unreachable or answering nonsense: publish
+    (fail open) and count it, because a duplicate page beats a lost one.
+
+    /metrics feeds NtfyFailoverBroken, the only alert about the pager that
+    still pages: ntfy unhealthy, a publish ntfy refused, or the relay gone.
+
+    Body in: Alertmanager's webhook JSON. Body out: ntfy's JSON publish format.
+    Keep this the only translator: a second one would drift.
+    """
+    import base64
+    import json
+    import os
+    import sys
+    import threading
+    import time
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    ## ntfy priority 1..5. A firing critical is 5 (Android "max": heads-up and
+    ## audible); a resolved page must not buzz, so it is 3. ntfy's Android app
+    ## maps 4-5 to the high-importance channel.
+    PRIORITY = {"critical": 5, "warning": 3, "info": 2}
+    TAGS = {"critical": ["rotating_light"], "warning": ["warning"],
+            "info": ["information_source"]}
+    MAX_MESSAGE = 3500          # ntfy caps the body at 4 KiB; leave title room
+
+    ## vmalert alert names that mean "Pushover cannot deliver right now". Kept in
+    ## step with monitoring-rules/104b-pager-health.yml by a test.
+    PUSHOVER_DOWN = frozenset({
+        "PushoverQuotaExhausted",
+        "AlertmanagerPushoverDeliveryFailing",
+        "PushoverQuotaProbeFailing",
+    })
+    OUTCOMES = ("published", "skipped", "failed")
+
+
+    def pushover_down(reply):
+        """vmalert /api/v1/alerts reply -> True while Pushover cannot deliver.
+
+        Only FIRING counts: a pending alert has not met its `for:` yet. Anything
+        not shaped like a vmalert success reply is a ValueError, never a verdict.
+        """
+        if not isinstance(reply, dict) or reply.get("status") != "success":
+            raise ValueError("vmalert reply is not a success")
+        alerts = (reply.get("data") or {}).get("alerts")
+        if not isinstance(alerts, list):
+            raise ValueError("vmalert reply has no alert list")
+        return any(a.get("state") == "firing" and a.get("name") in PUSHOVER_DOWN
+                   for a in alerts)
+
+
+    def ntfy_healthy(reply):
+        """ntfy /v1/health reply -> bool."""
+        return isinstance(reply, dict) and reply.get("healthy") is True
+
+
+    class Stats:
+        """Counters for /metrics. One writer per field under the lock."""
+
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.counts = dict.fromkeys(OUTCOMES, 0)
+            self.gate_errors = 0
+            self.ntfy_up = 0
+
+        def add(self, outcome):
+            with self.lock:
+                self.counts[outcome] += 1
+
+        def gate_error(self):
+            with self.lock:
+                self.gate_errors += 1
+
+        def render(self):
+            with self.lock:
+                lines = ["# TYPE ntfy_relay_notifications_total counter"]
+                lines += [f'ntfy_relay_notifications_total{{outcome="{o}"}} {n}'
+                          for o, n in self.counts.items()]
+                lines += ["# TYPE ntfy_relay_gate_errors_total counter",
+                          f"ntfy_relay_gate_errors_total {self.gate_errors}",
+                          "# TYPE ntfy_relay_ntfy_up gauge",
+                          f"ntfy_relay_ntfy_up {self.ntfy_up}"]
+            return "\n".join(lines) + "\n"
+
+
+    def get_json(url, opener=urllib.request.urlopen):
+        with opener(url, timeout=3) as response:
+            return json.loads(response.read())
+
+
+    def title_for(labels, status, count):
+        """`[FIRING:n] component: alertname`, the first thing a phone shows."""
+        name = labels.get("alertname") or "Alertmanager"
+        component = labels.get("component") or "Platform"
+        if status == "resolved":
+            return f"[RESOLVED] {component}: {name}"
+        return f"[FIRING:{count}] {component}: {name}"
+
+
+    def message_for(alerts, annot):
+        """Per-alert summaries, else the common summary; then the description."""
+        lines = [s for s in ((a.get("annotations") or {}).get("summary")
+                             for a in alerts) if s]
+        if not lines and annot.get("summary"):
+            lines.append(annot["summary"])
+        if annot.get("description"):
+            lines.extend(["", annot["description"]])
+        return "\n".join(lines).strip()
+
+
+    def priority_for(status, severity):
+        """A resolved page never buzzes (3); a firing one by severity."""
+        return 3 if status == "resolved" else PRIORITY.get(severity, 3)
+
+
+    def render(payload, topic):
+        """Alertmanager webhook payload -> ntfy JSON publish body.
+
+        Deterministic and side-effect free: the test calls it directly.
+        """
+        alerts = payload.get("alerts") or []
+        labels = payload.get("commonLabels") or {}
+        status = payload.get("status") or "firing"
+        severity = labels.get("severity") or "warning"
+        title = title_for(labels, status, len(alerts))
+        message = (message_for(alerts, payload.get("commonAnnotations") or {})
+                   or f"{labels.get('alertname') or 'Alertmanager'} {status}")
+
+        body = {
+            "topic": topic,
+            "title": title[:250],
+            "message": message[:MAX_MESSAGE],
+            "priority": priority_for(status, severity),
+            "tags": TAGS.get(severity, []),
+        }
+        if payload.get("externalURL"):
+            body["click"] = payload["externalURL"]
+        return body
+
+
+    def publish(body, url, user="", password="", opener=urllib.request.urlopen):
+        """POST one publish body to ntfy. Returns the HTTP status."""
+        request = urllib.request.Request(
+            url.rstrip("/") + "/",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        if user:
+            token = base64.b64encode(f"{user}:{password}".encode()).decode()
+            request.add_header("Authorization", "Basic " + token)
+        with opener(request, timeout=10) as response:
+            return response.status
+
+
+    def should_publish(gate, stats):
+        """Ask the gate; an error opens it (fail open) and is counted."""
+        try:
+            return gate()
+        except Exception as exc:                    # noqa: BLE001 - boundary
+            print(f"relay: gate failed open: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+            stats.gate_error()
+            return True
+
+
+    def make_handler(url, topic, user, password, gate, stats,
+                     opener=urllib.request.urlopen):
+        """Build the HTTP handler around one ntfy target (pure, for tests)."""
+
+        class Handler(BaseHTTPRequestHandler):
+            def _reply(self, code, body=b"", ctype="text/plain"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/healthz":
+                    self._reply(200, b"ok")
+                elif self.path == "/metrics":
+                    self._reply(200, stats.render().encode(),
+                                "text/plain; version=0.0.4")
+                else:
+                    self._reply(404)
+
+            def do_POST(self):
+                if self.path != "/webhook":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    payload = json.loads(self.rfile.read(length) or b"{}")
+                    if not should_publish(gate, stats):
+                        stats.add("skipped")
+                        self._reply(200, b"skipped: pushover is delivering")
+                        return
+                    publish(render(payload, topic), url, user, password, opener)
+                except Exception as exc:            # noqa: BLE001 - boundary
+                    print(f"relay: {type(exc).__name__}: {exc}",
+                          file=sys.stderr, flush=True)
+                    stats.add("failed")
+                    self._reply(500)
+                    return
+                stats.add("published")
+                self._reply(200, b"ok")
+
+            def log_message(self, fmt, *args):
+                print("relay: " + fmt % args, file=sys.stderr, flush=True)
+
+        return Handler
+
+
+    def watch_ntfy(url, stats, interval=60):
+        """Keep ntfy_relay_ntfy_up current, so a dead ntfy pages BEFORE a
+        failover needs it rather than on the day it does."""
+        while True:
+            try:
+                up = ntfy_healthy(get_json(url.rstrip("/") + "/v1/health"))
+            except Exception:                       # noqa: BLE001 - boundary
+                up = False
+            stats.ntfy_up = int(up)
+            time.sleep(interval)
+
+
+    def main():
+        url = os.environ["NTFY_URL"]
+        topic = os.environ["NTFY_TOPIC"]
+        user = os.environ.get("NTFY_USER", "")
+        password = os.environ.get("NTFY_PASS", "")
+        port = int(os.environ.get("BIND_PORT", "8080"))
+        vmalert = os.environ["VMALERT_URL"].rstrip("/") + "/api/v1/alerts"
+        stats = Stats()
+        threading.Thread(target=watch_ntfy, args=(url, stats), daemon=True).start()
+        server = ThreadingHTTPServer(
+            ("0.0.0.0", port),
+            make_handler(url, topic, user, password,
+                         gate=lambda: pushover_down(get_json(vmalert)), stats=stats),
+        )
+        print(f"relay: listening :{port} -> {url}/{topic}", flush=True)
+        server.serve_forever()
+
+
+    if __name__ == "__main__":
+        main()

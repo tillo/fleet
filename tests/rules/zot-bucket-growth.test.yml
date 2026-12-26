@@ -1,0 +1,113 @@
+# ZotBucketByteGrowth / ZotBucketUnreadable (bead infra-tdxel).
+#
+# zot fills no zot_repo_storage_bytes under the S3 driver, so the daily
+# f/probe/zot_orphan_images lists zot's bucket and pushes zot_bucket_bytes,
+# zot_bucket_objects and zot_bucket_ok. A failed read pushes ONLY
+# zot_bucket_ok 0 (the byte gauges are absent, never zero).
+#
+# WHY THESE CASES:
+#   * a week that adds more than 100 GiB fires, and one that adds 50 GiB
+#     (about the measured weekly write volume) stays quiet;
+#   * a series younger than 7 days has nothing at `offset 7d` and must not fire,
+#     however large it is (the first week after the probe started publishing);
+#   * a failed bucket read fires and a good one stays quiet.
+rule_files:
+- monitoring-rules/84-zot.yml
+evaluation_interval: 1h
+tests:
+- name: more-than-100-gib-in-a-week-fires
+  interval: 1h
+  input_series:
+  # 230 GiB, then +0.8 GB/h: 134.4 GB (125 GiB) over 168 h.
+  - series: 'zot_bucket_bytes{job="zot_orphan_images"}'
+    values: '246960619520+800000000x200'
+  alert_rule_test:
+  - groupname: app-zot.rules
+    eval_time: 8d
+    alertname: ZotBucketByteGrowth
+    exp_alerts:
+    - exp_labels:
+        job: zot_orphan_images
+        service: zot
+        namespace: zot
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "zot's bucket grew by more than 100 GiB in 7 days"
+        description: |
+          zot_bucket_bytes (the daily zot_orphan_images probe lists zot's S3
+          bucket) rose by more than 100 GiB against 7 days ago. The measured
+          weekly write volume is 54-65 GiB (2026-12-26), and GC removes part of
+          that after its 168h gcDelay, so net growth past 100 GiB means writes
+          outpace GC and retention.
+
+          Check ZotGcErrors and ZotGcNotRunning first. Then find the repo that
+          grew: list the bucket per repo prefix (Windmill preview, the same
+          credentials the probe reads from Secret zot/zot-s3-config). On
+          2026-12-26 mdapi/jump-bastion held 62 GiB and mdapi-dev/jump-bastion
+          26 GiB of the 230 GiB, and mdapi/** has no retention policy.
+          ⛔ There is no off-site copy of this bucket (accepted risk D3).
+- name: normal-week-is-quiet
+  interval: 1h
+  input_series:
+  # +0.3 GB/h: 50.4 GB over 168 h.
+  - series: 'zot_bucket_bytes{job="zot_orphan_images"}'
+    values: '246960619520+300000000x200'
+  alert_rule_test:
+  - groupname: app-zot.rules
+    eval_time: 8d
+    alertname: ZotBucketByteGrowth
+    exp_alerts: []
+- name: series-younger-than-a-week-is-quiet
+  interval: 1h
+  input_series:
+  - series: 'zot_bucket_bytes{job="zot_orphan_images"}'
+    values: '0+10000000000x60'
+  alert_rule_test:
+  - groupname: app-zot.rules
+    eval_time: 2d
+    alertname: ZotBucketByteGrowth
+    exp_alerts: []
+- name: failed-bucket-read-fires
+  interval: 1h
+  input_series:
+  - series: 'zot_bucket_ok{job="zot_orphan_images"}'
+    values: '0x30'
+  alert_rule_test:
+  - groupname: app-zot.rules
+    eval_time: 2h
+    alertname: ZotBucketUnreadable
+    exp_alerts:
+    - exp_labels:
+        job: zot_orphan_images
+        service: zot
+        namespace: zot
+        severity: warning
+        component: Automation
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "the zot probe could not list zot's S3 bucket"
+        description: |
+          The last f/probe/zot_orphan_images run could not list zot's bucket,
+          so it pushed zot_bucket_ok 0 and no zot_bucket_bytes. The rest of
+          its result is unaffected, but ZotBucketByteGrowth is blind until the
+          bucket is readable again.
+
+          The job log names the exception class ("zot bucket unreadable
+          (...)"). Usual causes: RGW down or slow (see the Ceph RGW alerts),
+          or a storage driver block in Secret zot/zot-s3-config that changed
+          shape (it must be name s3 with bucket, regionendpoint, accesskey and
+          secretkey).
+- name: good-bucket-read-is-quiet
+  interval: 1h
+  input_series:
+  - series: 'zot_bucket_ok{job="zot_orphan_images"}'
+    values: '1x30'
+  alert_rule_test:
+  - groupname: app-zot.rules
+    eval_time: 2h
+    alertname: ZotBucketUnreadable
+    exp_alerts: []

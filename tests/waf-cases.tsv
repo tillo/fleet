@@ -1,0 +1,85 @@
+# Parity corpus for the Coraza port of modsec-global.conf (bead infra-qwet.4).
+# host <TAB> uri <TAB> body(or -) <TAB> expect(allow|block)
+#
+# expect = the NGINX edge's verdict, derived from the engine-state and exception
+# rules of rke2-ingress-nginx-config/modsec-global-cm.yml. Every exception case is
+# a PAIR: the payload is blocked on a control path/host and allowed on the one the
+# config excepts — a lone "allow" would also pass on a config that detects nothing.
+#
+# NOT covered here (payloads that trip several rules at once, so removing the one
+# the config excepts cannot be shown synthetically): cribl 942151, logs 9322xx
+# per-arg, cloud /core/mimeicon 932260, webmail host-wide 932235, dellambrogio /
+# start.mdapi.ch form fields 933160+9322xx, and the two method/content-type
+# exceptions (911100, 9204xx) — loadcheck only speaks GET and form POST. Those
+# come from the recorded-traffic replay phase of infra-qwet.4.
+# enforcing host: clean and attack
+www.mdapi.ch	/?q=hello	-	allow
+www.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+# Exception-free enforcing host (infra-qwet.4 item c, user decision 2026-12-13:
+# "fresh CRS defaults" KEEPS the three global overrides 900110/900200/900201,
+# so such a host runs stock CRS 4.31 under them). backlog.mdapi.ch is in the
+# 1914 allowlist and named by no per-host rule: clean passes, attack blocks,
+# a form POST passes the extended content types.
+backlog.mdapi.ch	/?q=hello	-	allow
+backlog.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+backlog.mdapi.ch	/search	q=hello&page=2	allow
+# 1900 OFF host
+gitlab.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+# 1910 path-scoped OFF, and the same host on another path (enforcing)
+mdapi.ch	/api/v1/proxy/x?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+# 1913 DetectionOnly host
+notes.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+# 1914 fallback: a name in no list ends DetectionOnly, never enforced
+unknown-name.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+# 1899 WAN IP literal: hard deny before any state
+31.3.128.50	/	-	block
+# 1911 path OFF
+horizon.mdapi.ch	/acme?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+horizon.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+# per-host ruleRemoveById=949110
+rspamd.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+# per-host ruleRemoveByTag=OWASP_CRS on a path
+notes-mcp.mdapi.ch	/mcp?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+notes-mcp.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+home.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+# idp sign-in endpoint: full CRS since infra-az8.25 (7-day DetectionOnly measurement, 12-15..22)
+idp.mdapi.ch	/realms/foo/protocol/openid-connect/auth?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+idp.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+help.mdapi.ch	/control.ashx?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+help.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+auth.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+documents.mdapi.ch	/api/documents/post_document?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+documents.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+# ruleRemoveByTag=attack-lfi on a path
+cloud.mdapi.ch	/remote.php/dav/?file=../../../../etc/passwd	-	allow
+cloud.mdapi.ch	/?file=../../../../etc/passwd	-	block
+home.mdapi.ch	/api/frigate/notifications/../../../../etc/passwd	-	allow
+home.mdapi.ch	/?file=../../../../etc/passwd	-	block
+# engine DetectionOnly on one windmill path, enforced elsewhere
+windmill.mdapi.ch	/api/w/mdapi/workspaces/tarball?mdapi_waf_canary=$(cat/etc/passwd)	-	allow
+windmill.mdapi.ch	/?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+# Login paths (infra-az8.25, pentest F25): no rule may remove 949110 or all of
+# CRS there. Each path stays enforcing; only the field that legitimately
+# carries odd text is left uninspected (a password, a raw mail body), and a
+# payload anywhere else still blocks.
+auth.mdapi.ch	/portal/oauth2/start?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+auth.mdapi.ch	/tv/oauth2/start?rd=https%3A%2F%2Ftv.mdapi.ch%2Fweb%2Findex.html%3Ftab%3D1	-	allow
+auth.mdapi.ch	/admin/oauth2/auth	-	allow
+home.mdapi.ch	/auth/login_flow?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+home.mdapi.ch	/auth/login_flow/0123abcd	{"username":"someone","password":"' OR 1=1-- <script>$(cat/etc/passwd)","client_id":"https://home.mdapi.ch/"}	allow	eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi9qc29uIn0=
+home.mdapi.ch	/auth/login_flow/0123abcd	{"username":"$(cat/etc/passwd)","password":"x","client_id":"https://home.mdapi.ch/"}	block	eyJDb250ZW50LVR5cGUiOiJhcHBsaWNhdGlvbi9qc29uIn0=
+webmail.mdapi.ch	/?_task=login&mdapi_waf_canary=$(cat/etc/passwd)	-	block
+webmail.mdapi.ch	/?_task=login	_token=Ab12Cd34&_task=login&_action=login&_timezone=Europe%2FZurich&_url=&_user=someone%40mdapi.ch&_pass=%27+OR+1%3D1--+%3Cscript%3E%24%28cat%2Fetc%2Fpasswd%29	allow
+webmail.mdapi.ch	/?_task=login	_token=Ab12Cd34&_task=login&_action=login&_user=%24%28cat%2Fetc%2Fpasswd%29&_pass=x	block
+webmail.mdapi.ch	/?_task=mail&_unlock=loading1797289200123	-	allow
+# Roundcube send (id:1945): the HTML mail body in _message is exempt from CRS;
+# the same payload in _subject (or anything else) still blocks. 2026-12-17 an
+# HTML reply tripped 941100/941160/941190/932130/932370 -> 949110.
+webmail.mdapi.ch	/?_task=mail&_unlock=loading1797289200123	_message=%3Cp%3Ehello%20%3E(galaxus.ch)%3C%2Fp%3E%3Cstyle%20type%3D%22text%2Fcss%22%3E%40font-face%20%7B%20src%3A%20url(https%3A%2F%2Fx.example%2Ff.woff)%20%7D%3C%2Fstyle%3E	allow
+webmail.mdapi.ch	/?_task=mail&_unlock=loading1797289200123	_subject=%3Cp%3Ehello%20%3E(galaxus.ch)%3C%2Fp%3E%3Cstyle%20type%3D%22text%2Fcss%22%3E%40font-face%20%7B%20src%3A%20url(https%3A%2F%2Fx.example%2Ff.woff)%20%7D%3C%2Fstyle%3E	block
+rspamd.mdapi.ch	/checkv2?mdapi_waf_canary=$(cat/etc/passwd)	-	block
+rspamd.mdapi.ch	/checkv2	Received: from x\nSubject: test $(cat/etc/passwd) SELECT * FROM users	allow	eyJDb250ZW50LVR5cGUiOiJ0ZXh0L3BsYWluIn0=
+rspamd.mdapi.ch	/checkv2	Received: from x\nSubject: test $(cat/etc/passwd) SELECT * FROM users	block	eyJDb250ZW50LVR5cGUiOiJ0ZXh0L3BsYWluIiwiQ29va2llIjoibWRhcGlfd2FmX2NhbmFyeT0kKGNhdC9ldGMvcGFzc3dkKSJ9
+idp.mdapi.ch	/realms/mdapi/protocol/openid-connect/auth?approval_prompt=force&client_id=tv&redirect_uri=https%3A%2F%2Fauth.mdapi.ch%2Ftv%2Foauth2%2Fcallback&response_type=code&scope=openid+email+profile&state=Zm9vYmFy%3Ahttps%3A%2F%2Ftv.mdapi.ch%2F&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256	-	allow
+idp.mdapi.ch	/realms/mdapi/protocol/openid-connect/auth?client_id=grafana&redirect_uri=https%3A%2F%2Fgrafana.mdapi.ch%2Flogin%2Fgeneric_oauth&response_type=code&scope=openid+email+profile+offline_access+roles&state=abc123&prompt=login&ui_locales=it	-	allow

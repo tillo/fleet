@@ -1,0 +1,178 @@
+## Option 1 rehearsal (bead infra-qwet.5): Envoy fronts ingress-nginx and is its
+## ONLY client, always sending PROXY v2, so nginx (use-proxy-protocol: true,
+## bundle eg-pp-nginx) keeps the REAL client address behind the Envoy hop.
+##
+## Host pp.eg.mdapi.ch: Envoy passes the TLS through untouched (SNI routing);
+## the PROXY-speaking nginx terminates it with the PoC wildcard cert and serves
+## the echo backend through an Ingress of class eg-pp-nginx.
+## Matrix row pp (~/kgw-poc/matrix.sh) proves three things:
+##   1. it works end to end (200, nginx-terminated TLS);
+##   2. nginx logs remote_addr = the CLIENT (the jump pod), not an Envoy pod;
+##   3. whitelist-source-range is enforced on that real address: LAN host
+##      bpi-r4 is admitted, the jump pod (outside the allowlist) is refused —
+##      the same pair the cutover rehearsal showed collapsing to 403/403.
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: pp-rehearsal
+  namespace: eg-poc
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: eg
+  listeners:
+    - name: pp-passthru
+      protocol: TLS
+      port: 443
+      hostname: pp.eg.mdapi.ch
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        kinds:
+          - kind: TLSRoute
+        namespaces:
+          from: Same
+    ## The cutover catch-all: a :443 passthrough listener with NO hostname, so it
+    ## can carry SNIs no other listener claims. A GA TLSRoute must still name
+    ## hostnames (minItems 1, no bare "*"), so production lists a wildcard + apex
+    ## per hosted zone; a client that sends NO SNI matches no route and is refused
+    ## at the handshake (measured: ~21 req/24 h reach nginx's default server).
+    ## Matrix row pp-any.
+    - name: pp-any
+      protocol: TLS
+      port: 443
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        kinds:
+          - kind: TLSRoute
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: pp-any-to-nginx
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: ListenerSet
+      name: pp-rehearsal
+      sectionName: pp-any
+  hostnames:
+    - "*.example"
+  rules:
+    - backendRefs:
+        - name: eg-pp-nginx-ingress-nginx-controller
+          port: 443
+---
+## Plain HTTP for pp.eg.mdapi.ch goes to nginx :80 (PROXY v2 too), so nginx — not
+## Envoy's *.eg.mdapi.ch redirect — answers it. Matrix row pp-http.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: pp-http
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg
+      sectionName: http
+  hostnames:
+    - pp.eg.mdapi.ch
+  rules:
+    - backendRefs:
+        - name: eg-pp-nginx-ingress-nginx-controller
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: pp-to-nginx
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: ListenerSet
+      name: pp-rehearsal
+  hostnames:
+    - pp.eg.mdapi.ch
+  rules:
+    - backendRefs:
+        - name: eg-pp-nginx-ingress-nginx-controller
+          port: 443
+---
+## PROXY v2 toward the PROXY-speaking nginx. mergeType keeps the Gateway-wide
+## eg-buffers policy instead of replacing it.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: pp-proxy-protocol
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: TLSRoute
+      name: pp-to-nginx
+    - group: gateway.networking.k8s.io
+      kind: TLSRoute
+      name: pp-any-to-nginx
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: pp-http
+  mergeType: StrategicMerge
+  proxyProtocol:
+    version: V2
+---
+## What nginx serves: echo, with the LAN-only allowlist the production
+## LAN-only hosts use (192.168.1.0/24 + the LAN NAT64 source).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pp
+  namespace: eg-poc
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "192.168.1.0/24,192.168.164.3/32"
+spec:
+  ingressClassName: eg-pp-nginx
+  tls:
+    - hosts:
+        - pp.eg.mdapi.ch
+      secretName: eg-wildcard-tls
+  rules:
+    - host: pp.eg.mdapi.ch
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: echo
+                port:
+                  number: 8080
+---
+# eg-pp-nginx runs with rbac.scope (namespaced Roles only), but IngressClass is
+# cluster-scoped: without this the controller ignores every Ingress. Read-only,
+# ingressclasses only — no Secrets cluster-wide.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: eg-pp-nginx-ingressclass-reader
+rules:
+  - apiGroups: [networking.k8s.io]
+    resources: [ingressclasses]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: eg-pp-nginx-ingressclass-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: eg-pp-nginx-ingressclass-reader
+subjects:
+  - kind: ServiceAccount
+    name: eg-pp-nginx-ingress-nginx
+    namespace: eg-poc

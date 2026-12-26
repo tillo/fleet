@@ -1,0 +1,39 @@
+# RecurringJob "nobackup" — the ONLY way to keep a volume out of Garage.
+#
+# Longhorn auto-assigns any volume that has NO recurring-job label to the
+# `default` group (upstream docs: "Longhorn will automatically add a volume to
+# the `default` group when the volume has no recurring job"), and the
+# longhorn-webhook-mutator materialises that as a real label on the Volume.
+#
+# Measured 2026-09-16: deleting `recurring-job-group.longhorn.io/default` from a
+# Volume is undone within seconds, and a Volume-level label patch is discarded
+# outright — the Volume's recurring-job labels are DERIVED from the PVC. So the
+# old enforcer behaviour of *stripping* the backup labels could never work: an
+# unlabelled PVC is precisely the input that produces `default`. Seven PVCs on
+# the no-backup list were backed up on 2026-09-01 regardless (111.7 GiB).
+#
+# Exclusion therefore has to be expressed as MEMBERSHIP of a group that has no
+# backup task. A RecurringJob must declare SOME task.
+#
+# The task was filesystem-trim until 2026-12-02. This group also holds Block-mode
+# VM root disks (rancher-mgmt, trapeye), which cannot be trimmed. Since
+# longhorn-manager v1.12.2 one failed volume fails the whole job, so nobackup had
+# not succeeded since 11-27 (infra-r9mzd.108). It is now snapshot-cleanup: it
+# works on every volume type and only removes system-generated snapshots. Trim
+# for these volumes comes from the separate `trim` group
+# (recurringjob-trim.yml), the same as for every other volume that can be trimmed.
+#
+# Offset from the trim job (27 15 * * *) so the two do not contend for the same
+# window.
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: nobackup
+  namespace: longhorn-system
+spec:
+  cron: "47 15 * * *"
+  task: snapshot-cleanup
+  groups:
+    - nobackup
+  retain: 0
+  concurrency: 1

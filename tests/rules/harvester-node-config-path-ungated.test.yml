@@ -1,0 +1,35 @@
+# HarvesterNodeConfigPathUngated (infra-9vecl): a CloudInit CR declares a file in a
+# folder the node gate may not hash. Before windmill !574 the gate denied the whole
+# call and blinded the node; now the probe skips that path and names it.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1m
+tests:
+- name: ungated-path-fires-after-two-runs-gated-node-stays-quiet
+  interval: 1m
+  input_series:
+  - series: harvester_node_config_path_ungated{node="qui",cloudinit="mdapi-new",path="/etc/systemd/journald.conf.d/50-x.conf"}
+    values: '1x150'
+  - series: harvester_node_config_path_ungated{node="qua",cloudinit="mdapi-old",path="/etc/sysctl.d/99-a.conf"}
+    values: '0x150'
+  alert_rule_test:
+  - eval_time: 119m
+    groupname: app-batch-jobs.harvester_node_config_parity
+    alertname: HarvesterNodeConfigPathUngated
+    exp_alerts: []
+  - eval_time: 121m
+    groupname: app-batch-jobs.harvester_node_config_parity
+    alertname: HarvesterNodeConfigPathUngated
+    exp_alerts:
+    - exp_labels:
+        node: qui
+        cloudinit: mdapi-new
+        path: /etc/systemd/journald.conf.d/50-x.conf
+        service: harvester-node-config
+        severity: info
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "mdapi-new declares /etc/systemd/journald.conf.d/50-x.conf, which the node gate cannot hash (qui)"
+        description: "The parity probe cannot check /etc/systemd/journald.conf.d/50-x.conf on\nqui: its folder is not in the node gate's\nnode-config-hashes allowlist. Add the folder (`<dir>/?*`) to the case\narm in windmill gates/node/wm-gate.in AND to GATE_GLOBS in\nf/probe/harvester_node_config_parity.py (a test pins the two equal),\nrebuild with gates/node/build.py, install the gate on every node, then\nredeploy the probe.\n"

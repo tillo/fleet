@@ -1,0 +1,122 @@
+## infra-qwet.14 experiment: nginx auth-signin parity on Envoy Gateway.
+##
+## nginx today: auth-url = <instance>/oauth2/auth (in-cluster), and on its 401
+## auth-signin sends the browser to
+## https://auth.mdapi.ch/<inst>/oauth2/start?rd=https://$host$escaped_request_uri.
+## The eg-poc 'sso' row maps auth-url only, so a logged-out browser gets a bare 401.
+##
+## Candidate: let oauth2-proxy answer the ORIGINAL request (no pathOverride).
+## With skip_provider_button it then answers a logged-out browser with a 302
+## to Keycloak, which ext_authz passes to the client as its denied response.
+## oauth2-proxy builds rd from the path only, unless X-Auth-Request-Redirect
+## carries the absolute URL (measured 2026-12-20, whitelist_domains still
+## applies), so a Lua REQUEST filter, ordered before ext_authz in gateway.yml,
+## sets that header from :authority and :path. Request side only: an app's own
+## 401 is never touched.
+##
+## Rows (all on the PoC VIP .67, never on production):
+##   sso202  stub answers 202 (oauth2-proxy's /oauth2/auth success status):
+##           allowed by Envoy, or denied?
+##   ssohdr  stub /probe echoes what reached it: is the Lua header there, and
+##           does Cookie pass with headersToExtAuth (the HTTP default omits it)?
+##   sso     (routes.yml) the real oauth2-proxy-admin on the original path:
+##           logged out -> 302 to idp.mdapi.ch, rd = the full original URL.
+## Measured 2026-12-20: a 202 is DENIED (passed to the client); the Lua header
+## arrives and overwrites a client-sent copy; Cookie passes only when listed.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: sso202
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg
+      sectionName: https
+  hostnames: ["sso202.eg.mdapi.ch"]
+  rules:
+    - backendRefs:
+        - name: echo
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: sso202
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: sso202
+  extAuth:
+    http:
+      backendRefs:
+        - name: authstub
+          port: 8080
+      pathOverride: /auth202
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: ssohdr
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg
+      sectionName: https
+  hostnames: ["ssohdr.eg.mdapi.ch"]
+  rules:
+    - backendRefs:
+        - name: echo
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: ssohdr
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ssohdr
+  extAuth:
+    headersToExtAuth: [cookie, accept, x-auth-request-redirect]
+    http:
+      backendRefs:
+        - name: authstub
+          port: 8080
+      pathOverride: /probe
+      headersToBackend:
+        - x-auth-request-user
+---
+## The same Lua on both rows: the absolute URL oauth2-proxy should
+## send the browser back to. replace() overwrites a client-sent copy, so a
+## client cannot steer rd (oauth2-proxy's whitelist_domains checks it too).
+## mergeType: without it this route-level policy REPLACES the Gateway's 'waf'
+## policy, and these rows ran with no WAF (measured 2026-12-20: an LFI probe
+## on sso got the login 302, plain got 403). Merged, both apply.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: sso-redirect-header
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: ssohdr
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: sso
+  mergeType: StrategicMerge
+  lua:
+    - type: Inline
+      inline: |
+        function envoy_on_request(request_handle)
+          local h = request_handle:headers()
+          local host, path = h:get(":authority"), h:get(":path")
+          if host ~= nil and path ~= nil then
+            h:replace("x-auth-request-redirect", "https://" .. host .. path)
+          end
+        end

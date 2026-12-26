@@ -1,0 +1,66 @@
+## Container restarts in the last 15 m / 30 m / 1 h, read from kube-state-metrics so that
+## neither a KSM move nor a scrape gap reads as restarts. Every alert that asks "how often
+## did this container restart lately" reads these records instead of its own increase().
+##
+## WHY NOT increase(). increase() counts the first sample of a series inside its window as
+## a rise from 0. Two things put such a sample there with no restart behind it:
+##   - a KSM move: `instance` (the KSM pod IP) changes, every counter is reborn as a new
+##     series at its old value (infra-r9mzd.204/.205, fleet !3997/!4012). Merging
+##     `instance` away first only helps while the old and new series overlap;
+##   - a scrape gap (vmagent/vmsingle/KSM node down): once the window starts inside the gap
+##     the first sample after it counts from 0. 12-19 (UPS power-off, 7.5 h) and 12-23 (qua
+##     ASR, 21 min) both fired KubeApiserverRestarting and PodOOMKilledRepeated with one
+##     real restart between them (infra-r9mzd.245, !4365).
+##
+## THE SHAPE. now - (last sample from at least W ago, looking back up to 1 d). A gap reads as
+## no change, restarts during the gap still count. A series with NO sample that old is a
+## new container (new pod uid), so its whole count is restarts inside the window: the
+## `unless` branch returns it, and a pod OOM-killed in its first minutes still fires.
+## Cost measured 12-23: ~0.36 s per record over ~1,000 series.
+##
+## Labels are KSM's minus `instance` (namespace, pod, container, uid, job, ...), so
+## consumers filter on them the same way they filtered the raw counter.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ksm-restart-deltas
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: estate.ksm-restart-deltas
+    rules:
+    - record: ksm_container:restarts:delta15m
+      expr: |
+        (
+          max without (instance) (kube_pod_container_status_restarts_total)
+          - max without (instance) (last_over_time(kube_pod_container_status_restarts_total[1d] offset 15m))
+        )
+        or
+        (
+          max without (instance) (kube_pod_container_status_restarts_total)
+          unless max without (instance) (last_over_time(kube_pod_container_status_restarts_total[1d] offset 15m))
+        )
+    - record: ksm_container:restarts:delta30m
+      expr: |
+        (
+          max without (instance) (kube_pod_container_status_restarts_total)
+          - max without (instance) (last_over_time(kube_pod_container_status_restarts_total[1d] offset 30m))
+        )
+        or
+        (
+          max without (instance) (kube_pod_container_status_restarts_total)
+          unless max without (instance) (last_over_time(kube_pod_container_status_restarts_total[1d] offset 30m))
+        )
+    - record: ksm_container:restarts:delta1h
+      expr: |
+        (
+          max without (instance) (kube_pod_container_status_restarts_total)
+          - max without (instance) (last_over_time(kube_pod_container_status_restarts_total[1d] offset 1h))
+        )
+        or
+        (
+          max without (instance) (kube_pod_container_status_restarts_total)
+          unless max without (instance) (last_over_time(kube_pod_container_status_restarts_total[1d] offset 1h))
+        )

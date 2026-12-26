@@ -1,0 +1,280 @@
+# jump.mdapi.ch (Guacamole, this seat's web access) on the Envoy edge (eg-edge/edge, infra-qwet.9 wave 7).
+# HAND-OWNED: drafted with tools/edge_host.render_host from jump/guacamole.yml, its auth-snippet set aside.
+# Route guacamole: admin SSO (oauth2-proxy-admin), Authorization stripped, 3600 s, as nginx.
+# Route guacamole-phone: the auth-snippet's SSO bypass (user decision 2026-12-25: copy it). nginx returns
+# 200 from the auth step, skipping SSO, when User-Agent has "; tenant-2[ ;)]" AND either
+#   * a Guacamole token (header Guacamole-Token, or a non-empty token= query) on /api/..., /websocket-tunnel
+#     or /tunnel, or
+#   * the path is exactly /api/(languages|patches|tokens), optionally under /guacamole/.
+# Here: a second HTTPRoute with those matches and NO SecurityPolicy. Header-matched rules rank above the
+# SSO route's bare / prefix (Gateway API precedence). One looser edge: nginx also wants a query on the
+# two tunnel paths in the header-token case; a route cannot require "some query", so that is dropped
+# (Guacamole still checks the token itself). Same Authorization strip, timeouts and frame guard.
+# Break-glass if this breaks: ssh -p 443 tillo@31.3.128.52 (WAN) or @192.168.1.62 (LAN); the LAN also
+# resolves jump.mdapi.ch to nginx (.191).
+# Rollback: revert the MR. With no listener, the edge passes jump.mdapi.ch back to nginx.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: jump
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: edge
+    namespace: eg-edge
+  listeners:
+  - name: jump
+    protocol: HTTPS
+    port: 443
+    hostname: jump.mdapi.ch
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: guacamole-cert
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: guacamole
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: jump
+  hostnames:
+  - jump.mdapi.ch
+  rules:
+  - filters:
+    - type: RequestHeaderModifier
+      requestHeaderModifier:
+        remove:
+        - Authorization
+    backendRefs:
+    - name: guacamole
+      port: 80
+    timeouts:
+      request: 0s
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: guacamole-phone
+  annotations:
+    edge.mdapi.ch/ingress: guacamole
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: jump
+  hostnames:
+  - jump.mdapi.ch
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /api/
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+      - type: RegularExpression
+        name: Guacamole-Token
+        value: .+
+    - path:
+        type: PathPrefix
+        value: /api/
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+      queryParams:
+      - type: RegularExpression
+        name: token
+        value: .+
+    - path:
+        type: Exact
+        value: /websocket-tunnel
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+      - type: RegularExpression
+        name: Guacamole-Token
+        value: .+
+    - path:
+        type: Exact
+        value: /websocket-tunnel
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+      queryParams:
+      - type: RegularExpression
+        name: token
+        value: .+
+    - path:
+        type: Exact
+        value: /tunnel
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+      - type: RegularExpression
+        name: Guacamole-Token
+        value: .+
+    - path:
+        type: Exact
+        value: /tunnel
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+      queryParams:
+      - type: RegularExpression
+        name: token
+        value: .+
+    - path:
+        type: Exact
+        value: /api/languages
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+    - path:
+        type: Exact
+        value: /api/patches
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+    - path:
+        type: Exact
+        value: /api/tokens
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+    - path:
+        type: Exact
+        value: /guacamole/api/languages
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+    - path:
+        type: Exact
+        value: /guacamole/api/patches
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+    - path:
+        type: Exact
+        value: /guacamole/api/tokens
+      headers:
+      - type: RegularExpression
+        name: User-Agent
+        value: .*; tenant-2[ ;)].*
+    filters:
+    - type: RequestHeaderModifier
+      requestHeaderModifier:
+        remove:
+        - Authorization
+    backendRefs:
+    - name: guacamole
+      port: 80
+    timeouts:
+      request: 0s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: guacamole
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: guacamole
+  extAuth:
+    headersToExtAuth:
+    - cookie
+    - accept
+    - x-auth-request-redirect
+    http:
+      backendRefs:
+      - name: oauth2-proxy-admin
+        namespace: oauth2-proxy
+        port: 80
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: jump-sso-redirect
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: guacamole
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_request(request_handle)\n  local h = request_handle:headers()\n  local\
+      \ host, path = h:get(\":authority\"), h:get(\":path\")\n  if host ~= nil and path ~= nil then\n\
+      \    h:replace(\"x-auth-request-redirect\", \"https://\" .. host .. path)\n  end\nend\n"
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n  if\
+      \ h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"content-security-policy\"\
+      )\n  if csp ~= nil and string.find(string.lower(csp), \"frame-ancestors\", 1, true) then return\
+      \ end\n  h:add(\"x-frame-options\", \"SAMEORIGIN\")\nend\n"
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: guacamole-phone-frame-guard
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: guacamole-phone
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n  if\
+      \ h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"content-security-policy\"\
+      )\n  if csp ~= nil and string.find(string.lower(csp), \"frame-ancestors\", 1, true) then return\
+      \ end\n  h:add(\"x-frame-options\", \"SAMEORIGIN\")\nend\n"
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: jump
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: jump
+  connection:
+    bufferLimit: 1Mi
+  http2:
+    initialStreamWindowSize: 1Mi
+    initialConnectionWindowSize: 2Mi
+  path:
+    escapedSlashesAction: KeepUnchanged
+  headers:
+    lateResponseHeaders:
+      set:
+      - name: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains
+      - name: X-Content-Type-Options
+        value: nosniff
+      remove:
+      - Server
+  timeout:
+    http:
+      streamIdleTimeout: 3600s

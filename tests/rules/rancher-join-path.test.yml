@@ -1,0 +1,84 @@
+# RancherJoinPathDown (infra-8f4.73): since Harvester 1.9.1 (11-27) Rancher answers on
+# the VIP only through traefik's hostPort 8443; :443 returns 404. A node install joins
+# with server_url https://192.168.1.191:8443, so that path must keep serving /cacerts.
+# The alert is a warning: nothing breaks until the next node install needs it.
+rule_files:
+- monitoring-rules/93-rancher-join.yml
+evaluation_interval: 1m
+tests:
+- name: a-short-blip-does-not-fire
+  interval: 1m
+  input_series:
+  - series: probe_success{probe="rancher-join-8443"}
+    values: 1+0x30 0+0x20 1+0x60
+  alert_rule_test:
+  - eval_time: 100m
+    groupname: platform.rancher-join
+    alertname: RancherJoinPathDown
+    exp_alerts: []
+- name: a-lasting-failure-fires
+  interval: 1m
+  input_series:
+  - series: probe_success{probe="rancher-join-8443"}
+    values: 0+0x120
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: platform.rancher-join
+    alertname: RancherJoinPathDown
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: platform.rancher-join
+    alertname: RancherJoinPathDown
+    exp_alerts:
+    - exp_labels:
+        alertgroup: platform.rancher-join
+        alertname: RancherJoinPathDown
+        probe: rancher-join-8443
+        severity: warning
+        service: rancher
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+        namespace: cattle-system
+      exp_annotations:
+        summary: "A node install could not join: https://192.168.1.191:8443/cacerts is not serving"
+        description: |
+          Harvester 1.9.1 serves Rancher on the VIP only through traefik's hostPort
+          8443 (rancher-expose is class traefik, and :443 returns 404). A node
+          install or reinstall joins with server_url https://192.168.1.191:8443, so
+          until this path answers 200 with a certificate, no node can join.
+          Check:
+            curl -sk https://192.168.1.191:8443/cacerts | head -2
+            kubectl --context mdapi-prod-direct -n cattle-system get ingress rancher-expose
+          and the traefik pods in kube-system. Bead infra-8f4.73.
+- name: missing-probe-fires-too
+  interval: 1m
+  input_series:
+  - series: probe_success{probe="other"}
+    values: 1+0x120
+  alert_rule_test:
+  - eval_time: 100m
+    groupname: platform.rancher-join
+    alertname: RancherJoinPathDown
+    exp_alerts:
+    - exp_labels:
+        alertgroup: platform.rancher-join
+        alertname: RancherJoinPathDown
+        probe: rancher-join-8443
+        severity: warning
+        service: rancher
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+        namespace: cattle-system
+      exp_annotations:
+        summary: "A node install could not join: https://192.168.1.191:8443/cacerts is not serving"
+        description: |
+          Harvester 1.9.1 serves Rancher on the VIP only through traefik's hostPort
+          8443 (rancher-expose is class traefik, and :443 returns 404). A node
+          install or reinstall joins with server_url https://192.168.1.191:8443, so
+          until this path answers 200 with a certificate, no node can join.
+          Check:
+            curl -sk https://192.168.1.191:8443/cacerts | head -2
+            kubectl --context mdapi-prod-direct -n cattle-system get ingress rancher-expose
+          and the traefik pods in kube-system. Bead infra-8f4.73.

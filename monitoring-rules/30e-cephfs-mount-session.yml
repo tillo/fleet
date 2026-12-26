@@ -1,0 +1,58 @@
+## A node mounts a CephFS volume but holds no MDS session for it: a dead kernel mount
+## (infra-r9mzd.237, from o2 infra-v6l9c).
+##
+## After the MDS failover of 2026-12-21 16:27Z the qua kernel client for tv-v3-ceph
+## lost its session and kept the mount. Every stat on it returned EACCES, sonarr on qua
+## could not read /tv for ~28 h, and nothing alerted: Ceph stayed HEALTH_OK with an
+## empty blocklist, and the pod stayed Running. It only surfaced when a new bazarr pod
+## on qua hung in ContainerCreating and its synthetic probe paged.
+##
+## Source: f/probe/cephfs_mount_session (every 5 min, `heal` worker) compares every
+## Running pod's CephFS claim (node, subvolumePath) with the open sessions of
+## `ceph tell mds.<fs>:<rank> client ls` (hostname, root), and pushes
+## cephfs_mount_session_present{fs,node,namespace,persistentvolumeclaim} 1|0.
+##
+## for: 15m rides out an MDS failover's reconnect window and a pod that has just
+## mounted. Severity warning (internal Storage component): one node's consumers of one
+## volume are blind, it does not heal by itself, and the fix needs a human (cordon +
+## delete pods), but the volume and the other nodes are fine.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-cephfs-mount-session
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-cephfs-mount-session
+    rules:
+    - alert: CephFSMountSessionLost
+      expr: cephfs_mount_session_present == 0
+      for: 15m
+      labels:
+        service: 'ceph'
+        severity: warning
+        component: Storage
+        team: mdapi
+      annotations:
+        summary: 'CephFS mount of {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} on {{ $labels.node }} has no MDS session: dead mount'
+        description: |
+          Running pods on {{ $labels.node }} mount {{ $labels.namespace }}/{{ $labels.persistentvolumeclaim }} (fs {{ $labels.fs }}), but the active MDS has no open session from {{ $labels.node }} for that subvolume. The kernel client lost it, usually in an MDS failover ("handle_reconnect no existing connection exists, reseting client" in the MDS log). Reads there fail with EACCES even though the pods look healthy, and new pods on that node hang in ContainerCreating ("lstat …/globalmount: permission denied").
+          Check: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph tell mds.{{ $labels.fs }}:0 client ls  (no entry with hostname {{ $labels.node }} and that root).
+          Fix: kubectl cordon {{ $labels.node }}; delete EVERY pod on {{ $labels.node }} that mounts the claim, all at once, so kubelet unstages the dead globalmount; wait until they run elsewhere; kubectl uncordon {{ $labels.node }}. Memory cephfs_dead_kernel_mount_after_mds_failover_eacces_2026_12_22. Probe: f/probe/cephfs_mount_session.
+    - alert: CephFSMountSessionProbeFailing
+      expr: cephfs_mount_session_probe_success == 0
+      for: 30m
+      labels:
+        service: 'ceph'
+        namespace: 'rook-ceph'
+        severity: warning
+        component: Storage
+        team: mdapi
+      annotations:
+        summary: 'f/probe/cephfs_mount_session failed for 30 min: dead CephFS mounts go unseen'
+        description: |
+          The probe could not read pods, PVs, `ceph fs get <fs> -f json` or the MDS `client ls`, so its gauges were cleared and CephFSMountSessionLost is blind.
+          Usual causes: the toolbox pod is down, the MDS does not answer `ceph tell` (cluster alerts cover a down MDS), a CephFS PV has no or an unexpected fsName, or the heal worker lost its rook-ceph pods/exec grant (admission-policies/heal-ceph-exec-pin must allow both commands).
+          Read the last job log in Windmill (script f/probe/cephfs_mount_session).

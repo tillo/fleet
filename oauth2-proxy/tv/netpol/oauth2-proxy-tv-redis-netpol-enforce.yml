@@ -1,0 +1,51 @@
+# ENFORCING ingress fence for oauth2-proxy-tv's redis-ha (session store).
+# Replaces learn.oauth2-proxy-tv-redis (infra-92dar; user baseline 2026-12-03: every database is fenced).
+# Learn window 2026-12-03 -> 12-16 (from 12-07 for the fences fleet !3493 moved), attributed
+# only in node-hours with no replayed rows (~/database-netpol-analysis-20261216.md).
+# Callers seen, each backed by config:
+#   its own redis-ha members -> 6379/26379; oauth2-proxy-tv -> 6379/26379 (sentinel discovery);
+#   windmill workers default (f/probe/redis_ha_health) -> 6379/26379 every hour
+# One-hour bursts from unrelated pods (showcase, harvester-webhook, descheduler, CI runners...)
+# were pod-IP reuse or replayed rows, not callers. Order 500; ends in Log + Deny so a block is
+# answerable in netpol_flows. Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.oauth2-proxy-tv-redis
+  namespace: oauth2-proxy
+spec:
+  order: 500
+  selector: app == "redis-ha" && release == "oauth2-proxy-tv"
+  types:
+    - Ingress
+  ingress:
+    # The other members of this redis-ha: replication and sentinel gossip.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app == "redis-ha" && release == "oauth2-proxy-tv"
+      destination:
+        ports: [6379, 26379]
+    # oauth2-proxy-tv itself, through sentinel.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app.kubernetes.io/instance == "oauth2-proxy-tv"
+      destination:
+        ports: [6379, 26379]
+    # Windmill workers (f/probe/redis_ha_health).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "windmill"
+        selector: app == "windmill-workers" && workerGroup == "default"
+      destination:
+        ports: [6379, 26379]
+    # Edge DAST probes every database port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

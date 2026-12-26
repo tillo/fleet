@@ -1,0 +1,53 @@
+# DefectDojoMetricsUnreadable: f/security/defectdojo_metrics runs hourly at :50 since
+# 2026-12-03 (SQL, ~4 s; infra-7rog.47). Its probe_success gauge holds until the next run,
+# so one failed run reads 0 for about 1 h and must not page. Two failed runs in a row must.
+# Written 0+0x120, not 0x120: YAML reads a bare 0x120 as a hex integer.
+rule_files:
+- monitoring-rules/78-defectdojo.yml
+evaluation_interval: 1m
+tests:
+- name: one-failed-run-then-a-good-one-does-not-page
+  interval: 1m
+  input_series:
+  - series: defectdojo_metrics_probe_success{job="defectdojo_metrics"}
+    values: 0+0x60 1+0x60
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoMetricsUnreadable
+    exp_alerts: []
+  - eval_time: 100m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoMetricsUnreadable
+    exp_alerts: []
+- name: two-failed-runs-in-a-row-page
+  interval: 1m
+  input_series:
+  - series: defectdojo_metrics_probe_success{job="defectdojo_metrics"}
+    values: 0+0x120
+  alert_rule_test:
+  - eval_time: 85m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoMetricsUnreadable
+    exp_alerts: []
+  - eval_time: 95m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoMetricsUnreadable
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-defectdojo.record
+        alertname: DefectDojoMetricsUnreadable
+        job: defectdojo_metrics
+        service: defectdojo
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "DefectDojo's findings record could not be read for 90 min"
+        description: |
+          f/security/defectdojo_metrics failed twice in a row: the DefectDojo
+          numbers on Grafana Security/supply-chain are gone, not stale. It reads
+          DefectDojo's database (login dd_metrics); its job log names the failing
+          query. Check:
+            kubectl --context mdapi-prod-direct -n defectdojo get pod
+          and the Windmill run of f/security/defectdojo_metrics.

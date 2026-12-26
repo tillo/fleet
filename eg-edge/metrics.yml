@@ -1,0 +1,35 @@
+## Scrape the production Envoy proxies.
+##
+## Nothing scraped them before this: VictoriaMetrics held zero envoy_* series on
+## 2026-12-13 (checked through vmauth as seat-reader), so any envoy_* rule or
+## dashboard written before now could never have fired. The pod's `metrics`
+## port (19001) serves Envoy's Prometheus output at /stats/prometheus.
+##
+## What these series can and cannot answer: Envoy's request counters are PER
+## LISTENER, not per host. envoy_http_downstream_rq_xx carries
+## envoy_response_code_class and envoy_http_conn_manager_prefix only, so there
+## is no metric equivalent of nginx_ingress_controller_requests{host,status}.
+## Per-host signals (a 403 storm, a status mix) come from the envoy_access log
+## stream by vhost. Use these for liveness, memory and upstream health.
+##
+## The keep rule bounds the scrape: the admin endpoint exposes thousands of
+## series per proxy, most of them per-cluster and per-route detail this edge
+## does not consume.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMPodScrape
+metadata:
+  name: edge-proxy
+  namespace: eg-edge
+spec:
+  selector:
+    matchLabels:
+      gateway.envoyproxy.io/owning-gateway-name: edge
+  podMetricsEndpoints:
+    - port: metrics
+      path: /stats/prometheus
+      scheme: http
+      interval: 30s
+      metricRelabelConfigs:
+        - sourceLabels: [__name__]
+          regex: "envoy_(server|http_downstream_rq|http_downstream_cx|cluster_upstream_rq|cluster_upstream_cx|listener_downstream_cx|listener_manager).*"
+          action: keep

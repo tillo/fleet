@@ -1,0 +1,104 @@
+# PINNED render of this chart bundle's HTTPRoute, Ingress and the Services
+# they name, labels dropped (infra-qwet.18). Read by tests/test_edge_hosts.py
+# and the fence test; CI fails when it drifts from `helm template`. Re-pin with
+# tools/ci/edge_chart_pins.py --rendered <dir> --write windmill
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/affinity: cookie
+    nginx.ingress.kubernetes.io/affinity-mode: persistent
+    nginx.ingress.kubernetes.io/configuration-snippet: 'proxy_set_header Accept-Encoding
+      $rum_accept_encoding;
+
+      sub_filter_types text/html;
+
+      sub_filter_once on;
+
+      sub_filter ''</head>'' ''<script defer src="https://rum.mdapi.ch/rum.js"></script></head>'';
+
+      '
+    nginx.ingress.kubernetes.io/enable-opentelemetry: 'true'
+    nginx.ingress.kubernetes.io/modsecurity-transaction-id: $request_id
+    nginx.ingress.kubernetes.io/opentelemetry-trust-incoming-span: 'true'
+    nginx.ingress.kubernetes.io/session-cookie-name: route
+  name: windmill
+  namespace: windmill
+spec:
+  rules:
+  - host: windmill.mdapi.ch
+    http:
+      paths:
+      - backend:
+          service:
+            name: windmill-extra
+            port:
+              number: 3000
+        path: /ws/
+        pathType: Prefix
+      - backend:
+          service:
+            name: windmill-extra
+            port:
+              number: 3000
+        path: /ws_debug/
+        pathType: Prefix
+  - host: windmill.mdapi.ch
+    http:
+      paths:
+      - backend:
+          service:
+            name: windmill-app
+            port:
+              number: 8000
+        path: /
+        pathType: Prefix
+  tls:
+  - hosts:
+    - windmill.mdapi.ch
+    secretName: windmill-cert
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: windmill-app
+  namespace: windmill
+spec:
+  ports:
+  - port: 8000
+    protocol: TCP
+    targetPort: 8000
+  selector:
+    app.kubernetes.io/name: windmill-app
+  sessionAffinity: ClientIP
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: windmill-extra
+  namespace: windmill
+spec:
+  ports:
+  - name: gateway
+    port: 3000
+    protocol: TCP
+    targetPort: 3000
+  - name: lsp
+    port: 3001
+    protocol: TCP
+    targetPort: 3001
+  - name: multiplayer
+    port: 3002
+    protocol: TCP
+    targetPort: 3002
+  - name: debugger
+    port: 3003
+    protocol: TCP
+    targetPort: 3003
+  selector:
+    app.kubernetes.io/name: windmill-extra
+  sessionAffinity: ClientIP
+  type: ClusterIP

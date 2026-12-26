@@ -1,0 +1,106 @@
+# UnboundSplitHorizonDown (infra-r9mzd.116, o2 mirror infra-l0xv5).
+# The rule paged on every single-node NotReady: 2026-12-03 06:14Z (quo) and 2026-12-04
+# 19:21Z (qua) each took ONE of the three anti-affine replicas unready for 4-7 min while
+# the other two kept answering. Its own description calls a single-pod outage tolerable.
+# It must page when the majority is gone, or when one replica stays down long enough to
+# be unrecoverable (the 2026-12-01 crash-loop held one replica down for 8 h, infra-bnr66).
+rule_files:
+- monitoring-rules/07-dns.yml
+evaluation_interval: 1m
+tests:
+- name: one-replica-lost-to-a-node-notready-for-7-minutes-stays-silent
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="split-horizon",deployment="unbound",pod="ksm-a"}
+    values: '3x40'
+  - series: kube_deployment_status_replicas_available{namespace="split-horizon",deployment="unbound",pod="ksm-a"}
+    values: '3x9 2x7 3x23'
+  alert_rule_test:
+  - eval_time: 14m
+    groupname: app-dns.stack
+    alertname: UnboundSplitHorizonDown
+    exp_alerts: []
+  - eval_time: 18m
+    groupname: app-dns.stack
+    alertname: UnboundSplitHorizonDown
+    exp_alerts: []
+- name: one-replica-crash-looping-for-hours-pages
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="split-horizon",deployment="unbound",pod="ksm-a"}
+    values: '3x60'
+  - series: kube_deployment_status_replicas_available{namespace="split-horizon",deployment="unbound",pod="ksm-a"}
+    values: '3x4 2x55'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-dns.stack
+    alertname: UnboundSplitHorizonDown
+    exp_alerts: []
+  - eval_time: 45m
+    groupname: app-dns.stack
+    alertname: UnboundSplitHorizonDown
+    exp_alerts:
+    - exp_labels:
+        namespace: split-horizon
+        deployment: unbound
+        service: unbound
+        severity: warning
+        component: DNS
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: "split-horizon/unbound: 1 replicas unavailable"
+        description: &desc |
+          Unbound split-horizon resolver is degraded. With 3 replicas
+          desired (anti-affinity), a single-pod outage is tolerable;
+          this alert fires when two or more are down for 3 min, or one
+          has been down for 30 min (unrecoverable, e.g. a crash-loop).
+          Internal vs external split-view resolution will fall through
+          to the next resolver (Technitium primary) which serves the
+          internal view to everyone — typically benign but worth noting.
+- name: majority-of-replicas-down-pages-within-minutes
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="split-horizon",deployment="unbound",pod="ksm-a"}
+    values: '3x20'
+  - series: kube_deployment_status_replicas_available{namespace="split-horizon",deployment="unbound",pod="ksm-a"}
+    values: '3x4 1x15'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: app-dns.stack
+    alertname: UnboundSplitHorizonDown
+    exp_alerts:
+    - exp_labels:
+        namespace: split-horizon
+        deployment: unbound
+        service: unbound
+        severity: warning
+        component: DNS
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: "split-horizon/unbound: 2 replicas unavailable"
+        description: *desc
+- name: a-kube-state-metrics-restart-right-before-a-node-blip-stays-silent
+  # KSM pods churn (6 different KSM pods served this series in 8 days). A fresh series
+  # that starts at the blip has no history: unaggregated, min_over_time sees only the
+  # down samples and pages after 3 min.
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="split-horizon",deployment="unbound",pod="ksm-a"}
+    values: '3x10 _x30'
+  - series: kube_deployment_status_replicas_available{namespace="split-horizon",deployment="unbound",pod="ksm-a"}
+    values: '3x10 _x30'
+  - series: kube_deployment_spec_replicas{namespace="split-horizon",deployment="unbound",pod="ksm-b"}
+    values: '_x11 3x29'
+  - series: kube_deployment_status_replicas_available{namespace="split-horizon",deployment="unbound",pod="ksm-b"}
+    values: '_x11 2x7 3x21'
+  alert_rule_test:
+  - eval_time: 16m
+    groupname: app-dns.stack
+    alertname: UnboundSplitHorizonDown
+    exp_alerts: []
+  - eval_time: 19m
+    groupname: app-dns.stack
+    alertname: UnboundSplitHorizonDown
+    exp_alerts: []

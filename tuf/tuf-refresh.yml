@@ -1,0 +1,49 @@
+## Ogni giorno: nuova versione e scadenza per snapshot e timestamp. Se fallisce,
+## il timestamp scade in un giorno e i client smettono di verificare: l'alert
+## sul Job fallito è parte del contratto, non un extra.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tuf-refresh
+  namespace: sigstore
+spec:
+  schedule: "15 4 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          imagePullSecrets: [{name: zot-pull}]
+          securityContext:
+            seccompProfile: {type: RuntimeDefault}
+            fsGroup: 65532
+          containers:
+            - name: refresh
+              image: zot.mdapi.ch/mdapi/tuf:0.1.0-mdapi.78@sha256:399e983bed5aef0a0c7988bf9237c2a5ccbe66dac81c52ce14a35108e99acfa2
+              imagePullPolicy: IfNotPresent
+              command: ["tufrepo", "refresh", "--dir", "/srv/tuf", "--keys-dir", "/keys"]
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {memory: 128Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                runAsUser: 65532
+                capabilities: {drop: ["ALL"]}
+              volumeMounts:
+                - {name: repo, mountPath: /srv/tuf}
+                - {name: keys, mountPath: /keys, readOnly: true}
+                - {name: tmp, mountPath: /tmp}
+          volumes:
+            - name: repo
+              persistentVolumeClaim: {claimName: tuf-repo}
+            - name: keys
+              secret: {secretName: tuf-keys}
+            - name: tmp
+              emptyDir: {}

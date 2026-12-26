@@ -1,0 +1,37 @@
+# Production Envoy Gateway install (bead infra-qwet.8).
+#
+# This is the data plane that takes the public edge at cutover
+# (eg-poc/CUTOVER.md, infra-qwet.12). Envoy holds its own VIP, 192.168.1.68;
+# .191 stays with nginx for LAN, sslh and Harvester. Until the bpi-r4 80/443
+# DNATs flip to .68, only LAN clients reach Envoy, and every host it does not
+# route itself is passed through to edge-pp-nginx (passthrough.yml).
+#
+# Raw bundle: Fleet Helm bundles silently drop loose manifests, and these are
+# loose manifests on purpose (no chart renders them).
+#
+# What "production" means here, measured on the v1.10 PoC (2026-11-30):
+#   - >= 2 Envoy replicas, a PDB and required anti-affinity: one replica plus
+#     externalTrafficPolicy Local cost ~11 s of failed connections on pod loss;
+#   - ~500 Mi request and 1 Gi limit per Envoy: the wasm CRS is why;
+#   - EnvoyPatchPolicy switched on in the controller;
+#   - the chart never installs Gateway API CRDs (RKE2 owns them).
+# tests/test_eg_edge_install_shape.py enforces all of it.
+#
+# Namespaces may attach their ListenerSet only after they carry the label
+# edge.mdapi.ch/listeners: "true". The waves (infra-qwet.9) add it per
+# namespace, so a tenant namespace cannot attach a listener by accident.
+defaultNamespace: eg-edge
+namespaceLabels:
+  ## the catch-all routes in eg-edge/passthrough.yml attach through the
+  ## same label every migrating namespace gets
+  edge.mdapi.ch/listeners: "true"
+  cd.mdapi.ch: fleet
+  cdenv.mdapi.ch: prod
+  pod-security.kubernetes.io/enforce: baseline
+  pod-security.kubernetes.io/enforce-version: latest
+  pod-security.kubernetes.io/warn: restricted
+  pod-security.kubernetes.io/warn-version: latest
+  pod-security.kubernetes.io/audit: restricted
+  pod-security.kubernetes.io/audit-version: latest
+dependsOn:
+  - name: mdapi-prod-envoy-gateway

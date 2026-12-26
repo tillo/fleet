@@ -1,0 +1,142 @@
+## Logged-in SSO path, proven without a Keycloak login: an auth stub answers
+## 200 with identity headers, and the gateway must pass them to the backend —
+## the half of the nginx auth-url contract the 401 row cannot show.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: authstub
+  namespace: eg-poc
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      ## infra-qwet.14: oauth2-proxy's /oauth2/auth answers 202, not 200.
+      ## Does Envoy's HTTP ext_authz treat 202 as allowed?
+      location = /auth202 {
+        add_header X-Auth-Request-User "alice" always;
+        return 202;
+      }
+      ## infra-qwet.14: which client headers reach the auth service, and does a
+      ## header a Lua request filter set before ext_authz arrive? Logged out
+      ## (no Cookie) -> 401 echoing what it saw; with any Cookie -> 200.
+      location = /probe {
+        add_header X-Seen-Redirect "$http_x_auth_request_redirect" always;
+        add_header X-Seen-Accept "$http_accept" always;
+        if ($http_cookie = "") {
+          return 401;
+        }
+        ## reached only when a Cookie arrived (its value is never echoed)
+        add_header X-Auth-Request-User "alice" always;
+        return 200;
+      }
+      location / {
+        add_header X-Auth-Request-User "alice" always;
+        add_header X-Auth-Request-Email "alice@example.test" always;
+        return 200;
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: authstub
+  namespace: eg-poc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: authstub
+  template:
+    metadata:
+      labels:
+        app: authstub
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: authstub
+          image: docker.io/nginx/nginx-unprivileged:1.31-alpine-slim@sha256:41186d0f4620ce732fbd36d2119ddc33df5b8e608cebbda849bf46ffbbfa2eaa
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            ## nginx needs writable /tmp and /var/cache/nginx; the container
+            ## root is read-only (restricted PSA).
+            - name: tmp
+              mountPath: /tmp
+            - name: cache
+              mountPath: /var/cache/nginx
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: conf
+          configMap:
+            name: authstub
+        - name: tmp
+          emptyDir: {}
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: authstub
+  namespace: eg-poc
+spec:
+  selector:
+    app: authstub
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: sso-stub
+  namespace: eg-poc
+spec:
+  parentRefs:
+    - name: eg
+      sectionName: https
+  hostnames: ["sso-stub.eg.mdapi.ch"]
+  rules:
+    - backendRefs:
+        - name: echo
+          port: 8080
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: sso-stub
+  namespace: eg-poc
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: sso-stub
+  extAuth:
+    http:
+      backendRefs:
+        - name: authstub
+          port: 8080
+      pathOverride: /auth
+      headersToBackend:
+        - x-auth-request-user
+        - x-auth-request-email

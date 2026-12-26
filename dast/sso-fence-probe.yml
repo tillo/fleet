@@ -1,0 +1,149 @@
+# Daily proof that each enforced SSO-app fence holds (infra-lu9ae, after infra-ckjqo).
+# These apps serve their admin UI with no login at the Service; their only in-cluster
+# protection is an `enforce.<app>` Calico ingress policy. From ns dast, a TCP connect to
+# each one's Service must TIME OUT (Calico Deny drops). Anything else fails the run:
+#   OPEN <app>          the connect succeeded: the fence is reverted, or its selector no
+#                       longer matches the pods (chart bump relabelled them);
+#   inconclusive <app>  refused, unresolvable...: no endpoints or a renamed Service;
+#   blind               the control (rke2-ingress-nginx :443, reached through the same
+#                       any-pod egress rule) did not connect either, so a timeout here
+#                       would prove nothing.
+# The pod does a bare connect() and closes: it sends nothing, reads nothing, holds no
+# token. Its egress reaches any pod on any TCP port on purpose, so that only the app's own
+# policy decides the outcome. A probed app stays in EXCLUDED_APPS (service-discover.yml):
+# the fence is proof, not permission to scan.
+#
+# Adding an app: when its enforce.<app> lands, add it to PROBES; CI fails until you do
+# (tests/test_sso_fence_probe.py), and fails if you probe an app still learn-only.
+# Alerting: the generic CronJobStale / CronJobNeverSucceeded (see fleet.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dast-sso-fence-probe
+  namespace: dast
+data:
+  sso-fence-probe.py: |
+    """Connect to each fenced SSO app's Service from ns dast: every one must time out."""
+    import socket
+    import sys
+
+    TIMEOUT = 5
+    CONTROL = ("ingress-expose.kube-system.svc.cluster.local", 443)  # the edge: open to every pod
+    # "<svc>.<ns>" -> Service port. Only apps whose enforce.<app> policy is live.
+    PROBES = {
+        "policy-reporter-ui.kyverno": 8080,  # enforce.policy-reporter-ui, 2026-12-24
+    }
+
+
+    def attempt(address):
+        """'connect', 'timeout', or the error that ended the attempt."""
+        try:
+            socket.create_connection(address, timeout=TIMEOUT).close()
+            return "connect"
+        except TimeoutError:
+            return "timeout"
+        except OSError as err:
+            return f"{type(err).__name__}: {err}"
+
+
+    def verdict(app, outcome):
+        if outcome == "timeout":
+            return f"fenced {app}"
+        if outcome == "connect":
+            return f"OPEN {app}: connected from ns dast -- the fence is gone or selects nothing"
+        return f"inconclusive {app}: {outcome}"
+
+
+    def run():
+        control = attempt(CONTROL)
+        if control != "connect":
+            print(f"blind: control {CONTROL[0]}:{CONTROL[1]} did not connect ({control}); a timeout proves nothing")
+            return 1
+        failed = 0
+        for app, port in sorted(PROBES.items()):
+            name, ns = app.split(".", 1)
+            line = verdict(app, attempt((f"{name}.{ns}.svc.cluster.local", port)))
+            failed += not line.startswith("fenced ")
+            print(line)
+        print(f"sso-fence-probe: {len(PROBES) - failed}/{len(PROBES)} fenced")
+        return 1 if failed else 0
+
+
+    if __name__ == "__main__":
+        sys.exit(run())
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sso-fence-probe
+  namespace: dast
+spec:
+  # Daily, odd minute.
+  schedule: "43 5 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 2
+  startingDeadlineSeconds: 3600
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 172800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: sso-fence-probe
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          priorityClassName: mdapi-low
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile: {type: RuntimeDefault}
+          volumes:
+            - name: probe
+              configMap: {name: dast-sso-fence-probe}
+          containers:
+            - name: probe
+              image: docker.io/library/python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
+              imagePullPolicy: IfNotPresent
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: {drop: [ALL]}
+              resources:
+                requests: {cpu: 10m, memory: 32Mi}
+                limits: {cpu: 100m, memory: 64Mi}
+              volumeMounts:
+                - {name: probe, mountPath: /probe, readOnly: true}
+              command: ["python3", "-I", "/probe/sso-fence-probe.py"]
+---
+# The probe's egress: DNS, then any pod on any TCP port. Never off-cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sso-fence-probe-egress
+  namespace: dast
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: sso-fence-probe
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - {protocol: TCP}

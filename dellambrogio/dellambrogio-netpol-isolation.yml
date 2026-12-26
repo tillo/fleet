@@ -1,0 +1,204 @@
+# ENFORCING two-way isolation of the hosted property dellambrogio (static site + start.mdapi.ch forms).
+# infra-simfh (user 2026-12-03: "fix the tenant isolation"). Replaces
+# learn.dellambrogio-isolation, written from its window 2026-12-03 18:40Z -> 2026-12-15
+# (journald suppression 0 on every node, replay rows dropped; analysis in
+# ~/hosted-properties-netpol-analysis-20261215.md). Model: the tenant-onboard skill.
+#
+# What crossed the namespace boundary in the window:
+#   in   edge controllers -> 80, every hour of the window
+#   out  nothing crossed the namespace in 12 days. Allowed anyway, from the config
+#        (the window cannot show a form nobody submitted):
+#        - windmill.mdapi.ch (WINDMILL_FLOW_URL) resolves to .191 -> edge controllers 443
+#        - plex-auth/plex-oidc-bridge:8080 (PLEX_BRIDGE_INTERNAL_URL); plex-auth's own
+#          ingress policy already admits app=dellambrogio on 8080
+#        - mail.mdapi.ch:587 (msmtp) resolves to the PUBLIC address -> internet rule
+# Everything else seen was pod-IP reuse by short-lived jobs (one hour, port 80, an IP
+# that a few minutes earlier belonged to an ingress-nginx pod), not callers.
+#
+# Kubelet probes are not policed (Calico always lets a host reach its own pods), so
+# there is no node ipBlock: these pods sit behind ClusterIP Services only.
+# Calico order: Calico policies (500/600) -> these k8s ones (1000) -> the Log + Deny
+# tail (2000), so a refused connection leaves a netpol_flows row.
+# Revert: git revert (Fleet re-creates; kubectl delete buys ~90 s).
+# Pinned by tests/test_hosted_properties_are_isolated.py.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: dellambrogio
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-same-namespace
+  namespace: dellambrogio
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: {}
+  egress:
+    - to:
+        - podSelector: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-edge
+  namespace: dellambrogio
+spec:
+  podSelector:
+    matchLabels:
+      app: dellambrogio
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        ## the edge: ingress-nginx (LAN VIP .191), edge-pp-nginx (behind Envoy .68)
+        ## and Traefik (the RKE2 1.36 dual list), all in kube-system, plus the Envoy
+        ## edge itself for hosts migrated to it (infra-qwet). Same list as
+        ## enforce.nextcloud-aio-apache.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 80
+---
+## CoreDNS by selector: pods reach it by pod IP, never the VIP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dns
+  namespace: dellambrogio
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+## The internet, but no private range: the carve-out is the containment.
+## Covers mail.mdapi.ch:587 (resolves to the public address) and the volsync mover -> B2.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-internet
+  namespace: dellambrogio
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+---
+## Hairpin: our own public hostnames resolve to 192.168.1.191 inside the cluster, and
+## kube-proxy rewrites the VIP to an edge pod BEFORE policy, so select the pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-to-edge
+  namespace: dellambrogio
+spec:
+  podSelector:
+    matchLabels:
+      app: dellambrogio
+  policyTypes: [Egress]
+  egress:
+    - to:
+        ## the edge: ingress-nginx (LAN VIP .191), edge-pp-nginx (behind Envoy .68)
+        ## and Traefik (the RKE2 1.36 dual list), all in kube-system, plus the Envoy
+        ## edge itself for hosts migrated to it (infra-qwet). Same list as
+        ## enforce.nextcloud-aio-apache.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+
+---
+## "Continue with Plex" on start.mdapi.ch/request: /token and the JWKS are fetched
+## in-cluster (PLEX_BRIDGE_INTERNAL_URL). Not seen in the window (no one used it).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-plex-oidc-bridge
+  namespace: dellambrogio
+spec:
+  podSelector:
+    matchLabels:
+      app: dellambrogio
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: plex-auth
+          podSelector:
+            matchLabels:
+              app: plex-oidc-bridge
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+## Log, then Deny, both ways: k8s NetworkPolicy cannot log. Runs after the k8s
+## policies (order 1000), so it only sees what none of them allowed.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.dellambrogio-isolation
+  namespace: dellambrogio
+spec:
+  order: 2000
+  selector: all()
+  types:
+    - Ingress
+    - Egress
+  ingress:
+    - action: Log
+    - action: Deny
+  egress:
+    - action: Log
+    - action: Deny

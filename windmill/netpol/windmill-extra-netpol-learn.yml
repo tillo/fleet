@@ -1,0 +1,35 @@
+# LEARN MODE: logs every new INBOUND connection to windmill-extra (LSP/debugger :3000-3003) that does not come from an
+# edge proxy, and blocks NOTHING (bead infra-az8.19.6).
+# Why: windmill-extra is published at the edge (/ws/ and /ws_debug/ on windmill.mdapi.ch), so an in-cluster caller reaches it without the
+# edge WAF. This window names the in-cluster callers an enforcing allow-list must admit
+# (expected: none besides the edge; windmill-app may proxy to it; kubelet probes are
+# node-local and never policed). After >= 7 days: /netpol-learn-analyse windmill, then
+# replace this file with a hand-written enforce.windmill-extra ending in Log + Deny, in the same
+# change that deletes it.
+# Pre-allowed unlogged (known callers, the bulk of the traffic): rke2-ingress-nginx and
+# its PROXY clone edge-pp-nginx, rke2-traefik (1.9 dual list) and the eg-edge Envoy.
+# ⛔ MUST NOT BLOCK: keep Log then the trailing unconditional Allow.
+# Test: tests/test_ckjqo_sso_app_learn_policies_never_block.py
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: learn.windmill-extra
+  namespace: windmill
+spec:
+  order: 500
+  selector: app.kubernetes.io/name == "windmill-extra"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "edge-pp-nginx", "rke2-traefik"}
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "eg-edge"
+        selector: gateway.envoyproxy.io/owning-gateway-name == "edge"
+    - action: Log
+    - action: Allow

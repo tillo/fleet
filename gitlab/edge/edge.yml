@@ -1,0 +1,204 @@
+# gitlab.mdapi.ch and *.pages.mdapi.ch on the Envoy edge (eg-edge/edge, infra-qwet.9 wave 7).
+# HAND-OWNED: drafted with tools/edge_host.render_host from the chart's pinned Ingresses
+# (tests/edge_chart_hosts/gitlab.yaml); test_edge_hosts.py checks them against those
+# Ingresses. Hand-written rather than the chart's gatewayApi mode: that switch is chart-wide
+# (Pages, registry, its own Gateway/EnvoyProxy objects) and would rework the rollback Ingress.
+#
+# gitlab.mdapi.ch, what nginx does and the edge equivalent:
+#   * proxy-body-size 0 + WAF engine off (rule 1900): no body cap, bodies stream (no BTP buffer).
+#   * proxy-read-timeout 600: listener ClientTrafficPolicy streamIdleTimeout 600s.
+#   * proxy-connect-timeout 15: BackendTrafficPolicy timeout.tcp.connectTimeout 15s.
+#   * service-upstream: nginx dials the Service VIP, Envoy the pod endpoints. Same backends,
+#     finer load balancing; not reproduced.
+#   * the RUM configuration-snippet: the RUM Lua, as on every other RUM host.
+#   * %2F in project paths: kept by edge-buffers (escapedSlashesAction KeepUnchanged).
+# *.pages.mdapi.ch: wildcard listener on pages-cert (*.pages.mdapi.ch), WAF DetectionOnly
+# (rule 1914), body buffer from proxy-body-size 0 (256 MiB ceiling, user decision 12-23).
+# Rollback: revert the MR. With no listener, the edge passes both hosts back to nginx.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: pages
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: edge
+    namespace: eg-edge
+  listeners:
+  - name: pages
+    protocol: HTTPS
+    port: 443
+    hostname: '*.pages.mdapi.ch'
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: pages-cert
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: gitlab-gitlab-pages
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: pages
+  hostnames:
+  - '*.pages.mdapi.ch'
+  rules:
+  - backendRefs:
+    - name: gitlab-gitlab-pages
+      port: 8090
+    timeouts:
+      request: 0s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: gitlab-gitlab-pages
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: gitlab-gitlab-pages
+  mergeType: StrategicMerge
+  requestBuffer:
+    limit: 256Mi
+    mode: LimitOnly
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: pages-frame-guard
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: gitlab-gitlab-pages
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n  if\
+      \ h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"content-security-policy\"\
+      )\n  if csp ~= nil and string.find(string.lower(csp), \"frame-ancestors\", 1, true) then return\
+      \ end\n  h:add(\"x-frame-options\", \"SAMEORIGIN\")\nend\n"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: gitlab
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: edge
+    namespace: eg-edge
+  listeners:
+  - name: gitlab
+    protocol: HTTPS
+    port: 443
+    hostname: gitlab.mdapi.ch
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: gitlab-cert
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: gitlab-webservice-default
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: gitlab
+  hostnames:
+  - gitlab.mdapi.ch
+  rules:
+  - backendRefs:
+    - name: gitlab-webservice-default
+      port: 8181
+    timeouts:
+      request: 0s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: gitlab-frame-guard
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: gitlab-webservice-default
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n  if\
+      \ h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"content-security-policy\"\
+      )\n  if csp ~= nil and string.find(string.lower(csp), \"frame-ancestors\", 1, true) then return\
+      \ end\n  h:add(\"x-frame-options\", \"SAMEORIGIN\")\nend\n"
+  - type: Inline
+    inline: "function envoy_on_request(request_handle)\n  local h = request_handle:headers()\n  local\
+      \ accept = h:get(\"accept\")\n  if accept ~= nil and string.find(string.lower(accept), \"text/html\"\
+      , 1, true) then\n    h:remove(\"accept-encoding\")\n  end\nend\n\nfunction envoy_on_response(response_handle)\n\
+      \  local h = response_handle:headers()\n  local ct = h:get(\"content-type\")\n  if ct == nil or\
+      \ not string.find(string.lower(ct), \"text/html\", 1, true) then return end\n  if h:get(\"content-encoding\"\
+      ) ~= nil then return end\n  local declared = tonumber(h:get(\"content-length\") or \"0\") or 0\n\
+      \  if declared > 786432 then return end\n  local body = response_handle:body()\n  if body == nil\
+      \ or body:length() == 0 then return end\n  local b = body:getBytes(0, body:length())\n  local i\
+      \ = string.find(string.lower(b), \"</head>\", 1, true)\n  if i == nil then return end\n  body:setBytes(string.sub(b,\
+      \ 1, i - 1) .. '<script defer src=\"https://rum.mdapi.ch/rum.js\"></script>' .. string.sub(b, i))\n\
+      end\n"
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: gitlab
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: gitlab
+  connection:
+    bufferLimit: 1Mi
+  http2:
+    initialStreamWindowSize: 1Mi
+    initialConnectionWindowSize: 2Mi
+  path:
+    escapedSlashesAction: KeepUnchanged
+  headers:
+    lateResponseHeaders:
+      set:
+      - name: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains
+      - name: X-Content-Type-Options
+        value: nosniff
+      remove:
+      - Server
+  timeout:
+    http:
+      streamIdleTimeout: 600s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: gitlab-webservice-default
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: gitlab-webservice-default
+  mergeType: StrategicMerge
+  timeout:
+    tcp:
+      connectTimeout: 15s

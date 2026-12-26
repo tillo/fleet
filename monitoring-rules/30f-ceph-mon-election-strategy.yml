@@ -1,0 +1,59 @@
+## Ceph mon election strategy fell back to classic (infra-r9mzd.253).
+##
+## On 2026-12-23 19:57 a ~30 s partial cut of Ceph traffic between qui and qua (zot
+## scrubbing the RGW at 560 MB/s, infra-r9mzd.252) made mon.ad and mon.ae each lead a quorum
+## with mon.ag: CephMonDownQuorumAtRisk (o2 infra-zgci3). Under the CLASSIC strategy a
+## mon that loses one peer calls an election even when the others still reach each
+## other; CONNECTIVITY elects the best-connected mon, so a one-link cut does not split.
+##
+## Set by hand on 2026-12-24 (`ceph mon set election_strategy connectivity`). The value
+## lives only in the monmap: Rook v1.21.5 sets it for stretch clusters only, never
+## reverts it, and a monmap rebuilt from scratch comes back at classic. No mgr metric
+## exports it, so f/probe/ceph_mon_election_strategy (hourly, `heal` worker) reads
+## `ceph mon dump -f json` in the toolbox and pushes ceph_mon_election_strategy
+## (1 classic, 2 disallow, 3 connectivity).
+##
+## for: 2h = two hourly probe runs, so one transient read cannot page.
+## Severity warning (internal Storage component): not an outage; the mons only split
+## again if a partial network cut happens while this is wrong. Fix is one command.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-ceph-mon-election-strategy
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-ceph-mon-election-strategy
+    rules:
+    - alert: CephMonElectionStrategyNotConnectivity
+      expr: ceph_mon_election_strategy != 3
+      for: 2h
+      labels:
+        service: 'ceph'
+        namespace: 'rook-ceph'
+        severity: warning
+        component: Storage
+        team: mdapi
+      annotations:
+        summary: 'Ceph mon election strategy is {{ $value }}, not connectivity (3)'
+        description: |
+          The monmap election_strategy is {{ $value }} (1 classic, 2 disallow, 3 connectivity). Under classic, a partial cut between two mon nodes lets each of them lead a quorum with the third: that split the mons on 2026-12-23 (CephMonDownQuorumAtRisk, infra-r9mzd.252). Connectivity was set by hand on 2026-12-24; Rook does not manage it outside stretch mode, and a monmap rebuilt from scratch comes back at classic.
+          Check: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph mon dump -f json  (election_strategy).
+          Fix: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph mon set election_strategy connectivity  (the mons re-elect once, a few seconds). The alert clears on the next hourly probe run (f/probe/ceph_mon_election_strategy).
+    - alert: CephMonElectionStrategyProbeFailing
+      expr: ceph_mon_election_strategy_probe_success == 0
+      for: 2h
+      labels:
+        service: 'ceph'
+        namespace: 'rook-ceph'
+        severity: warning
+        component: Storage
+        team: mdapi
+      annotations:
+        summary: 'f/probe/ceph_mon_election_strategy failed for 2h: no election-strategy guard'
+        description: |
+          The hourly probe could not read `ceph mon dump -f json` from the rook-ceph-tools pod, so no strategy reading exists (its gauge was cleared) and CephMonElectionStrategyNotConnectivity is blind.
+          Usual causes: the toolbox pod is down (cluster alerts cover it), or the heal worker SA lost its rook-ceph pods/exec grant (heal-ceph-exec-pin allows `ceph mon dump -f json`).
+          Read the last job log in Windmill (script f/probe/ceph_mon_election_strategy).

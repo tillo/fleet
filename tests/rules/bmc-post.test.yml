@@ -1,0 +1,75 @@
+# app-batch-jobs.bmc-post (infra-ufnp6.2): f/probe/bmc_post_health's out-of-band node state.
+# A node powered on in POST, and a NotReady node whose BMC finished POST, each page once;
+# a healthy fleet, a node merely rebooting, and a powered-off node stay silent.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1m
+tests:
+- name: healthy-is-silent
+  interval: 1m
+  input_series:
+  - {series: 'bmc_power_on{host="quo"}', values: '1x40'}
+  - {series: 'bmc_post_finished{host="quo"}', values: '1x40'}
+  - {series: 'bmc_reachable{host="quo"}', values: '1x40'}
+  - {series: 'bmc_post_health_probe_success', values: '1x40'}
+  - {series: 'kube_node_status_condition{node="quo",condition="Ready",status="true"}', values: '1x40'}
+  alert_rule_test:
+  - {eval_time: 40m, groupname: app-batch-jobs.bmc-post, alertname: BmcStuckInPost, exp_alerts: []}
+  - {eval_time: 40m, groupname: app-batch-jobs.bmc-post, alertname: NodeWedgedBmcHealthy, exp_alerts: []}
+  - {eval_time: 40m, groupname: app-batch-jobs.bmc-post, alertname: BmcUnreachable, exp_alerts: []}
+  - {eval_time: 40m, groupname: app-batch-jobs.bmc-post, alertname: BmcPostProbeFailing, exp_alerts: []}
+- name: stuck-in-post-pages-after-15m-not-before
+  interval: 1m
+  input_series:
+  - {series: 'bmc_power_on{host="quo"}', values: '1x40'}
+  - {series: 'bmc_post_finished{host="quo"}', values: '0x40'}
+  - {series: 'kube_node_status_condition{node="quo",condition="Ready",status="true"}', values: '0x40'}
+  alert_rule_test:
+  - {eval_time: 10m, groupname: app-batch-jobs.bmc-post, alertname: BmcStuckInPost, exp_alerts: []}
+  - eval_time: 30m
+    groupname: app-batch-jobs.bmc-post
+    alertname: BmcStuckInPost
+    exp_alerts:
+    - exp_labels: {host: quo, service: chassis, severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "quo is powered on but has not finished POST for 15 min"
+        description: "The iLO of quo reports power On and a PostState other than\nFinishedPost (see bmc_post_state). The OS has not started, so nothing in-band\nwill recover it. On 2026-12-08 quo sat like this for 90 min; one Redfish\nComputerSystem.Reset ForceRestart cleared it (iLO 4 wants the trailing slash).\nCheck the console first if a firmware update or RAID rebuild may be running.\n"
+  - {eval_time: 30m, groupname: app-batch-jobs.bmc-post, alertname: NodeWedgedBmcHealthy, exp_alerts: []}
+- name: notready-with-finished-post-pages-wedge
+  interval: 1m
+  input_series:
+  - {series: 'bmc_power_on{host="qui"}', values: '1x40'}
+  - {series: 'bmc_post_finished{host="qui"}', values: '1x40'}
+  - {series: 'kube_node_status_condition{node="qui",condition="Ready",status="true",instance="a"}', values: '0x40'}
+  alert_rule_test:
+  - {eval_time: 5m, groupname: app-batch-jobs.bmc-post, alertname: NodeWedgedBmcHealthy, exp_alerts: []}
+  - eval_time: 30m
+    groupname: app-batch-jobs.bmc-post
+    alertname: NodeWedgedBmcHealthy
+    exp_alerts:
+    - exp_labels: {host: qui, node: qui, service: chassis, severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "qui is NotReady while its iLO says On and FinishedPost"
+        description: "The hardware booted but the node is not Ready: a wedged OS (iSCSI or D-state\ndeadlock, memory thrash, dead kubelet), not a dead box. Try SSH first\n(bpi-r4 -> rancher@node), then the iLO console; a reset is the last resort.\nSkill: node-wedge-forensics.\n"
+  - {eval_time: 30m, groupname: app-batch-jobs.bmc-post, alertname: BmcStuckInPost, exp_alerts: []}
+- name: powered-off-node-is-not-stuck-in-post
+  interval: 1m
+  input_series:
+  - {series: 'bmc_power_on{host="qua"}', values: '0x40'}
+  - {series: 'bmc_post_finished{host="qua"}', values: '0x40'}
+  alert_rule_test:
+  - {eval_time: 40m, groupname: app-batch-jobs.bmc-post, alertname: BmcStuckInPost, exp_alerts: []}
+- name: unreachable-bmc-pages-after-30m
+  interval: 1m
+  input_series:
+  - {series: 'bmc_reachable{host="quarto"}', values: '0x45'}
+  alert_rule_test:
+  - {eval_time: 20m, groupname: app-batch-jobs.bmc-post, alertname: BmcUnreachable, exp_alerts: []}
+  - eval_time: 40m
+    groupname: app-batch-jobs.bmc-post
+    alertname: BmcUnreachable
+    exp_alerts:
+    - exp_labels: {host: quarto, service: chassis, severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "f/probe/bmc_post_health cannot read the iLO of quarto"
+        description: "Redfish Systems/1 failed for 30 min with the bmcread account. Causes seen or\nexpected: iLO wedged, network, the bmcread password changed outside Akeyless\n(/mdapi/ilo/quarto/ro_*), or a certificate change (quarto's iLO 5\nleaf is pinned in the probe until it gets a house certificate).\n"

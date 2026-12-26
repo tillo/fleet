@@ -1,0 +1,104 @@
+# DefectDojoFeedStale (infra-r1ywu): each feed is judged against its own cadence. The daily
+# sync re-imports a DAST feed only while its newest scan pod exists (Job TTL 48 h), so
+# service-dast (weekly) and dom-dast (monthly) legitimately go days without an import.
+# Values are the import timestamp: vmalert-tool's clock starts at 946684800 (2000-01-01),
+# so the feed's age at eval_time is eval_time itself.
+rule_files:
+- monitoring-rules/78-defectdojo.yml
+evaluation_interval: 1h
+tests:
+- name: three-days-pages-a-daily-feed-only
+  interval: 1h
+  input_series:
+  - series: defectdojo_engagement_last_import_timestamp_seconds{engagement="ci-grype",product="a"}
+    values: 946684800+0x100
+  - series: defectdojo_engagement_last_import_timestamp_seconds{engagement="service-dast",product="b"}
+    values: 946684800+0x100
+  - series: defectdojo_engagement_last_import_timestamp_seconds{engagement="dom-dast",product="b"}
+    values: 946684800+0x100
+  alert_rule_test:
+  - eval_time: 72h
+    groupname: app-defectdojo.record
+    alertname: DefectDojoFeedStale
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-defectdojo.record
+        alertname: DefectDojoFeedStale
+        engagement: ci-grype
+        service: defectdojo
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "DefectDojo feed ci-grype last imported 3d 0h 0m 0s ago"
+        description: |
+          No product's ci-grype engagement got a new import for one scan
+          period plus two days: DefectDojo is describing an estate that no longer exists.
+          Check the latest run of f/security/defectdojo_grype_sync (schedule
+          f/security/defectdojo_grype_sync_schedule); for ci-*, that the mdapi/*
+          `scan`/`secret-scan` CI jobs still publish their reports; for *-dast, that
+          the CronJob of the same name in namespace dast ran and finished.
+- name: weekly-feed-pages-after-a-missed-week
+  interval: 1h
+  input_series:
+  - series: defectdojo_engagement_last_import_timestamp_seconds{engagement="service-dast",product="b"}
+    values: 946684800+0x300
+  - series: defectdojo_engagement_last_import_timestamp_seconds{engagement="dom-dast",product="b"}
+    values: 946684800+0x300
+  alert_rule_test:
+  - eval_time: 216h
+    groupname: app-defectdojo.record
+    alertname: DefectDojoFeedStale
+    exp_alerts: []
+  - eval_time: 222h
+    groupname: app-defectdojo.record
+    alertname: DefectDojoFeedStale
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-defectdojo.record
+        alertname: DefectDojoFeedStale
+        engagement: service-dast
+        service: defectdojo
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "DefectDojo feed service-dast last imported 9d 6h 0m 0s ago"
+        description: |
+          No product's service-dast engagement got a new import for one scan
+          period plus two days: DefectDojo is describing an estate that no longer exists.
+          Check the latest run of f/security/defectdojo_grype_sync (schedule
+          f/security/defectdojo_grype_sync_schedule); for ci-*, that the mdapi/*
+          `scan`/`secret-scan` CI jobs still publish their reports; for *-dast, that
+          the CronJob of the same name in namespace dast ran and finished.
+- name: monthly-feed-pages-after-a-missed-month
+  interval: 1h
+  input_series:
+  - series: defectdojo_engagement_last_import_timestamp_seconds{engagement="dom-dast",product="b"}
+    values: 946684800+0x900
+  alert_rule_test:
+  - eval_time: 792h
+    groupname: app-defectdojo.record
+    alertname: DefectDojoFeedStale
+    exp_alerts: []
+  - eval_time: 798h
+    groupname: app-defectdojo.record
+    alertname: DefectDojoFeedStale
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-defectdojo.record
+        alertname: DefectDojoFeedStale
+        engagement: dom-dast
+        service: defectdojo
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "DefectDojo feed dom-dast last imported 33d 6h 0m 0s ago"
+        description: |
+          No product's dom-dast engagement got a new import for one scan
+          period plus two days: DefectDojo is describing an estate that no longer exists.
+          Check the latest run of f/security/defectdojo_grype_sync (schedule
+          f/security/defectdojo_grype_sync_schedule); for ci-*, that the mdapi/*
+          `scan`/`secret-scan` CI jobs still publish their reports; for *-dast, that
+          the CronJob of the same name in namespace dast ran and finished.

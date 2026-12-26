@@ -1,0 +1,100 @@
+# DefectDojoAutoRiskAcceptanceNotRenewed has two renewal paths with different clocks
+# (infra-nry8o):
+#   * GitLab/CI products: defectdojo_grype_sync renews daily -> 30 d left, so under
+#     25 d means five missed runs;
+#   * mdapi-runtime products: pod_image_cve_scan renews when an image is RE-SCANNED,
+#     and its rotation reaches ~6 d (oldest_scan_age 5.76 d measured 2026-11-28), so a
+#     healthy runtime acceptance dips to ~24 d every cycle. Its threshold is 20 d.
+#
+# vmalert-tool's clock starts at 946684800 (2000-01-01). Each expiry below is set so
+# that at eval_time 70m the value (expiry - time()) is a round number of days.
+rule_files:
+- monitoring-rules/78-defectdojo.yml
+evaluation_interval: 1m
+tests:
+- name: a-runtime-acceptance-at-24-days-is-a-normal-rotation-tail
+  interval: 1m
+  input_series:
+  - series: defectdojo_risk_acceptance_expiry_timestamp_seconds{origin="auto",product_type="mdapi-runtime",product="docker.io/x",product_id="1",risk_acceptance="r",risk_acceptance_id="1"}
+    values: 948762600x80
+  alert_rule_test:
+  - eval_time: 70m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoAutoRiskAcceptanceNotRenewed
+    exp_alerts: []
+- name: a-runtime-acceptance-at-19-days-missed-more-than-a-rotation
+  interval: 1m
+  input_series:
+  - series: defectdojo_risk_acceptance_expiry_timestamp_seconds{origin="auto",product_type="mdapi-runtime",product="docker.io/x",product_id="1",risk_acceptance="r",risk_acceptance_id="1"}
+    values: 948330600x80
+  alert_rule_test:
+  - eval_time: 70m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoAutoRiskAcceptanceNotRenewed
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-defectdojo.record
+        alertname: DefectDojoAutoRiskAcceptanceNotRenewed
+        origin: auto
+        product_type: mdapi-runtime
+        product: docker.io/x
+        product_id: "1"
+        risk_acceptance: r
+        risk_acceptance_id: "1"
+        service: defectdojo
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "Auto risk acceptance 'r' is no longer renewed (19d 0h 0m 0s left)"
+        description: |
+          An automatic acceptance's expiry is renewed to 30 days out whenever its
+          product is scanned again: daily by f/security/defectdojo_grype_sync for
+          GitLab/CI products, and on each re-scan by f/security/pod_image_cve_scan
+          for mdapi-runtime images (rotation up to ~6 d, hence their 20 d threshold).
+          Either that scanner is failing for product docker.io/x, or it no longer
+          produces this acceptance (product renamed or gone). At expiry its findings
+          reactivate.
+- name: a-ci-acceptance-at-24-days-missed-five-daily-runs
+  interval: 1m
+  input_series:
+  - series: defectdojo_risk_acceptance_expiry_timestamp_seconds{origin="auto",product_type="mdapi",product="mdapi/x",product_id="2",risk_acceptance="c",risk_acceptance_id="2"}
+    values: 948762600x80
+  alert_rule_test:
+  - eval_time: 70m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoAutoRiskAcceptanceNotRenewed
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-defectdojo.record
+        alertname: DefectDojoAutoRiskAcceptanceNotRenewed
+        origin: auto
+        product_type: mdapi
+        product: mdapi/x
+        product_id: "2"
+        risk_acceptance: c
+        risk_acceptance_id: "2"
+        service: defectdojo
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "Auto risk acceptance 'c' is no longer renewed (24d 0h 0m 0s left)"
+        description: |
+          An automatic acceptance's expiry is renewed to 30 days out whenever its
+          product is scanned again: daily by f/security/defectdojo_grype_sync for
+          GitLab/CI products, and on each re-scan by f/security/pod_image_cve_scan
+          for mdapi-runtime images (rotation up to ~6 d, hence their 20 d threshold).
+          Either that scanner is failing for product mdapi/x, or it no longer
+          produces this acceptance (product renamed or gone). At expiry its findings
+          reactivate.
+- name: a-human-acceptance-is-not-this-alerts-business
+  interval: 1m
+  input_series:
+  - series: defectdojo_risk_acceptance_expiry_timestamp_seconds{origin="human",product_type="mdapi",product="mdapi/x",product_id="2",risk_acceptance="h",risk_acceptance_id="3"}
+    values: 948330600x80
+  alert_rule_test:
+  - eval_time: 70m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoAutoRiskAcceptanceNotRenewed
+    exp_alerts: []

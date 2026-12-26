@@ -1,0 +1,81 @@
+# app-k8s.loadbalancer-allocation (infra-3rm.39): early warning before a MetalLB pool
+# runs dry, from the controller's own allocator gauges.
+rule_files:
+- monitoring-rules/86-loadbalancer-allocation.yml
+evaluation_interval: 1m
+tests:
+- name: a-pool-above-85-percent-warns-a-single-address-pool-never
+  interval: 1m
+  input_series:
+  - series: metallb_allocator_addresses_total{pool="prod-pool",namespace="metallb-system",pod="c"}
+    values: 59x90
+  - series: metallb_allocator_addresses_in_use_total{pool="prod-pool",namespace="metallb-system",pod="c"}
+    values: 50x30 52x60
+  - series: metallb_allocator_addresses_total{pool="split-horizon",namespace="metallb-system",pod="c"}
+    values: 1x90
+  - series: metallb_allocator_addresses_in_use_total{pool="split-horizon",namespace="metallb-system",pod="c"}
+    values: 1x90
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: app-k8s.loadbalancer-allocation
+    alertname: MetalLBPoolNearlyExhausted
+    exp_alerts: []
+  - eval_time: 80m
+    groupname: app-k8s.loadbalancer-allocation
+    alertname: MetalLBPoolNearlyExhausted
+    exp_alerts:
+    - exp_labels:
+        service: metallb-controller
+        namespace: metallb-system
+        pool: prod-pool
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: MetalLB pool prod-pool is 88.14% allocated (no pool label and 100% = controller scrape blind)
+        description: 'The pool is close to running out; the next LoadBalancer Services will pend
+
+          (LoadBalancerServicePending). Check for stale allocations first (a Service that
+
+          moved LB -> ClusterIP, memory metallb_stale_allocation_*), then widen the pool
+
+          in metallb-pools/. With no `pool` label the series
+
+          metallb_allocator_addresses_total is missing: the VMPodScrape
+
+          metallb-controller in metallb-system is blind or the controller is down.
+
+          '
+- name: a-blind-controller-scrape-warns
+  interval: 1m
+  input_series:
+  - series: kube_service_spec_type{namespace="a",service="x",type="LoadBalancer"}
+    values: 1x90
+  alert_rule_test:
+  - eval_time: 80m
+    groupname: app-k8s.loadbalancer-allocation
+    alertname: MetalLBPoolNearlyExhausted
+    exp_alerts:
+    - exp_labels:
+        service: metallb-controller
+        namespace: metallb-system
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: MetalLB pool  is 100% allocated (no pool label and 100% = controller scrape blind)
+        description: 'The pool is close to running out; the next LoadBalancer Services will pend
+
+          (LoadBalancerServicePending). Check for stale allocations first (a Service that
+
+          moved LB -> ClusterIP, memory metallb_stale_allocation_*), then widen the pool
+
+          in metallb-pools/. With no `pool` label the series
+
+          metallb_allocator_addresses_total is missing: the VMPodScrape
+
+          metallb-controller in metallb-system is blind or the controller is down.
+
+          '

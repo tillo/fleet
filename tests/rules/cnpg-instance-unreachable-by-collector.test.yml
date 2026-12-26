@@ -1,0 +1,65 @@
+# CnpgInstanceUnreachableByCollector (infra-ufnp6.10): ha-recorder-pg's primary filled
+# max_connections on 2026-12-08 and its collector reported cnpg_collector_up 0 for 391 min
+# with nothing firing. One hour unreachable fires; a node-event blip does not.
+rule_files:
+- monitoring-rules/52b-cnpg-replication.yml
+evaluation_interval: 1m
+tests:
+- name: an-hour-unreachable-fires-a-blip-does-not
+  interval: 1m
+  input_series:
+  - series: cnpg_collector_up{namespace="home-assistant",cluster="ha-recorder-pg",pod="ha-recorder-pg-3",instance="a"}
+    values: 1x10 0x120
+  - series: cnpg_collector_up{namespace="litellm",cluster="litellm-pg",pod="litellm-pg-1",instance="b"}
+    values: 1x10 0x40 1x80
+  alert_rule_test:
+  - eval_time: 65m
+    groupname: cnpg-replication.instances
+    alertname: CnpgInstanceUnreachableByCollector
+    exp_alerts: []
+  - eval_time: 75m
+    groupname: cnpg-replication.instances
+    alertname: CnpgInstanceUnreachableByCollector
+    exp_alerts:
+    - exp_labels:
+        namespace: home-assistant
+        cluster: ha-recorder-pg
+        pod: ha-recorder-pg-3
+        service: ha-recorder-pg
+        severity: warning
+        component: Storage
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: 'CNPG home-assistant/ha-recorder-pg-3: its exporter cannot reach Postgres for 60 min'
+        description: "The CNPG collector in home-assistant/ha-recorder-pg-3 reports cnpg_collector_up 0:\nits own Postgres does not answer, while the pod can still read Ready. Usual causes:\nmax_connections\
+          \ exhausted (backends waiting in SyncRep for a standby that does not\nconfirm), or a hung instance. While it lasts the pod publishes no replication series, so\nCnpgReplicaNotStreaming cannot fire\
+          \ for its cluster.\n  kubectl -n home-assistant exec ha-recorder-pg-3 -c postgres -- psql -c \"select wait_event, count(*) from pg_stat_activity group by 1 order by 2 desc\"\nMany SyncRep waiters:\
+          \ re-clone the standby that does not confirm (memory\ncnpg_replica_checkpoint_record_corrupt_reclone_2026_10_26).\n"
+- name: two-scrape-targets-of-one-pod-are-one-alert
+  interval: 1m
+  input_series:
+  - series: cnpg_collector_up{namespace="x",cluster="x-pg",pod="x-pg-1",instance="old"}
+    values: 0x30 _x60
+  - series: cnpg_collector_up{namespace="x",cluster="x-pg",pod="x-pg-1",instance="new"}
+    values: _x30 0x60
+  alert_rule_test:
+  - eval_time: 75m
+    groupname: cnpg-replication.instances
+    alertname: CnpgInstanceUnreachableByCollector
+    exp_alerts:
+    - exp_labels:
+        namespace: x
+        cluster: x-pg
+        pod: x-pg-1
+        service: x-pg
+        severity: warning
+        component: Storage
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: 'CNPG x/x-pg-1: its exporter cannot reach Postgres for 60 min'
+        description: "The CNPG collector in x/x-pg-1 reports cnpg_collector_up 0:\nits own Postgres does not answer, while the pod can still read Ready. Usual causes:\nmax_connections exhausted (backends\
+          \ waiting in SyncRep for a standby that does not\nconfirm), or a hung instance. While it lasts the pod publishes no replication series, so\nCnpgReplicaNotStreaming cannot fire for its cluster.\n\
+          \  kubectl -n x exec x-pg-1 -c postgres -- psql -c \"select wait_event, count(*) from pg_stat_activity group by 1 order by 2 desc\"\nMany SyncRep waiters: re-clone the standby that does not confirm\
+          \ (memory\ncnpg_replica_checkpoint_record_corrupt_reclone_2026_10_26).\n"

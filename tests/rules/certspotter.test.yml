@@ -1,0 +1,50 @@
+# CertspotterRestarting (infra-3rm.12): certspotter is a daemon, so a container that keeps
+# exiting is a CT monitor that has stopped following the logs. One restart is noise.
+rule_files:
+- monitoring-rules/18e-ksm-restart-deltas.yml
+- monitoring-rules/105-certspotter.yml
+evaluation_interval: 1m
+tests:
+- name: crash-loop-fires
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="certspotter",pod="certspotter-abc",container="certspotter",instance="10.52.1.85:8080"}
+    values: 0x10 1x5 2x5 3x5 4x5 5x5 6x5
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-security.certspotter
+    alertname: CertspotterRestarting
+    exp_alerts: []
+  - eval_time: 38m
+    groupname: app-security.certspotter
+    alertname: CertspotterRestarting
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: certspotter
+        component: Security
+        statuspage: exclude
+        team: mdapi
+        namespace: certspotter
+        pod: certspotter-abc
+        container: certspotter
+      exp_annotations:
+        summary: "certspotter restarted 5 times in 1h: CT monitoring is not running"
+        description: |
+          certspotter runs as a daemon; the container exits only when certspotter does.
+          While it crash-loops no CT log is followed, so a mis-issued certificate for a
+          watched domain goes unseen. Read why it exits:
+          kubectl -n certspotter logs deploy/certspotter --previous
+          A torn logs/<id>/state.json ("error loading log state ... unexpected end of
+          JSON") is the known cause (2026-10-25): restore that log's newest complete
+          state.json.tmp.* over it, keeping a copy of the torn file.
+- name: single-restart-is-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="certspotter",pod="certspotter-abc",container="certspotter",instance="10.52.1.85:8080"}
+    values: 0x30 1x60
+  alert_rule_test:
+  - eval_time: 80m
+    groupname: app-security.certspotter
+    alertname: CertspotterRestarting
+    exp_alerts: []

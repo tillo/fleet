@@ -1,0 +1,63 @@
+## eg-edge: the public Envoy edge (Gateway eg-edge/edge, VIP 192.168.1.68).
+## Every :80/:443 from the internet enters here since 2026-12-14 (infra-qwet.12);
+## hosts not yet moved pass through it to edge-pp-nginx.
+##
+## Until 2026-12-22 nothing alerted on the Deployment itself: the qua replica
+## OOM-looped 20:44-21:36Z (54 kills at 1Gi) and only the coverage backstop
+## UncoveredWorkloadUnavailable fired (infra-qwet.9). OOM loops are already caught
+## by 18a-pod-oom.yml; these rules answer "is the edge serving".
+##
+## Selectors are NAMESPACE-WIDE with deployment=~".+" on purpose (alert-coverage
+## contract, see 73-ingress-catchall.yml).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-eg-edge
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: app-eg-edge.rules
+      rules:
+        - alert: EdgeEnvoyReplicaUnavailable
+          ## > 0 only: a rollout surge (available > spec) must stay quiet.
+          expr: |
+            ( kube_deployment_spec_replicas{namespace="eg-edge", deployment=~".+"}
+              - kube_deployment_status_replicas_available{namespace="eg-edge", deployment=~".+"}
+            ) > 0
+          for: 10m
+          labels:
+            service: '{{ $labels.deployment }}'
+            severity: warning
+            component: Platform
+            team: mdapi
+            ## Redundancy loss: the other replica still serves .68.
+            statuspage: exclude
+          annotations:
+            summary: "eg-edge/{{ $labels.deployment }} has {{ $value }} unavailable replica(s)"
+            description: |
+              One public-edge Envoy is not available. With externalTrafficPolicy Local the VIP
+              .68 is still served by the other replica, but the next loss takes every public
+              host down. Check OOMKilled first (cold start loads every host chain's Coraza plugin).
+                kubectl --context mdapi-prod-direct -n eg-edge get pods -o wide
+                kubectl --context mdapi-prod-direct -n eg-edge describe deploy/{{ $labels.deployment }}
+
+        - alert: EdgeEnvoyDown
+          expr: |
+            kube_deployment_status_replicas_available{namespace="eg-edge", deployment=~".+"} == 0
+              and kube_deployment_spec_replicas{namespace="eg-edge", deployment=~".+"} > 0
+          for: 2m
+          labels:
+            service: '{{ $labels.deployment }}'
+            severity: critical
+            component: Platform
+            team: mdapi
+            ## Every public host is down: strangers see it.
+            statuspage: include
+          annotations:
+            summary: "eg-edge/{{ $labels.deployment }} has NO available Envoy: every public host is down"
+            description: |
+              All :80/:443 from the internet enters through eg-edge (VIP .68, bpi-r4 DNATs).
+              Global rollback: restore /etc/config/firewall.pre-eg-edge-2026-12-14 on bpi-r4.
+                kubectl --context mdapi-prod-direct -n eg-edge get pods -o wide

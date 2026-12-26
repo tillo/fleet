@@ -1,0 +1,104 @@
+# infra-r9mzd.205: a kube-state-metrics reschedule changes `instance` (the KSM pod IP), so
+# every restart counter reappears as a NEW series at its old value and increase() reads
+# that first sample as restarts. Measured 12-03..12-14: 13 PodOOMKilled(/Repeated) firings
+# with zero restarts, every one at a KSM move. A move alone must stay silent; a real OOM
+# across a move must still fire.
+rule_files:
+- monitoring-rules/18e-ksm-restart-deltas.yml
+- monitoring-rules/18a-pod-oom.yml
+evaluation_interval: 1m
+tests:
+- name: ksm-move-alone-is-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="harvester-system",pod="webhook-a",container="webhook",instance="10.52.1.156:8080"}
+    values: 4x70 _x40
+  - series: kube_pod_container_status_restarts_total{namespace="harvester-system",pod="webhook-a",container="webhook",instance="10.52.1.85:8080"}
+    values: _x72 4x38
+  - series: kube_pod_container_status_last_terminated_reason{namespace="harvester-system",pod="webhook-a",container="webhook",reason="OOMKilled",instance="10.52.1.156:8080"}
+    values: 1x70 _x40
+  - series: kube_pod_container_status_last_terminated_reason{namespace="harvester-system",pod="webhook-a",container="webhook",reason="OOMKilled",instance="10.52.1.85:8080"}
+    values: _x72 1x38
+  alert_rule_test:
+  - eval_time: 75m
+    groupname: app-pod-oom.kills
+    alertname: PodOOMKilled
+    exp_alerts: []
+  - eval_time: 95m
+    groupname: app-pod-oom.kills
+    alertname: PodOOMKilledRepeated
+    exp_alerts: []
+- name: oom-after-ksm-move-still-fires
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="harvester-system",pod="webhook-a",container="webhook",instance="10.52.1.156:8080"}
+    values: 4x70 _x40
+  - series: kube_pod_container_status_restarts_total{namespace="harvester-system",pod="webhook-a",container="webhook",instance="10.52.1.85:8080"}
+    values: _x72 4 4 5x36
+  - series: kube_pod_container_status_last_terminated_reason{namespace="harvester-system",pod="webhook-a",container="webhook",reason="OOMKilled",instance="10.52.1.85:8080"}
+    values: _x72 1x38
+  alert_rule_test:
+  - eval_time: 76m
+    groupname: app-pod-oom.kills
+    alertname: PodOOMKilled
+    exp_alerts:
+    - exp_labels:
+        service: webhook
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+        namespace: harvester-system
+        pod: webhook-a
+        container: webhook
+      exp_annotations:
+        summary: 'OOMKilled: harvester-system/webhook-a container webhook'
+        description: "Container webhook in harvester-system/webhook-a\nwas killed by the kernel for exceeding its memory limit, and its last\ntermination reason is still OOMKilled.\n\nCompare the cap against\
+          \ what it was actually using - a limit that is\ntoo small and a genuine leak look identical from here:\n  kubectl -n harvester-system logs webhook-a -c webhook --previous --tail=200\n\nPast kills\
+          \ of this container are in the 15m restart counter and in\nOpenObserve's pod_logs stream (logs.mdapi.ch). If the pod restarts\nagain within the hour this escalates to PodOOMKilledRepeated.\n"
+# infra-r9mzd.245: a scrape GAP (12-19 UPS power-off, 12-23 qua ASR) re-reads every
+# counter as new once the window starts inside the gap; PodOOMKilledRepeated fired at
+# 12-19 08:48 and 12-23 06:35 with no restart. A gap alone must stay silent.
+- name: scrape-gap-alone-is-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="harvester-system",pod="webhook-a",container="webhook",instance="10.52.1.85:8080"}
+    values: 4x40 _x90 4x70
+  - series: kube_pod_container_status_last_terminated_reason{namespace="harvester-system",pod="webhook-a",container="webhook",reason="OOMKilled",instance="10.52.1.85:8080"}
+    values: 1x40 _x90 1x70
+  alert_rule_test:
+  - eval_time: 135m
+    groupname: app-pod-oom.kills
+    alertname: PodOOMKilled
+    exp_alerts: []
+  - eval_time: 150m
+    groupname: app-pod-oom.kills
+    alertname: PodOOMKilledRepeated
+    exp_alerts: []
+# A new pod OOM-killed in its first minutes has no baseline at all; it must still fire.
+- name: oom-in-new-pod-fires
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="harvester-system",pod="webhook-a",container="webhook",instance="10.52.1.85:8080"}
+    values: _x70 0 0 1x37
+  - series: kube_pod_container_status_last_terminated_reason{namespace="harvester-system",pod="webhook-a",container="webhook",reason="OOMKilled",instance="10.52.1.85:8080"}
+    values: _x72 1x38
+  alert_rule_test:
+  - eval_time: 76m
+    groupname: app-pod-oom.kills
+    alertname: PodOOMKilled
+    exp_alerts:
+    - exp_labels:
+        service: webhook
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+        namespace: harvester-system
+        pod: webhook-a
+        container: webhook
+      exp_annotations:
+        summary: 'OOMKilled: harvester-system/webhook-a container webhook'
+        description: "Container webhook in harvester-system/webhook-a\nwas killed by the kernel for exceeding its memory limit, and its last\ntermination reason is still OOMKilled.\n\nCompare the cap against\
+          \ what it was actually using - a limit that is\ntoo small and a genuine leak look identical from here:\n  kubectl -n harvester-system logs webhook-a -c webhook --previous --tail=200\n\nPast kills\
+          \ of this container are in the 15m restart counter and in\nOpenObserve's pod_logs stream (logs.mdapi.ch). If the pod restarts\nagain within the hour this escalates to PodOOMKilledRepeated.\n"

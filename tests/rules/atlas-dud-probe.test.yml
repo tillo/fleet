@@ -1,0 +1,101 @@
+# AtlasDudProbe (infra-iiya): a probe can pass RIPE's system-ipv{4,6}-works tag and still
+# never succeed. Probe 19700 had its DNS hijacked on its own LAN (REFUSED, ANCOUNT 0,
+# 0.41 ms); inside 10 probes such a dud only pulls the ratio to 0.9 and never pages.
+# ripe_atlas_measurements publishes each probe's split, scored by the alert's own
+# classifier, and this rule fires on a probe with zero successes for a day while its
+# peers on the same measurement succeed.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 15m
+tests:
+- name: a-probe-with-no-success-for-a-day-while-peers-succeed-fires
+  interval: 15m
+  input_series:
+  - series: ripe_atlas_msm_count{job="ripe_atlas_measurements"}
+    values: '9x120'
+  - series: ripe_atlas_msm_success_ratio{job="ripe_atlas_measurements",msm_id="207482831",type="dns",target="ns.mdapi.ch",af="4"}
+    values: '0.8x120'
+  - series: ripe_atlas_msm_probe_results{job="ripe_atlas_measurements",msm_id="207482831",type="dns",target="ns.mdapi.ch",af="4",probe_id="32764"}
+    values: '2x120'
+  - series: ripe_atlas_msm_probe_ok{job="ripe_atlas_measurements",msm_id="207482831",type="dns",target="ns.mdapi.ch",af="4",probe_id="32764"}
+    values: '0x120'
+  - series: ripe_atlas_msm_probe_results{job="ripe_atlas_measurements",msm_id="207482831",type="dns",target="ns.mdapi.ch",af="4",probe_id="1010825"}
+    values: '2x120'
+  - series: ripe_atlas_msm_probe_ok{job="ripe_atlas_measurements",msm_id="207482831",type="dns",target="ns.mdapi.ch",af="4",probe_id="1010825"}
+    values: '2x120'
+  alert_rule_test:
+  - eval_time: 26h
+    groupname: app-batch-jobs.ripe-atlas
+    alertname: AtlasDudProbe
+    exp_alerts:
+    - exp_labels:
+        job: ripe_atlas_measurements
+        msm_id: "207482831"
+        type: dns
+        target: ns.mdapi.ch
+        af: "4"
+        probe_id: "32764"
+        service: ripe-atlas
+        severity: warning
+        component: Automation
+        team: mdapi
+      exp_annotations:
+        summary: "RIPE Atlas probe 32764 has not succeeded once in 24 h on ns.mdapi.ch (dns/v4)"
+        description: |
+          Probe 32764 returned results on measurement 207482831 for most of the last
+          day and not one of them counted as a success, while other probes on the
+          same measurement did succeed. That is a dud probe, not an outage: it burns
+          credits and pulls the success ratio's ceiling down. RIPE never replaces it
+          on its own (auto_topup is off), and its system-ipv*-works tag does not
+          catch the DNS-hijacked class (probe 19700: REFUSED in 0.41 ms).
+          Per-probe results: https://atlas.ripe.net/measurements/207482831/
+          Swap it out with `python3 ~/bin/ripe-atlas-swap-probe.py` (dry run by
+          default). Memory: ripe_atlas_probe_selection_needs_works_tag_2026_09_11.
+- name: a-probe-that-joined-recently-does-not-fire-yet
+  interval: 15m
+  input_series:
+  - series: ripe_atlas_msm_count{job="ripe_atlas_measurements"}
+    values: '9x120'
+  - series: ripe_atlas_msm_success_ratio{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6"}
+    values: '0.8x120'
+  - series: ripe_atlas_msm_probe_results{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6",probe_id="7"}
+    values: '_x96 3x24'
+  - series: ripe_atlas_msm_probe_ok{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6",probe_id="7"}
+    values: '_x96 0x24'
+  alert_rule_test:
+  - eval_time: 30h
+    groupname: app-batch-jobs.ripe-atlas
+    alertname: AtlasDudProbe
+    exp_alerts: []
+- name: a-whole-measurement-down-is-not-a-dud
+  interval: 15m
+  input_series:
+  - series: ripe_atlas_msm_count{job="ripe_atlas_measurements"}
+    values: '9x120'
+  - series: ripe_atlas_msm_success_ratio{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6"}
+    values: '0x120'
+  - series: ripe_atlas_msm_probe_results{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6",probe_id="7"}
+    values: '3x120'
+  - series: ripe_atlas_msm_probe_ok{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6",probe_id="7"}
+    values: '0x120'
+  alert_rule_test:
+  - eval_time: 26h
+    groupname: app-batch-jobs.ripe-atlas
+    alertname: AtlasDudProbe
+    exp_alerts: []
+- name: one-success-in-the-day-is-not-a-dud
+  interval: 15m
+  input_series:
+  - series: ripe_atlas_msm_count{job="ripe_atlas_measurements"}
+    values: '9x120'
+  - series: ripe_atlas_msm_success_ratio{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6"}
+    values: '0.8x120'
+  - series: ripe_atlas_msm_probe_results{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6",probe_id="7"}
+    values: '3x120'
+  - series: ripe_atlas_msm_probe_ok{job="ripe_atlas_measurements",msm_id="1",type="ping",target="mdapi.ch",af="6",probe_id="7"}
+    values: '0x100 1 0x19'
+  alert_rule_test:
+  - eval_time: 26h
+    groupname: app-batch-jobs.ripe-atlas
+    alertname: AtlasDudProbe
+    exp_alerts: []

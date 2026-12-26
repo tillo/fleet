@@ -1,0 +1,152 @@
+## zot-scrubber: the ONE place zot's integrity scrub runs (infra-r9mzd.252, 2026-12-24).
+##
+## The serving Deployment `zot` (zot-deploy.yml) has scrub OFF. zot scrubs on every pod
+## start, reading every blob (~27 GiB) back from the Ceph RGW. With both serving replicas
+## scrubbing the bucket they share, the pair pulled up to 560 MB/s from RGW. The 2x10G
+## node bonds carried that easily; the Ceph daemons serving it did not, and on 2026-12-23
+## 19:57 Ceph traffic between qui and qua stalled for ~30 s (CephMonDownQuorumAtRisk). This pod scrubs once, with one scheduler worker.
+##
+## It serves nothing. Its label is `app: zot-scrubber`, so the Service, the PDB and the
+## VMPodScrape (all `app: zot`) do not select it. Its config is DERIVED at start from the
+## serving config.json by derive.py below: scrub on; gc, retention and sync off. So it
+## never deletes a blob and never fetches from an upstream, and there is only one config
+## to edit. Recreate keeps it at one pod during a rollout (two would scrub twice).
+## Reloader restarts it when zot-s3-config changes, which runs one scrub, as before.
+## Findings go to its log, like the old in-replica scrub (no metric; see 84-zot.yml).
+## tests/test_zot_scrub_runs_in_one_place.py runs derive.py against the real config.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zot-scrubber-derive
+  namespace: zot
+data:
+  derive.py: |
+    """Write the scrubber's zot config: the serving one with scrub on, deletion and sync off."""
+    import json
+    import sys
+
+
+    def derive(cfg):
+        out = json.loads(json.dumps(cfg))
+        out["extensions"]["scrub"]["enable"] = True
+        out["extensions"]["sync"]["enable"] = False
+        out["storage"]["gc"] = False
+        out["storage"].pop("retention", None)
+        return out
+
+
+    if __name__ == "__main__":
+        src, dst = sys.argv[1], sys.argv[2]
+        with open(src) as f:
+            cfg = json.load(f)
+        with open(dst, "w") as f:
+            json.dump(derive(cfg), f)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: zot-scrubber
+  namespace: zot
+  annotations:
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: zot-scrubber
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: zot-scrubber
+      # infra-r9mzd.253: shaped by the canal chain's bandwidth plugin on the pod veth.
+      # 400 Mbit/s = 50 MB/s. The cap limits the load on the RGW and OSDs, not the
+      # link (the node bonds are 2x10G). Uncapped, the scrub read peaked at ~145 MB/s;
+      # capped it peaks at ~54 MB/s, and a full scrub takes ~10 min instead of ~3.
+      annotations:
+        kubernetes.io/ingress-bandwidth: 400M
+        kubernetes.io/egress-bandwidth: 400M
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+        - name: derive-config
+          image: docker.io/library/python:3.15-alpine@sha256:13776e2caf0d34b5e76aedb7cec8682d4912b694e2cfda15ec7391124c1d211b
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-I", "/derive/derive.py", "/etc/zot/config.json", "/etc/zot-scrubber/config.json"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: derive
+              mountPath: /derive
+              readOnly: true
+            - name: config
+              mountPath: /etc/zot/config.json
+              subPath: config.json
+              readOnly: true
+            - name: derived
+              mountPath: /etc/zot-scrubber
+      containers:
+        - name: zot
+          ## Same line as zot-deploy.yml; Renovate rewrites both, and the test fails if
+          ## they differ.
+          image: ghcr.io/project-zot/zot-linux-amd64:v2.1.24@sha256:9988964dc3f76fed99ad9097d096724d2ebce996643de27fc3915c83491b5a91
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "/etc/zot-scrubber/config.json"]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: cache
+              mountPath: /var/lib/registry
+            - name: derived
+              mountPath: /etc/zot-scrubber
+              readOnly: true
+            - name: config
+              mountPath: /etc/zot/sync-creds.json
+              subPath: sync-creds.json
+              readOnly: true
+            - name: config
+              mountPath: /etc/zot/session-keys.json
+              subPath: session-keys.json
+              readOnly: true
+            - name: auth
+              mountPath: /etc/zot/htpasswd
+              subPath: htpasswd
+              readOnly: true
+          ## Same metaDB-parse budget as the serving pods
+          ## (test_zot_startup_budget_covers_the_metadb_parse.py).
+          startupProbe:
+            tcpSocket:
+              port: 5000
+            periodSeconds: 10
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: 5000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+      volumes:
+        - name: cache
+          emptyDir:
+            sizeLimit: 5Gi
+        - name: derived
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: derive
+          configMap:
+            name: zot-scrubber-derive
+        - name: config
+          secret:
+            secretName: zot-s3-config
+        - name: auth
+          secret:
+            secretName: zot-auth

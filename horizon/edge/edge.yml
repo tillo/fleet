@@ -1,0 +1,174 @@
+# horizon.mdapi.ch on the Envoy edge (eg-edge/edge, infra-qwet.18 tier 3): the estate CA.
+# HAND-OWNED. Listener, routes and frame guard drafted with tools/edge_host.render_host
+# from the pinned Ingresses horizon + horizon-acme (tests/edge_chart_hosts/horizon.yaml),
+# auth-tls annotations aside; test_edge_hosts.py checks them against those Ingresses.
+#
+# Client certificates, as nginx does them (test_client_certificates_match_nginx):
+#   * nginx asks for a certificate for the WHOLE host (server-level ssl_verify_client
+#     optional, CA horizon/est-client-ca = MDAPI Issuing CA 01 + Root). Here: the listener
+#     ClientTrafficPolicy, mode VerifyIfGiven, same Secret. A certificate from another CA
+#     fails the handshake (nginx: HTTP 400).
+#   * nginx sets ssl-client-cert ($ssl_client_escaped_cert), -verify, -subject-dn and
+#     -issuer-dn on EVERY location. Horizon trusts ssl-client-cert for EST reenroll, so the
+#     Lua on every route first REMOVES what the client sent, then sets them only from the
+#     handshake. Proven on eg-poc 2026-12-24 (forged header without a cert: stripped).
+# WAF: rules 1911/1912 switch the engine off for /acme and /.well-known/est, as on nginx.
+# ⛔ Do not add a deny for /api/v1/certificate/grading/* or /api/v1/requests/profiles
+# (infra-az8.22: the edge cannot tell anonymous from session calls there).
+# Rollback: revert the MR. With no listener, the edge passes the host back to nginx.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: horizon
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: edge
+    namespace: eg-edge
+  listeners:
+  - name: horizon
+    protocol: HTTPS
+    port: 443
+    hostname: horizon.mdapi.ch
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: horizon.mdapi.ch-tls
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: horizon
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: horizon
+  hostnames:
+  - horizon.mdapi.ch
+  rules:
+  - backendRefs:
+    - name: horizon
+      port: 9000
+    timeouts:
+      request: 0s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: horizon-frame-guard
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: horizon
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_request(request_handle)\n  local h = request_handle:headers()\n  for _,\
+      \ n in ipairs({\"ssl-client-cert\", \"ssl-client-verify\", \"ssl-client-subject-dn\", \"ssl-client-issuer-dn\"\
+      }) do\n    h:remove(n)\n  end\n  local ssl = request_handle:streamInfo():downstreamSslConnection()\n\
+      \  if ssl ~= nil and ssl:peerCertificatePresented() then\n    h:add(\"ssl-client-cert\", ssl:urlEncodedPemEncodedPeerCertificate())\n\
+      \    h:add(\"ssl-client-verify\", ssl:peerCertificateValidated() and \"SUCCESS\" or \"FAILED\")\n\
+      \    h:add(\"ssl-client-subject-dn\", ssl:subjectPeerCertificate())\n    h:add(\"ssl-client-issuer-dn\"\
+      , ssl:issuerPeerCertificate())\n  else\n    h:add(\"ssl-client-verify\", \"NONE\")\n  end\nend\n"
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n  if\
+      \ h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"content-security-policy\"\
+      )\n  if csp ~= nil and string.find(string.lower(csp), \"frame-ancestors\", 1, true) then return\
+      \ end\n  h:add(\"x-frame-options\", \"SAMEORIGIN\")\nend\n"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: horizon-acme
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: horizon
+  hostnames:
+  - horizon.mdapi.ch
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /acme
+    backendRefs:
+    - name: horizon
+      port: 9000
+    timeouts:
+      request: 0s
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /.well-known/est
+    backendRefs:
+    - name: horizon
+      port: 9000
+    timeouts:
+      request: 0s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: horizon-acme-frame-guard
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: horizon-acme
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_request(request_handle)\n  local h = request_handle:headers()\n  for _,\
+      \ n in ipairs({\"ssl-client-cert\", \"ssl-client-verify\", \"ssl-client-subject-dn\", \"ssl-client-issuer-dn\"\
+      }) do\n    h:remove(n)\n  end\n  local ssl = request_handle:streamInfo():downstreamSslConnection()\n\
+      \  if ssl ~= nil and ssl:peerCertificatePresented() then\n    h:add(\"ssl-client-cert\", ssl:urlEncodedPemEncodedPeerCertificate())\n\
+      \    h:add(\"ssl-client-verify\", ssl:peerCertificateValidated() and \"SUCCESS\" or \"FAILED\")\n\
+      \    h:add(\"ssl-client-subject-dn\", ssl:subjectPeerCertificate())\n    h:add(\"ssl-client-issuer-dn\"\
+      , ssl:issuerPeerCertificate())\n  else\n    h:add(\"ssl-client-verify\", \"NONE\")\n  end\nend\n"
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n  if\
+      \ h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"content-security-policy\"\
+      )\n  if csp ~= nil and string.find(string.lower(csp), \"frame-ancestors\", 1, true) then return\
+      \ end\n  h:add(\"x-frame-options\", \"SAMEORIGIN\")\nend\n"
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: horizon
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: horizon
+  connection:
+    bufferLimit: 1Mi
+  http2:
+    initialStreamWindowSize: 1Mi
+    initialConnectionWindowSize: 2Mi
+  path:
+    escapedSlashesAction: KeepUnchanged
+  headers:
+    lateResponseHeaders:
+      set:
+      - name: Strict-Transport-Security
+        value: max-age=31536000; includeSubDomains
+      - name: X-Content-Type-Options
+        value: nosniff
+      remove:
+      - Server
+  tls:
+    clientValidation:
+      mode: VerifyIfGiven
+      caCertificateRefs:
+      - group: ''
+        kind: Secret
+        name: est-client-ca

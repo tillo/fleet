@@ -1,0 +1,35 @@
+# LEARN MODE: logs every new INBOUND connection to Open WebUI that does not come
+# from an edge proxy, and blocks NOTHING (bead infra-ckjqo).
+# Why: Open WebUI logs a request in as whoever WEBUI_AUTH_TRUSTED_EMAIL_HEADER
+# (X-Auth-Request-Email) names, and only the edge is meant to set that header. With no
+# fence any pod can send it and be any user, the admin included. This window names the
+# in-cluster callers an enforcing allow-list must admit. After >= 7 days:
+# /netpol-learn-analyse openwebui, then replace this file with a hand-written
+# enforce.openwebui ending in Log + Deny, in the same change that deletes it.
+# Pre-allowed unlogged (known callers, the bulk of the traffic): rke2-ingress-nginx and
+# its PROXY clone edge-pp-nginx, rke2-traefik (1.9 dual list) and the eg-edge Envoy.
+# ⛔ MUST NOT BLOCK: keep Log then the trailing unconditional Allow.
+# Test: tests/test_ckjqo_sso_app_learn_policies_never_block.py
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: learn.openwebui
+  namespace: openwebui
+spec:
+  order: 500
+  selector: app == "openwebui"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "edge-pp-nginx", "rke2-traefik"}
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "eg-edge"
+        selector: gateway.envoyproxy.io/owning-gateway-name == "edge"
+    - action: Log
+    - action: Allow

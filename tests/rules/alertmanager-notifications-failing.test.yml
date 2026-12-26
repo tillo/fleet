@@ -1,0 +1,110 @@
+# AlertmanagerNotificationsFailing vs an empty Pushover pool (infra-r9mzd.189, o2 infra-ize7i).
+#
+# WHY (2026-12-14): the account-wide Pushover pool ran out on 2026-12-10 and stays empty
+# until the 2027-01-01 reset. From then on every Pushover delivery was a 429, a few per
+# hour, and the generic rule flapped on each one: 106 O2 incidents in 7 days, every one
+# repeating what PushoverQuotaExhausted (104b-pager-health.yml, routed to ntfy) already
+# reports. While the probe reads the pool as empty, the pushover integration belongs to
+# that alert. Every other case must still fire: webhook failures, Pushover failures with
+# quota left (a broken token), and Pushover failures while the probe is blind.
+#
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/16-monitor-the-monitoring.yml
+evaluation_interval: 1m
+tests:
+# The 2026-12-10 shape: Pushover failing, pool at zero. Silent.
+- name: pushover-failing-on-empty-pool-is-silent
+  interval: 1m
+  input_series:
+  - series: alertmanager_notifications_failed_total{job="vmalertmanager-mdapi",integration="pushover"}
+    values: '0+1x60'
+  - series: pushover_quota_remaining{job="pushover_quota_health"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 40m
+    groupname: meta-monitoring.alertmanager
+    alertname: AlertmanagerNotificationsFailing
+    exp_alerts: []
+
+# Pushover failing with quota left: a token or vendor problem. Fires.
+- name: pushover-failing-with-quota-left-fires
+  interval: 1m
+  input_series:
+  - series: alertmanager_notifications_failed_total{job="vmalertmanager-mdapi",integration="pushover"}
+    values: '0+1x60'
+  - series: pushover_quota_remaining{job="pushover_quota_health"}
+    values: '5000x60'
+  alert_rule_test:
+  - eval_time: 40m
+    groupname: meta-monitoring.alertmanager
+    alertname: AlertmanagerNotificationsFailing
+    exp_alerts: &pushover-alert
+    - exp_labels:
+        integration: pushover
+        service: vmalertmanager-mdapi
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "Alertmanager pushover notifications are failing"
+        description: |
+          Alertmanager's `pushover` integration has failed to
+          deliver notifications recently. Alerts that route to it are being lost —
+          this is a delivery failure, not an evaluation or routing one, so nothing
+          else will report it.
+
+          Check which side is broken:
+            kubectl --context=mdapi-prod -n monitoring logs vmalertmanager-mdapi-0 -c alertmanager --tail=50 | grep -i 'notify\|failed'
+          For webhook, that is the statuspage adapter (StatuspageAdapterUnhealthy
+          covers it from the other end). For pushover, the vendor API.
+
+# The quota probe is blind (no series): fail open, the alert fires.
+- name: pushover-failing-with-blind-probe-fires
+  interval: 1m
+  input_series:
+  - series: alertmanager_notifications_failed_total{job="vmalertmanager-mdapi",integration="pushover"}
+    values: '0+1x60'
+  alert_rule_test:
+  - eval_time: 40m
+    groupname: meta-monitoring.alertmanager
+    alertname: AlertmanagerNotificationsFailing
+    exp_alerts: *pushover-alert
+
+# An empty pool says nothing about the webhook: it still fires, pushover stays silent.
+- name: webhook-failing-on-empty-pool-fires
+  interval: 1m
+  input_series:
+  - series: alertmanager_notifications_failed_total{job="vmalertmanager-mdapi",integration="webhook"}
+    values: '0+1x60'
+  - series: alertmanager_notifications_failed_total{job="vmalertmanager-mdapi",integration="pushover"}
+    values: '0+1x60'
+  - series: pushover_quota_remaining{job="pushover_quota_health"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 40m
+    groupname: meta-monitoring.alertmanager
+    alertname: AlertmanagerNotificationsFailing
+    exp_alerts:
+    - exp_labels:
+        integration: webhook
+        service: vmalertmanager-mdapi
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "Alertmanager webhook notifications are failing"
+        description: |
+          Alertmanager's `webhook` integration has failed to
+          deliver notifications recently. Alerts that route to it are being lost —
+          this is a delivery failure, not an evaluation or routing one, so nothing
+          else will report it.
+
+          Check which side is broken:
+            kubectl --context=mdapi-prod -n monitoring logs vmalertmanager-mdapi-0 -c alertmanager --tail=50 | grep -i 'notify\|failed'
+          For webhook, that is the statuspage adapter (StatuspageAdapterUnhealthy
+          covers it from the other end). For pushover, the vendor API.

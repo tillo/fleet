@@ -1,0 +1,62 @@
+# tv/tdarr-node-quarto gets its own rule with a 3 h hold (o2 infra-pkafi, user
+# decision 2026-12-22). It is mdapi-low, pinned to quarto and Recreate, so any
+# memory crunch on quarto sheds it with nowhere else to go: on 2026-12-22 an
+# 8.5 GiB CI build pod preempted it for an hour with no node loss at all, so
+# the node-loss holdback could not see it. A shed shorter than 3 h is quiet;
+# one that lasts longer fires. The rule selecting it also takes it out of the
+# UncoveredWorkloadUnavailable backstop once the coverage probe has run.
+rule_files:
+- monitoring-rules/39-media-internal-workloads.yml
+evaluation_interval: 1m
+tests:
+- name: transcode-node-shed-for-an-hour-is-quiet
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x300
+  - series: kube_deployment_status_replicas_available{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x10 0x60 1x230
+  alert_rule_test:
+  - eval_time: 65m
+    groupname: app-media.internal-workloads
+    alertname: MediaTranscodeNodeUnavailable
+    exp_alerts: []
+  - eval_time: 250m
+    groupname: app-media.internal-workloads
+    alertname: MediaTranscodeNodeUnavailable
+    exp_alerts: []
+- name: transcode-node-down-past-three-hours-fires
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x300
+  - series: kube_deployment_status_replicas_available{namespace="tv",deployment="tdarr-node-quarto"}
+    values: 1x10 0x290
+  alert_rule_test:
+  - eval_time: 185m
+    groupname: app-media.internal-workloads
+    alertname: MediaTranscodeNodeUnavailable
+    exp_alerts: []
+  - eval_time: 195m
+    groupname: app-media.internal-workloads
+    alertname: MediaTranscodeNodeUnavailable
+    exp_alerts:
+    - exp_labels:
+        namespace: tv
+        deployment: tdarr-node-quarto
+        service: tdarr-node-quarto
+        severity: warning
+        component: Media
+        team: mdapi
+      exp_annotations:
+        summary: "tv/tdarr-node-quarto: transcode node unavailable for 3h"
+        description: |
+          A tdarr worker has been below its replica count for three hours. Short
+          outages are expected (it is mdapi-low and pinned to one node, so it is shed
+          whenever that node is short of memory), but a shed clears within an hour
+          or two. This one has not cleared.
+
+          Check: kubectl -n tv describe deploy tdarr-node-quarto
+          "Insufficient memory" on its node means something is still holding the
+          room: look for a big pod there (CI build pods request up to 8.5 GiB).
+          Anything else (image pull, mount, crash loop) is a real fault.

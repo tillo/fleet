@@ -1,0 +1,118 @@
+# PINNED render of this chart bundle's HTTPRoute, Ingress and the Services
+# they name, labels dropped (infra-qwet.18). Read by tests/test_edge_hosts.py
+# and the fence test; CI fails when it drifts from `helm template`. Re-pin with
+# tools/ci/edge_chart_pins.py --rendered <dir> --write gitlab
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    acme.cert-manager.io/http01-edit-in-place: 'true'
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    kubernetes.io/ingress.provider: nginx
+    kubernetes.io/tls-acme: 'true'
+    nginx.ingress.kubernetes.io/proxy-body-size: '0'
+  name: gitlab-gitlab-pages
+  namespace: bootstrap
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: '*.pages.mdapi.ch'
+    http:
+      paths:
+      - backend:
+          service:
+            name: gitlab-gitlab-pages
+            port:
+              number: 8090
+        path: /
+        pathType: Prefix
+  tls:
+  - hosts:
+    - pages.mdapi.ch
+    - '*.pages.mdapi.ch'
+    secretName: pages-cert
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    acme.cert-manager.io/http01-edit-in-place: 'true'
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    kubernetes.io/ingress.provider: nginx
+    kubernetes.io/tls-acme: 'true'
+    nginx.ingress.kubernetes.io/configuration-snippet: 'proxy_set_header Accept-Encoding
+      $rum_accept_encoding;
+
+      sub_filter_types text/html;
+
+      sub_filter_once on;
+
+      sub_filter ''</head>'' ''<script defer src="https://rum.mdapi.ch/rum.js"></script></head>'';
+
+      '
+    nginx.ingress.kubernetes.io/proxy-body-size: '0'
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: '15'
+    nginx.ingress.kubernetes.io/proxy-read-timeout: '600'
+    nginx.ingress.kubernetes.io/service-upstream: 'true'
+  name: gitlab-webservice-default
+  namespace: bootstrap
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: gitlab.mdapi.ch
+    http:
+      paths:
+      - backend:
+          service:
+            name: gitlab-webservice-default
+            port:
+              number: 8181
+        path: /
+        pathType: Prefix
+  tls:
+  - hosts:
+    - gitlab.mdapi.ch
+    secretName: gitlab-cert
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitlab-gitlab-pages
+  namespace: bootstrap
+spec:
+  ports:
+  - name: http-gitlab-pages-proxy
+    port: 8090
+    protocol: TCP
+    targetPort: 8090
+  selector:
+    app: gitlab-pages
+    release: gitlab
+  sessionAffinity: None
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gitlab-webservice-default
+  namespace: bootstrap
+spec:
+  ports:
+  - name: http-webservice
+    port: 8080
+    protocol: TCP
+    targetPort: http-webservice
+  - name: http-workhorse
+    port: 8181
+    protocol: TCP
+    targetPort: http-workhorse
+  - name: http-metrics-ws
+    port: 8083
+    protocol: TCP
+    targetPort: http-metrics-ws
+  selector:
+    app: webservice
+    gitlab.com/webservice-name: default
+    release: gitlab
+  type: ClusterIP

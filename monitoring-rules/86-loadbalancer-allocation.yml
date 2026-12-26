@@ -1,0 +1,80 @@
+## LoadBalancer address allocation (infra-3rm.12, MetalLB).
+##
+## The loud MetalLB failure — VIPs dark — is caught by the blackbox probes in minutes.
+## The silent one is ALLOCATION: a pool quietly exhausted (stale allocations left by a
+## Service moved LB -> ClusterIP, memory metallb_stale_allocation_*) or a dead controller
+## shows up only when the NEXT LoadBalancer Service pends forever. That is measured here
+## directly from kube-state-metrics, so it needs no MetalLB scrape.
+##
+## MetalLBPoolNearlyExhausted (infra-3rm.39) is the early warning before that: the
+## controller's own allocator gauges, scraped by metallb-pools/vmpodscrape.yml (HTTPS
+## :7475, controller-runtime authn/authz, vmagent's own ServiceAccount token).
+##
+## Baseline 2026-11-11: 28 LoadBalancer Services, all 28 with an ingress address; 0
+## pending at any 5-minute step over the previous 30 days. prod-pool 25 of 59 assigned.
+## Tests: tests/rules/loadbalancer-service-pending.test.yml,
+##        tests/rules/metallb-pool-exhaustion.test.yml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: loadbalancer-allocation
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-k8s.loadbalancer-allocation
+    rules:
+    - alert: LoadBalancerServicePending
+      expr: |
+        max by (namespace, service) (kube_service_spec_type{type="LoadBalancer"})
+        unless on (namespace, service) kube_service_status_load_balancer_ingress
+      for: 15m
+      labels:
+        ## The pending Service itself (kube-state-metrics' own `service` label).
+        service: '{{ $labels.service }}'
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "LoadBalancer Service {{ $labels.namespace }}/{{ $labels.service }} has no address after 15m"
+        description: |
+          MetalLB has not assigned an address to this Service. Either the pool it asks
+          for is exhausted (`kubectl get ipaddresspools -n metallb-system -o
+          jsonpath='{..status}'`: availableIPv4 0, often from stale allocations), the
+          requested address is taken or outside every pool, or metallb-controller is
+          down. `kubectl -n {{ $labels.namespace }} describe svc {{ $labels.service }}`
+          shows MetalLB's AllocationFailed event with the reason.
+
+    - alert: MetalLBPoolNearlyExhausted
+      ## Measured 2026-12-26: prod-pool 27 of 59 in use (46%); split-horizon is 1 of 1 BY
+      ## DESIGN (one fixed VIP), so pools of a single address are left out. Above 85% a
+      ## pool has a handful of addresses left, the warning comes before a Service pends.
+      ## The absent() arm makes a blind controller scrape fire (value 1, no pool label)
+      ## rather than silently disarm the rule.
+      expr: |
+        max by (pool) (
+          metallb_allocator_addresses_in_use_total / metallb_allocator_addresses_total
+        ) > 0.85
+        and on (pool) max by (pool) (metallb_allocator_addresses_total) > 1
+        or
+        absent(metallb_allocator_addresses_total)
+      for: 30m
+      labels:
+        ## The subject is the allocator, whichever pool is short.
+        service: metallb-controller
+        namespace: metallb-system
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "MetalLB pool {{ $labels.pool }} is {{ $value | humanizePercentage }} allocated (no pool label and 100% = controller scrape blind)"
+        description: |
+          The pool is close to running out; the next LoadBalancer Services will pend
+          (LoadBalancerServicePending). Check for stale allocations first (a Service that
+          moved LB -> ClusterIP, memory metallb_stale_allocation_*), then widen the pool
+          in metallb-pools/. With no `pool` label the series
+          metallb_allocator_addresses_total is missing: the VMPodScrape
+          metallb-controller in metallb-system is blind or the controller is down.

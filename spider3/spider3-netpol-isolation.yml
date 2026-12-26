@@ -1,0 +1,215 @@
+# ENFORCING two-way isolation of the hosted property spider3 (Joomla + SFTPGo + MariaDB).
+# infra-simfh (user 2026-12-03: "fix the tenant isolation"). Replaces
+# learn.spider3-isolation, written from its window 2026-12-03 18:40Z -> 2026-12-15
+# (journald suppression 0 on every node, replay rows dropped; analysis in
+# ~/hosted-properties-netpol-analysis-20261215.md). Model: the tenant-onboard skill.
+#
+# What crossed the namespace boundary in the window:
+#   in   edge controllers -> 80 (site) and 8080 (sftpgo-web), every hour of the window
+#   in   SFTP/FTP 2022, 2121, passive 22150-22159 from 121 public addresses, the router
+#        (.254) and edge-dast: the sftpgo LoadBalancer .42 is externalTrafficPolicy Local,
+#        so clients arrive with their own address
+#   in   openobserve/o2-dbmetrics-collector -> mariadb 3306 (configured scrape)
+#   out  edge controllers 443 (its own public hostnames resolve to .191; KC_ISSUER is
+#        idp.mdapi.ch), the internet 443 (volsync mover -> B2, the site)
+# Everything else seen was pod-IP reuse by short-lived jobs (one hour, port 80, an IP
+# that a few minutes earlier belonged to an ingress-nginx pod), not callers.
+#
+# Kubelet probes are not policed (Calico always lets a host reach its own pods), so
+# there is no node ipBlock: these pods sit behind ClusterIP Services only.
+# Calico order: Calico policies (500/600) -> these k8s ones (1000) -> the Log + Deny
+# tail (2000), so a refused connection leaves a netpol_flows row.
+# Revert: git revert (Fleet re-creates; kubectl delete buys ~90 s).
+# Pinned by tests/test_hosted_properties_are_isolated.py.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: spider3
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-same-namespace
+  namespace: spider3
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector: {}
+  egress:
+    - to:
+        - podSelector: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-edge
+  namespace: spider3
+spec:
+  podSelector:
+    matchLabels:
+      app: spider3
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        ## the edge: ingress-nginx (LAN VIP .191), edge-pp-nginx (behind Envoy .68)
+        ## and Traefik (the RKE2 1.36 dual list), all in kube-system, plus the Envoy
+        ## edge itself for hosts migrated to it (infra-qwet). Same list as
+        ## enforce.nextcloud-aio-apache.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 8080
+---
+## CoreDNS by selector: pods reach it by pod IP, never the VIP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-dns
+  namespace: spider3
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+## The internet, but no private range: the carve-out is the containment.
+## Covers mail.mdapi.ch:587 (resolves to the public address) and the volsync mover -> B2.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-internet
+  namespace: spider3
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+---
+## Hairpin: our own public hostnames resolve to 192.168.1.191 inside the cluster, and
+## kube-proxy rewrites the VIP to an edge pod BEFORE policy, so select the pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-egress-to-edge
+  namespace: spider3
+spec:
+  podSelector:
+    matchLabels:
+      app: spider3
+  policyTypes: [Egress]
+  egress:
+    - to:
+        ## the edge: ingress-nginx (LAN VIP .191), edge-pp-nginx (behind Envoy .68)
+        ## and Traefik (the RKE2 1.36 dual list), all in kube-system, plus the Envoy
+        ## edge itself for hosts migrated to it (infra-qwet). Same list as
+        ## enforce.nextcloud-aio-apache.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+
+---
+## SFTP/FTP through the sftpgo LoadBalancer (192.168.1.42, externalTrafficPolicy Local):
+## clients keep their own address, so this is "anyone" on those ports only. Pods are cut
+## out of the range except the edge-dast exposure scan, which probes the LB from a pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-sftpgo-from-anywhere
+  namespace: spider3
+spec:
+  podSelector:
+    matchLabels:
+      app: spider3
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.52.0.0/16]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: dast
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: edge-dast
+      ports:
+        - protocol: TCP
+          port: 2022
+        - protocol: TCP
+          port: 2121
+        - protocol: TCP
+          port: 22150
+          endPort: 22159
+---
+## Log, then Deny, both ways: k8s NetworkPolicy cannot log. Runs after the k8s
+## policies (order 1000), so it only sees what none of them allowed.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.spider3-isolation
+  namespace: spider3
+spec:
+  order: 2000
+  selector: all()
+  types:
+    - Ingress
+    - Egress
+  ingress:
+    - action: Log
+    - action: Deny
+  egress:
+    - action: Log
+    - action: Deny
