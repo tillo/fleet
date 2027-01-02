@@ -1,0 +1,41 @@
+# ENFORCING (bead infra-ckjqo). autobrr has no login at the Service: the edge
+# (oauth2-proxy / eg-edge ext_authz) is its only gate, so without this fence any pod in
+# the cluster is its admin.
+#
+# Written from learn.autobrr (2026-12-23 .. 12-30, journald suppression 0 on every node,
+# rows resolved to workloads by pod IP at the time of each row). Callers it saw:
+# no in-cluster caller in 7 d besides the jump-pod probes. autobrr pushes OUT to the *arrs;
+# nothing calls in.
+# Kubelet probes are not policed (host -> local workload without a HostEndpoint).
+# Log then Deny: anything else is refused and leaves a netpol_flows row.
+# Egress is not touched.
+#
+# Revert: git revert this change (Fleet re-creates the object; a kubectl delete buys ~90 s).
+# Pinned by tests/test_ckjqo_sso_app_enforce_policies.py; proven daily by dast/sso-fence-probe.yml.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.autobrr
+  namespace: tv
+spec:
+  order: 500
+  selector: app == "autobrr"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "edge-pp-nginx", "rke2-traefik"}
+      destination:
+        ports: [7474]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "eg-edge"
+        selector: gateway.envoyproxy.io/owning-gateway-name == "edge"
+      destination:
+        ports: [7474]
+    - action: Log
+    - action: Deny

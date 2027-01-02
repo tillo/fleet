@@ -1,0 +1,155 @@
+## The fetch step of openobserve/meta-export (infra-ydify.3). Tests load it from here:
+## tests/test_openobserve_meta_export.py.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openobserve-meta-export-script
+  namespace: openobserve
+data:
+  meta_export.py: |
+    """Daily OpenObserve metadata export (fleet openobserve/meta-export, infra-ydify.3).
+
+    Fetches every UI-built object through the API as service account o2-meta-export@mdapi.ch
+    (role meta_export, read-only), checks it, and leaves a tar.gz plus status/file/key in WORK
+    for the shared upload step. Never raises: a failure is recorded as `failed`, and the upload
+    step turns that into openobserve_backup_last_run_success 0.
+    Restore: README.md inside the archive.
+    """
+    import base64
+    import datetime
+    import io
+    import json
+    import os
+    import sys
+    import tarfile
+    import urllib.error
+    import urllib.request
+
+    BASE = "http://openobserve.openobserve.svc.cluster.local:5080"
+    # name -> API path. Alert RULES are fetched one by one below (the list holds summaries).
+    ENDPOINTS = {
+        "dashboards": "/api/default/dashboards",
+        "dashboard_folders": "/api/v2/default/folders/dashboards",
+        "alert_folders": "/api/v2/default/folders/alerts",
+        "functions": "/api/default/functions",
+        "pipelines": "/api/default/pipelines",
+        "savedviews": "/api/default/savedviews",
+        "users": "/api/default/users",
+        "alerts_templates": "/api/default/alerts/templates",
+        "alerts_destinations": "/api/default/alerts/destinations",
+    }
+    ALERTS = "/api/v2/default/alerts"
+    # an export of an estate that has none of these is a broken export, not an empty estate
+    MUST_HAVE = ("dashboards", "alerts", "alerts_destinations")
+
+    README = """# OpenObserve metadata export
+
+    One JSON file per object type, as the OpenObserve API returned it, plus alerts.json with
+    every alert rule in full, except rules whose per-alert read was refused: those carry the
+    list summary and "_summary_only": true (their query and trigger condition, not their
+    destinations). Re-inject into a running OpenObserve (root login) by POSTing each
+    object to the same path it came from (alerts: POST /api/v2/default/alerts per rule; create
+    folders first). Streams are NOT included: they recreate themselves on ingest, and reading
+    them needs a grant that also reads every log. The whole volume is in VolSync as well
+    (data-openobserve-0, every 6 h): restore that for a like-for-like rebuild.
+    """
+
+
+    class Forbidden(Exception):
+        """A 403 on one object: kept apart from every other error, which aborts the run."""
+
+
+    def items(body):
+        """The list inside any of the shapes the API answers with."""
+        if isinstance(body, list):
+            return body
+        for key in ("list", "dashboards", "views", "data"):
+            if isinstance(body.get(key), list):
+                return body[key]
+        return []
+
+
+    def _alert(get, summary):
+        """The full rule, or the list summary marked as such when the per-alert read is refused
+        (measured 2026-12-08: 59 of 84 refuse it even with alert:_all_default)."""
+        try:
+            return get(f"{ALERTS}/{summary['alert_id']}")
+        except Forbidden:
+            return {**summary, "_summary_only": True}
+
+
+    def collect(get):
+        out = {name: get(path) for name, path in ENDPOINTS.items()}
+        out["alerts"] = [_alert(get, a) for a in items(get(ALERTS))]
+        return out
+
+
+    def counts(out):
+        c = {name: len(items(body)) for name, body in out.items()}
+        c["alerts_summary_only"] = sum(1 for a in out.get("alerts", []) if a.get("_summary_only"))
+        return c
+
+
+    def problems(c):
+        return [f"{name}: 0 items" for name in MUST_HAVE if c.get(name, 0) == 0]
+
+
+    def archive(out, stamp):
+        top = f"openobserve-meta-{stamp}"
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            files = {f"{name}.json": json.dumps(body, indent=1, sort_keys=True) for name, body in out.items()}
+            files["README.md"] = README
+            for name, text in sorted(files.items()):
+                data = text.encode()
+                info = tarfile.TarInfo(f"{top}/{name}")
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+
+    def run(get, work, stamp, day):
+        status = "failed"
+        try:
+            out = collect(get)
+            c = counts(out)
+            print(" ".join(f"{k}={v}" for k, v in sorted(c.items())))
+            bad = problems(c)
+            if bad:
+                print("refusing:", "; ".join(bad))
+            else:
+                path = os.path.join(work, f"openobserve-meta-{stamp}.tar.gz")
+                with open(path, "wb") as f:
+                    f.write(archive(out, stamp))
+                with open(os.path.join(work, "file"), "w") as f:
+                    f.write(path + "\n")
+                with open(os.path.join(work, "key"), "w") as f:
+                    f.write(f"{day}/openobserve-meta-{stamp}.tar.gz\n")
+                status = "ok"
+        except Exception as e:  # recorded, never raised: the upload step reports it
+            print(f"export failed: {type(e).__name__}: {e}")
+        with open(os.path.join(work, "status"), "w") as f:
+            f.write(status + "\n")
+        print(status)
+
+
+    def http_get(user, token):
+        auth = "Basic " + base64.b64encode(f"{user}:{token}".encode()).decode()
+
+        def get(path):
+            req = urllib.request.Request(BASE + path, headers={"Authorization": auth})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code == 403:
+                    raise Forbidden(path) from e
+                raise
+        return get
+
+
+    if __name__ == "__main__":
+        now = datetime.datetime.now(datetime.timezone.utc)
+        run(http_get(os.environ["O2_USER"], os.environ["O2_TOKEN"]), os.environ.get("WORK", "/work"),
+            now.strftime("%Y%m%dT%H%MZ"), now.strftime("%Y-%m-%d"))
+        sys.exit(0)

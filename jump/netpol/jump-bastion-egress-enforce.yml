@@ -1,0 +1,84 @@
+# ENFORCING egress fence for the jump-bastion pod (infra-zrct, slice 1 of the
+# workload-identity programme; user decision 2026-11-04 option A, shape agreed 2026-12-27).
+# Learn window 2026-11-05 -> 12-26 plus a process-level socket sampler 12-26/28
+# (~/jump-netpol-analysis-20261226.md).
+#
+# This is an ops seat: its in-cluster and LAN destinations never converged (63 -> 144 pairs
+# between the two halves of the window), so every private range is allowed on every port.
+# The fence is the PUBLIC internet, where an exfiltrated credential goes. Public HTTPS goes
+# through egress-proxy (10.53.x, covered by the first rule); a public peer is allowed
+# direct only below, and only with a measured owner. Everything else public is logged, then
+# denied. Knowingly denied (12-27): ICE peer-to-peer UDP (moshi falls back to its relay),
+# ad-hoc dig/ssh/IPsec to the internet (the kyos-ipsec-relay gateway is the one exception),
+# and the sshd TCP-forwarding exits (SOCKS / -L) that the vm-fivephon-mda Windows client
+# used; that client moves to egress-proxy (user 12-27).
+#
+# Order 400: before learn.jump-egress (500), whose selector now excludes this pod. Egress
+# only: ingress (sslh, Guacamole -> seat) is a later slice and must not default-deny here.
+# Rollback: revert the MR (Fleet re-creates a kubectl-deleted object within ~90 s).
+# Break-glass: Guacamole, bpi-r4, mbp-mda, `kubectl --context mdapi-prod-direct`.
+# Test: tests/test_jump_bastion_egress_enforce.py
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.jump-bastion-egress
+  namespace: jump
+spec:
+  order: 400
+  selector: app == "jump-bastion"
+  types:
+    - Egress
+  egress:
+    # Pods (10.52/16), services (10.53/16), control plane, LAN, VPN, other sites, DNS.
+    - action: Allow
+      destination:
+        nets: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+    # The estate's own public /28 (cm.mdapi.ch .51, mdapi.org .50, mail .54, DNS .59,
+    # mosh hairpin .62 ...): .mdapi.ch/.mdapi.org/.tillo.ch are in NO_PROXY.
+    - action: Allow
+      destination:
+        nets: [31.3.128.48/28]
+    # moshi-hook ignores HTTPS_PROXY: api.anthropic.com and its two Cloudflare endpoints.
+    - action: Allow
+      protocol: TCP
+      destination:
+        nets: [160.79.104.0/23, 104.21.16.1/32, 104.21.32.1/32]
+        ports: [443]
+    # moshi-tunnel relay: TLS and STUN/TURN.
+    - action: Allow
+      protocol: TCP
+      destination:
+        nets: [185.178.202.197/32]
+        ports: [443]
+    - action: Allow
+      protocol: UDP
+      destination:
+        nets: [185.178.202.197/32]
+        ports: [3478]
+    # restic to Backblaze B2 s3.us-west-001 when started from a clean env without the proxy.
+    - action: Allow
+      protocol: TCP
+      destination:
+        nets: [104.153.233.254/32]
+        ports: [443]
+    # kyos-ipsec-relay (jump-bastion bin/kyos-ipsec-relay.sh): wstunnel server re-emits
+    # vm-fivephon-mda's IKE/NAT-T as UDP to the Kyos gateway, and nowhere else (sampler 12-28).
+    - action: Allow
+      protocol: UDP
+      destination:
+        nets: [212.147.68.130/32]
+        ports: [500, 4500]
+    # The two delegated DNS secondaries: bind-zone-change proves a zone change with
+    # `dig @<secondary> <zone> SOA`, and dig is not proxied. Other public resolvers stay denied.
+    - action: Allow
+      protocol: UDP
+      destination:
+        nets: [69.65.50.223/32, 204.42.254.5/32]
+        ports: [53]
+    - action: Allow
+      protocol: TCP
+      destination:
+        nets: [69.65.50.223/32, 204.42.254.5/32]
+        ports: [53]
+    - action: Log
+    - action: Deny

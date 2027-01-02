@@ -1,0 +1,47 @@
+## PSU N+1 headroom tripwire for the Gen8 nodes (infra-m42.15).
+##
+## WHY. qui/quo/qua each carry 2x HP 656362-B21 460 W PSUs in Failover mode, sharing the
+## load. Since the August 130 W CPU swap the HA recorder's monthly peaks reached 478-499 W
+## per node, so at peak one PSU (or one PDU feed) failing would leave the survivor past its
+## rating. User decision 2026-12-26: accept the risk, buy no PSUs, set no iLO power cap, and
+## add this tripwire at 440 W instead.
+##
+## SOURCE. `cpqHeFltTolPowerSupplyCapacityUsed` from the iLO itself (VMStaticScrape
+## `ilo_snmp` in aruba-snmp-exporter/resources.yml, every 120 s), watts PER PSU bay. The
+## sum over bays is what a lone survivor would have to carry, and it stays right when a
+## node already runs on one bay (only that bay reports). Not `chassis_power_watts` (a
+## 15-min push, blind to peaks) and not the HA iLO sensor (7-10 % off, series churn on
+## every HA pod restart). Baseline measured 2026-12-29: 30-day max 405-409 W per node.
+##
+## for: 4m = two scrapes above the line, so one burst does not page. Blindness (scrape
+## down) is covered by the generic SNMP-target rules in 16-monitor-the-monitoring.yml.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: chassis-psu-headroom
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: chassis.psu-headroom
+    rules:
+    - alert: ChassisPsuRedundancyHeadroomLow
+      expr: sum by (instance) (cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp"}) > 440
+      for: 4m
+      labels:
+        severity: warning
+        team: mdapi
+        component: Platform
+        service: chassis
+        statuspage: exclude
+      annotations:
+        summary: "iLO {{ $labels.instance }} reports {{ $value }} W across both PSUs, above the 440 W N+1 tripwire"
+        description: |
+          The Gen8 nodes (iLO .170 qui, .181 quo, .182 qua) each run 2x 460 W PSUs
+          (HP 656362-B21) in Failover mode. Above 440 W a single PSU or PDU-feed loss leaves
+          the survivor near or past its rating, so the node can go down with it. Accepted risk
+          (user decision 2026-12-26, infra-m42.15): this is the tripwire, not a fault. Check
+          what drives the load (CI bursts, a rebuild) and whether it is becoming the norm;
+          the hardware answer is 750 W PSUs (HP 656363-B21).

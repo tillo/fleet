@@ -1,0 +1,53 @@
+## openobserve/vm-exporter health (infra-4b4ei.1). The CronJob turns OpenObserve SQL into
+## o2_* gauges every 5 min for the Grafana dashboards that replaced the OpenObserve ones;
+## Grafana reads VictoriaMetrics only, so a dead job silently freezes every such panel.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: openobserve-vm-exporter
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: openobserve-vm-exporter
+    rules:
+    ## 4 missed runs (20 min), held 10 min. A job that never ran has no series and stays quiet
+    ## here; the Grafana dashboards then show "No data" on every o2_* panel, which is the signal.
+    - alert: OpenObserveVmExporterStale
+      expr: |
+        time() - max(o2_exporter_last_run_timestamp_seconds) > 1200
+      for: 10m
+      labels:
+        service: openobserve-vm-exporter
+        namespace: openobserve
+        ## dashboards freeze; nothing visitor-facing depends on them
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "OpenObserve→VictoriaMetrics exporter has not run for {{ $value | humanizeDuration }}"
+        description: |
+          The openobserve-vm-exporter CronJob last imported {{ $value | humanizeDuration }} ago. Every Grafana panel built on
+          o2_* gauges (Technitium query log, NetFlow, Media, Sites, DMARC) is frozen or empty.
+            kubectl --context mdapi-prod-direct -n openobserve get jobs -l app.kubernetes.io/name=openobserve-vm-exporter
+            kubectl --context mdapi-prod-direct -n openobserve logs job/<newest>
+    ## Failed on every run for an hour: max over 1 h is 0. One bad run is a blip.
+    - alert: OpenObserveVmExporterQueryFailing
+      expr: |
+        max by (query) (max_over_time(o2_exporter_query_success[1h])) == 0
+      for: 5m
+      labels:
+        service: openobserve-vm-exporter
+        namespace: openobserve
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "OpenObserve→VictoriaMetrics query {{ $labels.query }} has failed for 1 h"
+        description: |
+          Query {{ $labels.query }} in openobserve/vm-exporter/script.yml (queries.yaml) has failed on every
+          run for an hour; its o2_{{ $labels.query }}_* gauges are stale. The job log names the O2 error
+          (a renamed stream, a field gone, or a missing logs:<stream> grant on role vm_exporter).

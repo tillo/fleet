@@ -1,0 +1,61 @@
+## Early warning for the jump bastion, the seat of last resort. When its cgroup
+## hits the memory limit the kernel kills every process in it at once
+## (memory.oom.group=1): sslh, sshd and every Claude session. PodOOMKilled
+## (18a-pod-oom.yml) reports the kill after the fact; this rule fires while
+## there is still somewhere to land.
+##
+## WHY THIS EXISTS. Measured 2026-12-07: the bastion working set sat at its 10 GiB
+## limit for most of a day (hourly max 9.9-10.0 GiB from 17:00Z 12-06) and the
+## pod was OOMKilled twice in 24h. SSH hung at banner exchange from 04:52Z until
+## the 05:49Z kill because sshd could no longer accept connections: the seat
+## serves nothing while it is pinned at the cap. limits in jump/bastion.yml are
+## 14Gi now; at 90% of 14Gi this fires with ~1.4 GiB of runway left.
+##
+## Scope: namespace jump / container bastion only. Several workloads elsewhere sit
+## near their limits by design and an estate-wide working-set ratio would be
+## wallpaper. The denominator is KSM (kube_pod_container_resource_limits):
+## cAdvisor's container_spec_memory_limit_bytes is not scraped here.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: jump-bastion-memory-near-limit
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: jump-bastion-memory.near-limit
+    interval: 1m
+    rules:
+    - alert: JumpBastionMemoryNearLimit
+      expr: |
+        (
+          max by (namespace, pod, container) (container_memory_working_set_bytes{namespace="jump", container="bastion"})
+          /
+          max by (namespace, pod, container) (kube_pod_container_resource_limits{namespace="jump", container="bastion", resource="memory"})
+        ) > 0.90
+      for: 15m
+      labels:
+        service: jump-bastion
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "Jump bastion {{ $labels.pod }} above 90% of its memory limit for 15m"
+        description: |
+          The jump bastion container has held above 90% of its memory limit for
+          15 minutes. With memory.oom.group=1 set, the next large command kills
+          every process in the pod (sslh, sshd, every session), and SSH stops
+          answering until the container restarts.
+
+          Working set vs cap:
+            max by (pod) (container_memory_working_set_bytes{namespace="jump", container="bastion"})
+            max by (pod) (kube_pod_container_resource_limits{namespace="jump", container="bastion", resource="memory"})
+          Which processes hold it:
+            kubectl -n jump exec deploy/jump-bastion -c bastion -- ps -eo pid,rss,args --sort=-rss | head
+          Past kills and why:
+            kubectl -n jump get pod -l app=jump-bastion -o jsonpath='{range .items[*].status.containerStatuses[*]}{.restartCount}{" "}{.lastState.terminated.reason}{"\n"}{end}'
+
+          A working set that sits just under the cap is a sizing problem (raise
+          limits in jump/bastion.yml); one that grows without bound is a leak.

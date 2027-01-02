@@ -1,0 +1,109 @@
+# PVCLowHeadroom (o2 infra-1niww). The rule exists so a database can still compact
+# (VACUUM needs about as much free space as it occupies). On a volume at most half
+# full, free >= used always holds, so a deliberately tiny volume (sigstore/tuf-repo:
+# 64 MiB CephFS, ~10 KiB of TUF metadata) must not fire for its whole life, while
+# frigate-config (the 2026-09-21 ENOSPC, 89% of 973 MiB) still does.
+rule_files:
+- monitoring-rules/20a-pvc-growth.yml
+evaluation_interval: 1m
+tests:
+- name: tiny-volume-holding-a-few-kib-is-quiet
+  interval: 1m
+  input_series:
+  - series: kubelet_volume_stats_available_bytes{namespace="sigstore",persistentvolumeclaim="tuf-repo"}
+    values: 67098624x40
+  - series: kubelet_volume_stats_used_bytes{namespace="sigstore",persistentvolumeclaim="tuf-repo"}
+    values: 10240x40
+  - series: kubelet_volume_stats_capacity_bytes{namespace="sigstore",persistentvolumeclaim="tuf-repo"}
+    values: 67108864x40
+  - series: kube_persistentvolumeclaim_info{namespace="sigstore",persistentvolumeclaim="tuf-repo",volumemode="Filesystem"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-pvc-growth.predictive
+    alertname: PVCLowHeadroom
+    exp_alerts: []
+- name: small-volume-89pct-full-fires
+  interval: 1m
+  input_series:
+  - series: kubelet_volume_stats_available_bytes{namespace="frigate",persistentvolumeclaim="frigate-config"}
+    values: 94371840x40
+  - series: kubelet_volume_stats_used_bytes{namespace="frigate",persistentvolumeclaim="frigate-config"}
+    values: 925892608x40
+  - series: kubelet_volume_stats_capacity_bytes{namespace="frigate",persistentvolumeclaim="frigate-config"}
+    values: 1020264448x40
+  - series: kube_persistentvolumeclaim_info{namespace="frigate",persistentvolumeclaim="frigate-config",volumemode="Filesystem"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-pvc-growth.predictive
+    alertname: PVCLowHeadroom
+    exp_alerts:
+    - exp_labels:
+        namespace: frigate
+        persistentvolumeclaim: frigate-config
+        service: frigate-config
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: PVC frigate/frigate-config has 90MiB free
+        description: 'Less than 512 MiB of free space, independent of the volume''s
+
+          percentage used. Small volumes hit ENOSPC while structurally below
+
+          the 90% line (frigate-config did on 2026-09-21). Expand the PVC or
+
+          prune.
+
+          '
+- name: half-full-small-volume-is-quiet
+  interval: 1m
+  input_series:
+  - series: kubelet_volume_stats_available_bytes{namespace="demo",persistentvolumeclaim="half"}
+    values: 419430400x40
+  - series: kubelet_volume_stats_used_bytes{namespace="demo",persistentvolumeclaim="half"}
+    values: 419430400x40
+  - series: kubelet_volume_stats_capacity_bytes{namespace="demo",persistentvolumeclaim="half"}
+    values: 838860800x40
+  - series: kube_persistentvolumeclaim_info{namespace="demo",persistentvolumeclaim="half",volumemode="Filesystem"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-pvc-growth.predictive
+    alertname: PVCLowHeadroom
+    exp_alerts: []
+- name: large-volume-with-low-free-fires
+  interval: 1m
+  input_series:
+  - series: kubelet_volume_stats_available_bytes{namespace="demo",persistentvolumeclaim="big"}
+    values: 314572800x40
+  - series: kubelet_volume_stats_used_bytes{namespace="demo",persistentvolumeclaim="big"}
+    values: 21160263680x40
+  - series: kubelet_volume_stats_capacity_bytes{namespace="demo",persistentvolumeclaim="big"}
+    values: 21474836480x40
+  - series: kube_persistentvolumeclaim_info{namespace="demo",persistentvolumeclaim="big",volumemode="Filesystem"}
+    values: 1x40
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-pvc-growth.predictive
+    alertname: PVCLowHeadroom
+    exp_alerts:
+    - exp_labels:
+        namespace: demo
+        persistentvolumeclaim: big
+        service: big
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: PVC demo/big has 300MiB free
+        description: 'Less than 512 MiB of free space, independent of the volume''s
+
+          percentage used. Small volumes hit ENOSPC while structurally below
+
+          the 90% line (frigate-config did on 2026-09-21). Expand the PVC or
+
+          prune.
+
+          '

@@ -1,0 +1,132 @@
+# gheim-rt-guard fails OPEN on a detector error (infra-ti8tj, user decision 2026-12-26:
+# keep fail-open, page on bursts). Each litellm process pushes its own counters every
+# 15 min, so inputs here step every 15 min.
+# 30 d measured 2026-12-26, sum(increase(...[1h])) per hour:
+#   detect : bursts 21-69/h on 11-27, 12-07, 12-10, 12-14; no other hour above 9.
+#   restore: never above 8/h.
+rule_files:
+- monitoring-rules/87-gheim-rt-metrics.yml
+evaluation_interval: 1m
+tests:
+- name: detect-burst-pages
+  # 8 per push = 32/h, the size of the 11-27 / 12-10 bursts.
+  interval: 15m
+  input_series:
+  - series: gheim_rt_detect_failures_total{replica="a",door="us-to-cn-gheim"}
+    values: 0+8x8
+  alert_rule_test:
+  - eval_time: 90m
+    groupname: app-gheim-rt-failures.rules
+    alertname: GheimRtDetectFailuresBurst
+    exp_alerts:
+    - exp_labels:
+        service: litellm
+        namespace: litellm
+        severity: warning
+        component: Security
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "gheim-rt-guard: 32 detector failures in the last hour; those requests went upstream UNMASKED"
+        description: |
+          The round-trip PII guard fails open: when its detector call fails, the request is
+          sent to the provider unmasked and only gheim_rt_detect_failures_total counts it.
+          More than 20 failed in the last hour. Background is 0-9/h; the bursts measured
+          over 30 d were 21-69/h. Suspected cause: detector timeouts on large contexts
+          (not proven).
+
+          Which door, which replica:
+            sum by (door, replica) (increase(gheim_rt_detect_failures_total[1h]))
+            kubectl -n litellm logs deploy/litellm --since=1h | grep -i gheim
+- name: detect-background-is-silent
+  # 1 per push = 4/h all day.
+  interval: 15m
+  input_series:
+  - series: gheim_rt_detect_failures_total{replica="a",door="us-to-cn-gheim"}
+    values: 0+1x16
+  alert_rule_test:
+  - eval_time: 240m
+    groupname: app-gheim-rt-failures.rules
+    alertname: GheimRtDetectFailuresBurst
+    exp_alerts: []
+- name: detect-twenty-an-hour-is-the-line-not-over-it
+  interval: 15m
+  input_series:
+  - series: gheim_rt_detect_failures_total{replica="a",door="us-to-cn-gheim"}
+    values: 0+5x8
+  alert_rule_test:
+  - eval_time: 120m
+    groupname: app-gheim-rt-failures.rules
+    alertname: GheimRtDetectFailuresBurst
+    exp_alerts: []
+- name: detect-burst-summed-across-replicas
+  # 3 + 3 per push on two pods = 24/h together, 12/h each.
+  interval: 15m
+  input_series:
+  - series: gheim_rt_detect_failures_total{replica="a",door="us-to-cn-gheim"}
+    values: 0+3x8
+  - series: gheim_rt_detect_failures_total{replica="b",door="us-to-cn-gheim"}
+    values: 0+3x8
+  alert_rule_test:
+  - eval_time: 90m
+    groupname: app-gheim-rt-failures.rules
+    alertname: GheimRtDetectFailuresBurst
+    exp_alerts:
+    - exp_labels:
+        service: litellm
+        namespace: litellm
+        severity: warning
+        component: Security
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "gheim-rt-guard: 24 detector failures in the last hour; those requests went upstream UNMASKED"
+        description: |
+          The round-trip PII guard fails open: when its detector call fails, the request is
+          sent to the provider unmasked and only gheim_rt_detect_failures_total counts it.
+          More than 20 failed in the last hour. Background is 0-9/h; the bursts measured
+          over 30 d were 21-69/h. Suspected cause: detector timeouts on large contexts
+          (not proven).
+
+          Which door, which replica:
+            sum by (door, replica) (increase(gheim_rt_detect_failures_total[1h]))
+            kubectl -n litellm logs deploy/litellm --since=1h | grep -i gheim
+- name: restore-burst-pages
+  # 3 per push = 12/h, above the 8/h 30 d maximum.
+  interval: 15m
+  input_series:
+  - series: gheim_rt_restore_failures_total{replica="a",door="us-to-cn-gheim"}
+    values: 0+3x8
+  alert_rule_test:
+  - eval_time: 90m
+    groupname: app-gheim-rt-failures.rules
+    alertname: GheimRtRestoreFailuresBurst
+    exp_alerts:
+    - exp_labels:
+        service: litellm
+        namespace: litellm
+        severity: warning
+        component: Security
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "gheim-rt-guard: 12 replies in the last hour kept a mask sentinel unrestored"
+        description: |
+          The guard could not map a mask sentinel back to the original text, so the reply
+          reached the client with the placeholder still in it (gheim_rt_restore_failures_total).
+          More than 10 in the last hour; the 30 d maximum was 8/h, so restore is likely
+          broken rather than unlucky.
+
+            sum by (door, replica) (increase(gheim_rt_restore_failures_total[1h]))
+            kubectl -n litellm logs deploy/litellm --since=1h | grep -i gheim
+- name: restore-background-is-silent
+  # 2 per push = 8/h, the 30 d maximum.
+  interval: 15m
+  input_series:
+  - series: gheim_rt_restore_failures_total{replica="a",door="us-to-cn-gheim"}
+    values: 0+2x16
+  alert_rule_test:
+  - eval_time: 240m
+    groupname: app-gheim-rt-failures.rules
+    alertname: GheimRtRestoreFailuresBurst
+    exp_alerts: []

@@ -1,0 +1,70 @@
+# estate:node_maintenance:holdback (o2 rows infra-cn7yo, infra-zdgop, infra-jg2qr,
+# infra-f33wg; bead infra-r9mzd.140). While any node is cordoned, and for 30 min after it is
+# uncordoned, the alerts that a planned drain or reboot always trips stay quiet: GitLab's
+# single-replica webservice/sidekiq losing their pod, and goldpinger pairs to the drained
+# node. An unplanned NotReady node is not cordoned, so it still pages.
+rule_files:
+- monitoring-rules/100-node-maintenance.yml
+- monitoring-rules/03-gitlab.yml
+- monitoring-rules/72-goldpinger.yml
+evaluation_interval: 1m
+tests:
+- name: gitlab-below-floor-during-a-cordon-is-quiet
+  interval: 1m
+  input_series:
+  - series: kube_node_spec_unschedulable{node="quarto"}
+    values: 0+0x5 1x15 0+0x60
+  - series: kube_deployment_spec_replicas{namespace="bootstrap",deployment="gitlab-webservice-default"}
+    values: 1x80
+  - series: kube_deployment_status_replicas_available{namespace="bootstrap",deployment="gitlab-webservice-default"}
+    values: 1x8 0+0x20 1x52
+  - series: kube_horizontalpodautoscaler_spec_min_replicas{namespace="bootstrap",horizontalpodautoscaler="gitlab-webservice-default"}
+    values: 1x80
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-gitlab.workload
+    alertname: GitLabWebserviceUnavailable
+    exp_alerts: []
+- name: gitlab-below-floor-without-a-cordon-still-fires
+  interval: 1m
+  input_series:
+  - series: kube_node_spec_unschedulable{node="quarto"}
+    values: 0+0x80
+  - series: kube_deployment_spec_replicas{namespace="bootstrap",deployment="gitlab-webservice-default"}
+    values: 1x80
+  - series: kube_deployment_status_replicas_available{namespace="bootstrap",deployment="gitlab-webservice-default"}
+    values: 1x8 0+0x20 1x52
+  - series: kube_horizontalpodautoscaler_spec_min_replicas{namespace="bootstrap",horizontalpodautoscaler="gitlab-webservice-default"}
+    values: 1x80
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-gitlab.workload
+    alertname: GitLabWebserviceUnavailable
+    exp_alerts:
+    - exp_labels: {namespace: bootstrap, deployment: gitlab-webservice-default, service: gitlab-webservice-default, severity: critical, component: Platform, statuspage: include, team: mdapi}
+      exp_annotations:
+        summary: "GitLab webservice gitlab-webservice-default: 1 replicas unavailable"
+        description: "gitlab.mdapi.ch will be unreachable. Check: kubectl -n bootstrap logs deployment/gitlab-webservice-default"
+- name: holdback-record-window
+  interval: 1m
+  input_series:
+  - series: kube_node_spec_unschedulable{node="quarto"}
+    values: 1x10 0+0x70
+  metricsql_expr_test:
+  - expr: estate:node_maintenance:holdback
+    eval_time: 35m
+    exp_samples:
+    - labels: 'estate:node_maintenance:holdback'
+      value: 1
+  - expr: estate:node_maintenance:holdback
+    eval_time: 45m
+    exp_samples: []
+- name: no-cordon-means-no-hold
+  interval: 1m
+  input_series:
+  - series: kube_node_spec_unschedulable{node="quarto"}
+    values: 0+0x80
+  metricsql_expr_test:
+  - expr: estate:node_maintenance:holdback
+    eval_time: 40m
+    exp_samples: []

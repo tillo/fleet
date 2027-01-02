@@ -1,0 +1,197 @@
+# ApiVipRefusedWhileApiHealthy (infra-8f4.37): the kube-vip SERVICES lease holder owns
+# 192.168.1.191 but its own kube-apiserver is down, so .191:6443 refuses while the
+# in-cluster API (any apiserver behind the ClusterIP) answers. Both down = a cluster
+# outage, which other rules own: stay silent then.
+rule_files:
+- monitoring-rules/18e-ksm-restart-deltas.yml
+- monitoring-rules/82-api-vip.yml
+evaluation_interval: 1m
+tests:
+- name: vip-refused-api-healthy-pages-after-5m
+  interval: 1m
+  input_series:
+  - series: probe_success{job="api-vip-6443",probe="api-vip-6443",team="mdapi"}
+    values: 1 1 0 0 0 0 0 0 0 0 0 0
+  - series: probe_success{job="api-clusterip",probe="api-clusterip",team="mdapi"}
+    values: 1x12
+  - series: kube_lease_owner{namespace="harvester-system",lease="plndr-svcs-lock",lease_holder="quo"}
+    values: 1x12
+  alert_rule_test:
+  - eval_time: 5m
+    groupname: platform.api-vip
+    alertname: ApiVipRefusedWhileApiHealthy
+    exp_alerts: []
+  - eval_time: 8m
+    groupname: platform.api-vip
+    alertname: ApiVipRefusedWhileApiHealthy
+    exp_alerts:
+    - exp_labels:
+        severity: critical
+        service: kube-apiserver
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+        namespace: harvester-system
+        job: api-vip-6443
+        probe: api-vip-6443
+      exp_annotations:
+        summary: "192.168.1.191:6443 refuses while the in-cluster API is healthy"
+        description: "The kube-vip services lease holder (quo)\nowns 192.168.1.191 but its own kube-apiserver does not answer on :6443.\nEvery -direct kubeconfig and LAN script that dials .191:6443 is down.\nMove the VIP: delete that node's kube-vip pod in harvester-system\n(the lease moves in ~5 s), then find why its apiserver is down\n(kubectl -n kube-system get pod kube-apiserver-<node>).\n"
+- name: both-down-is-not-this-alert
+  interval: 1m
+  input_series:
+  - series: probe_success{job="api-vip-6443",probe="api-vip-6443",team="mdapi"}
+    values: '0x12'
+  - series: probe_success{job="api-clusterip",probe="api-clusterip",team="mdapi"}
+    values: '0x12'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: platform.api-vip
+    alertname: ApiVipRefusedWhileApiHealthy
+    exp_alerts: []
+- name: healthy-vip-is-silent
+  interval: 1m
+  input_series:
+  - series: probe_success{job="api-vip-6443",probe="api-vip-6443",team="mdapi"}
+    values: 1x12
+  - series: probe_success{job="api-clusterip",probe="api-clusterip",team="mdapi"}
+    values: 1x12
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: platform.api-vip
+    alertname: ApiVipRefusedWhileApiHealthy
+    exp_alerts: []
+- name: apiserver-crashloop-warns
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-quo",container="kube-apiserver"}
+    values: 0+1x80
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-qui",container="kube-apiserver"}
+    values: 2x80
+  alert_rule_test:
+  - eval_time: 75m
+    groupname: platform.api-vip
+    alertname: KubeApiserverRestarting
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: kube-apiserver
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+        namespace: kube-system
+        pod: kube-apiserver-quo
+        container: kube-apiserver
+      exp_annotations:
+        summary: "kube-apiserver-quo restarted 60 times in 1 h"
+        description: "A control-plane apiserver is crash-looping. If its node holds the kube-vip\nservices lease (kubectl -n harvester-system get lease plndr-svcs-lock),\n192.168.1.191:6443 is refused for every -direct kubeconfig - see\nApiVipRefusedWhileApiHealthy. Logs: kubectl -n kube-system logs kube-apiserver-quo --previous.\n"
+# infra-6dvbr: a kube-state-metrics reschedule changes `instance` (the KSM pod IP), so every
+# apiserver restart counter reappears as a NEW series at its old value. increase() reads that
+# first sample as a rise from 0 (12-09, 12-14: qua=5 / quo=6 fired with no restart at all).
+# The record group and this alert group evaluate independently, so the alert may read the
+# record from one evaluation earlier (infra-0r27j: CI failed at random under load). Every
+# assertion in a KSM group must give the same answer at eval_time and one minute before it.
+# In the first hour no sample is 1 h old yet, so the delta is the whole count and the alert
+# fires; the counters therefore start 100 m before the checks, and the KSM move sits at 102 m.
+- name: ksm-reschedule-alone-is-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-qua",container="kube-apiserver",instance="10.52.1.156:8080",uid="u-qua"}
+    values: 5x100 _x40
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-qua",container="kube-apiserver",instance="10.52.1.85:8080",uid="u-qua"}
+    values: _x102 5x38
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-quo",container="kube-apiserver",instance="10.52.1.156:8080",uid="u-quo"}
+    values: 5x100 _x40
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-quo",container="kube-apiserver",instance="10.52.1.85:8080",uid="u-quo"}
+    values: _x102 6x38
+  alert_rule_test:
+  - eval_time: 120m
+    groupname: platform.api-vip
+    alertname: KubeApiserverRestarting
+    exp_alerts: []
+  - eval_time: 135m
+    groupname: platform.api-vip
+    alertname: KubeApiserverRestarting
+    exp_alerts: []
+- name: crashloop-across-ksm-reschedule-still-warns
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-quo",container="kube-apiserver",instance="10.52.1.156:8080",uid="u-quo"}
+    values: 0+1x40 _x40
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-quo",container="kube-apiserver",instance="10.52.1.85:8080",uid="u-quo"}
+    values: _x42 42+1x38
+  alert_rule_test:
+  - eval_time: 75m
+    groupname: platform.api-vip
+    alertname: KubeApiserverRestarting
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: kube-apiserver
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+        namespace: kube-system
+        pod: kube-apiserver-quo
+        container: kube-apiserver
+        uid: u-quo
+      exp_annotations:
+        summary: "kube-apiserver-quo restarted 60 times in 1 h"
+        description: "A control-plane apiserver is crash-looping. If its node holds the kube-vip\nservices lease (kubectl -n harvester-system get lease plndr-svcs-lock),\n192.168.1.191:6443 is refused for every -direct kubeconfig - see\nApiVipRefusedWhileApiHealthy. Logs: kubectl -n kube-system logs kube-apiserver-quo --previous.\n"
+# infra-6dvbr round 2: merging `instance` only helps while the old and new KSM series overlap.
+# When KSM is not scraped for a while, the 1 h window soon starts inside the gap; increase()
+# then reads the first sample after it as a rise from 0. 12-19: series gone 00:45-08:17,
+# qua=6 / quo=7 fired 08:48-09:16. 12-23: a 21 min scrape gap 05:28-05:49, both fired 06:35-06:48
+# while qua restarted once and quo not at all.
+- name: ksm-gap-longer-than-window-is-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-qua",container="kube-apiserver",instance="10.52.1.85:8080",uid="u-qua"}
+    values: 6x40 _x90 6x70
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-quo",container="kube-apiserver",instance="10.52.1.85:8080",uid="u-quo"}
+    values: 6x40 _x90 7x70
+  alert_rule_test:
+  - eval_time: 150m
+    groupname: platform.api-vip
+    alertname: KubeApiserverRestarting
+    exp_alerts: []
+  - eval_time: 180m
+    groupname: platform.api-vip
+    alertname: KubeApiserverRestarting
+    exp_alerts: []
+- name: ksm-short-scrape-gap-is-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-qua",container="kube-apiserver",instance="10.52.0.207:8080",uid="u-qua"}
+    values: 7x40 _x21 8x80
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-quo",container="kube-apiserver",instance="10.52.0.207:8080",uid="u-quo"}
+    values: 7x40 _x21 7x80
+  alert_rule_test:
+  - eval_time: 115m
+    groupname: platform.api-vip
+    alertname: KubeApiserverRestarting
+    exp_alerts: []
+- name: crashloop-across-scrape-gap-still-warns
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="kube-system",pod="kube-apiserver-quo",container="kube-apiserver",instance="10.52.0.207:8080",uid="u-quo"}
+    # flat from 112 m on, so the delta reads 72 at 114 m and at 115 m (infra-0r27j)
+    values: 0+1x40 _x21 62+1x50 112x30
+  alert_rule_test:
+  - eval_time: 115m
+    groupname: platform.api-vip
+    alertname: KubeApiserverRestarting
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: kube-apiserver
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+        namespace: kube-system
+        pod: kube-apiserver-quo
+        container: kube-apiserver
+        uid: u-quo
+      exp_annotations:
+        summary: "kube-apiserver-quo restarted 72 times in 1 h"
+        description: "A control-plane apiserver is crash-looping. If its node holds the kube-vip\nservices lease (kubectl -n harvester-system get lease plndr-svcs-lock),\n192.168.1.191:6443 is refused for every -direct kubeconfig - see\nApiVipRefusedWhileApiHealthy. Logs: kubectl -n kube-system logs kube-apiserver-quo --previous.\n"

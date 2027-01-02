@@ -1,0 +1,72 @@
+# ENFORCING ingress fence for the CNPG cluster joplin-pg.
+# Replaces learn.joplin-pg (infra-92dar; user baseline 2026-12-03: every database is fenced).
+# Learn window 2026-12-03 -> 12-16 (from 12-07 for the fences fleet !3493 moved), attributed
+# only in node-hours with no replayed rows (~/database-netpol-analysis-20261216.md).
+# Callers seen, each backed by config:
+#   joplin -> 5432 every hour; the weekly postgres-events-cleanup CronJob
+#   (joplin/postgres-cleanup-cron.yml, PGHOST joplin-pg-rw) -- not caught in the window, from config
+# One-hour bursts from unrelated pods (showcase, harvester-webhook, descheduler, CI runners...)
+# were pod-IP reuse or replayed rows, not callers. Order 500; ends in Log + Deny so a block is
+# answerable in netpol_flows. Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.joplin-pg
+  namespace: joplin
+spec:
+  order: 500
+  selector: cnpg.io/cluster == "joplin-pg"
+  types:
+    - Ingress
+  ingress:
+    # Joplin server.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app == "joplin"
+      destination:
+        ports: [5432]
+    # The weekly events cleanup CronJob (its pod carries only the job-name label).
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: job-name starts with "postgres-events-cleanup-"
+      destination:
+        ports: [5432]
+    # The other instances: streaming replication, join jobs and the instance manager during switchover.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: cnpg.io/cluster == "joplin-pg"
+      destination:
+        ports: [5432, 8000]
+    # The CNPG operator: instance manager API, and 5432 for its checks.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "cnpg-system"
+      destination:
+        ports: [5432, 8000]
+    # Metrics (PodMonitor, port 9187) scraped from ns monitoring.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "monitoring"
+      destination:
+        ports: [9187]
+    # OpenObserve DBM collector.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "openobserve"
+        selector: app.kubernetes.io/name == "o2-dbm-collector"
+      destination:
+        ports: [5432]
+    # Edge DAST probes every database port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

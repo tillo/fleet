@@ -1,0 +1,71 @@
+# PINNED render of this chart bundle's HTTPRoute, Ingress and the Services
+# they name, labels dropped (infra-qwet.18). Read by tests/test_edge_hosts.py
+# and the fence test; CI fails when it drifts from `helm template`. Re-pin with
+# tools/ci/edge_chart_pins.py --rendered <dir> --write nextcloud__nextcloud
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/configuration-snippet: 'proxy_set_header Accept-Encoding
+      $rum_accept_encoding;
+
+      sub_filter_types text/html;
+
+      sub_filter_once on;
+
+      sub_filter ''</head>'' ''<script defer src="https://rum.mdapi.ch/rum.js"></script></head>'';
+
+      '
+    nginx.ingress.kubernetes.io/modsecurity-transaction-id: $request_id
+    nginx.ingress.kubernetes.io/proxy-body-size: 17g
+    nginx.ingress.kubernetes.io/proxy-read-timeout: '3600'
+    nginx.ingress.kubernetes.io/proxy-send-timeout: '3600'
+    nginx.ingress.kubernetes.io/server-snippet: 'location = /.well-known/caldav  {
+      return 301 https://$host/remote.php/dav/; }
+
+      location = /.well-known/carddav { return 301 https://$host/remote.php/dav/;
+      }
+
+      '
+  name: nextcloud-aio
+  namespace: nextcloud
+spec:
+  ingressClassName: nginx
+  rules:
+  - host: cloud.mdapi.ch
+    http:
+      paths:
+      - backend:
+          service:
+            name: nextcloud-aio-apache
+            port:
+              number: 11000
+        path: /
+        pathType: Prefix
+  tls:
+  - hosts:
+    - cloud.mdapi.ch
+    secretName: nextcloud-cloud-tls
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    kompose.version: 1.39.0 (f90c0f540)
+  name: nextcloud-aio-apache
+  namespace: nextcloud
+spec:
+  ipFamilyPolicy: PreferDualStack
+  ports:
+  - name: '11000'
+    port: 11000
+    targetPort: 11000
+  - name: 11000-udp
+    port: 11000
+    protocol: UDP
+    targetPort: 11000
+  selector:
+    io.kompose.service: nextcloud-aio-apache
+  type: ClusterIP

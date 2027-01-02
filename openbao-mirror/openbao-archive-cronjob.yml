@@ -1,0 +1,75 @@
+## Daily age-encrypted cold archive of every OpenBao mdapi/* secret (infra-az8.19.16).
+## Image + code: mdapi/openbao-archive. Replaces Windmill f/config_backup/openbao_secrets_archive,
+## which needed OpenBao's read-all role bound to the Windmill `windmill` SA: that made every
+## default-tagged Windmill script a reader of every secret. Now the read-all role
+## `openbao-archive` (policy archive-read) is bound to THIS SA only, and Windmill's role
+## `windmill-archive` reads only what its scripts use (policy windmill-read,
+## openbao-bootstrap). Same object path, retention and gauges as the Windmill job.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openbao-archive
+  namespace: openbao
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openbao-archive
+  namespace: openbao
+spec:
+  schedule: "0 3 * * *"
+  timeZone: Europe/Zurich
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          serviceAccountName: openbao-archive
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          imagePullSecrets:
+          - name: zot-pull
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: {type: RuntimeDefault}
+          containers:
+          - name: archive
+            image: zot.mdapi.ch/mdapi/openbao-archive:a25f4775@sha256:6d542b19f52751f60c61348e1ef4617b4f227626f0b0d527246dc24806cd4c2c
+            imagePullPolicy: IfNotPresent
+            env:
+            - {name: BAO_ADDR, value: "https://openbao.openbao.svc:8200"}
+            - {name: BAO_ROLE, value: openbao-archive}
+            - {name: BAO_JWT_FILE, value: /var/run/secrets/openbao/token}
+            - {name: CA_BUNDLE, value: /trust/ca-bundle.crt}
+            # Public key only; the private key is held offline.
+            - {name: AGE_RECIPIENT, value: age1anc79ngqct0639rnsw3g9mpmkljeh6xvq4a58yx70xdsztqa4ygqs4u3u3}
+            # Plain http on purpose: the payload is ciphertext before it leaves the pod.
+            - {name: S3_ENDPOINT, value: "http://rook-ceph-rgw-ceph-objectstore.rook-ceph.svc:80"}
+            - {name: S3_REGION, value: us-east-1}
+            - {name: PUSHGATEWAY_WRITE, value: "http://vmauth-pushgateway.monitoring.svc.cluster.local:8427"}
+            - {name: PUSHGATEWAY_USER, value: pg-writer}
+            envFrom:
+            - secretRef: {name: openbao-archive-env}
+            resources:
+              requests: {cpu: 50m, memory: 64Mi}
+              limits: {memory: 256Mi}
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities: {drop: [ALL]}
+            volumeMounts:
+            - {name: bao-token, mountPath: /var/run/secrets/openbao, readOnly: true}
+            - {name: trust, mountPath: /trust, readOnly: true}
+          volumes:
+          - name: bao-token
+            projected:
+              sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+          - {name: trust, configMap: {name: mdapi-trust-bundle}}

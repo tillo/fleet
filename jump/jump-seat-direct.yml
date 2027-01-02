@@ -1,0 +1,88 @@
+## The jump seat's own cluster identity, declared (ledger
+## alert:RbacClusterAdminGrowth, approved 2026-10-30).
+##
+## Created out-of-band on 2026-10-15 with a plain `kubectl apply` while the
+## kubeconfig was being rebuilt, so it existed in the cluster and nowhere in
+## git. A cluster-admin binding that no manifest owns is exactly the shape the
+## RBAC hygiene rule exists to catch: nobody can review it, and nothing notices
+## if it is widened.
+##
+## ⛔ NOT a candidate for deletion. `mdapi-prod-direct` in ~/.kube/config
+## authenticates AS this ServiceAccount (verified 2026-10-30:
+## `kubectl auth whoami` → system:serviceaccount:jump:jump-seat-direct), and it
+## is the habit CLAUDE.md requires — the path that keeps working when Rancher is
+## down. Deleting it locks the seat out of its own cluster.
+##
+## No token Secret, on purpose (infra-p6q07.5, 2026-11-19). The legacy
+## `jump/jump-seat-direct-token` Secret was DELETED: any cluster-wide secrets
+## reader (dozens of platform controllers) could lift it and act as
+## cluster-admin.
+##
+## Since 2026-12-30 (infra-az8.65) the seat holds NO long-lived token for this
+## account. ~/.kube/config user `mdapi-exec` runs kube-seat-token (an exec
+## plugin baked into the jump image), which trades the pod's own 1 h projected
+## jump-seat-mcp token (volume kube-token in bastion.yml) for a 1 h token of this
+## account, through Role jump-seat-direct-mint below. ⛔ Do not mint a long
+## --duration token for it again: that is the copyable credential this removed.
+## If the plugin path breaks, the Rancher-proxied `mdapi-prod` context still
+## works (it can create SAs and tokens in ns jump).
+##
+## Rotation = new uid. A TokenRequest token cannot be revoked alone; it dies
+## with the uid of the SA it was minted for. The 2098 token minted 2026-11 was
+## killed by deleting this SA and letting Fleet recreate it (the rotated-at
+## annotation below forces the Helm upgrade that does it). Bump the annotation
+## the same way to rotate again.
+##
+## kube-system/bpi-r4-seat (router) and the rancher-mgmt SA
+## kube-system/jump-seat-direct still hold 2098 TokenRequest tokens (mgmt:
+## infra-az8.67). ⛔ Do not recreate a kubernetes.io/service-account-token
+## Secret for any of them.
+
+## The ClusterRoleBinding is NOT in this bundle: jump/fleet.yaml sets
+## `namespace:`, which makes Fleet drop cluster-scoped objects silently while
+## still reporting the bundle Ready (caught by fleet-validate). It lives in
+## jump-rbac/, which sets only defaultNamespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jump-seat-direct
+  namespace: jump
+  labels:
+    app.mdapi.ch/component: seat
+  annotations:
+    app.mdapi.ch/rotated-at: "2026-12-30"  # infra-az8.65: killed the 2098 kubeconfig token
+---
+## infra-az8.65: the 2098 kubeconfig token was replaced (2026-12-30) by kube-seat-token
+## (mdapi/jump-bastion), a kubectl exec plugin that trades the pod's own 1 h
+## projected jump-seat-mcp token for a 1 h jump-seat-direct token on every
+## expiry. A copied kubeconfig then holds no credential, and a copied token dies
+## within the hour. This Role is the whole of what jump-seat-mcp may do with the
+## API: create a token for this one account (tests/test_jump_seat_mcp_token.py).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jump-seat-direct-mint
+  namespace: jump
+  labels:
+    app.mdapi.ch/component: seat
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    verbs: ["create"]
+    resourceNames: ["jump-seat-direct"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jump-seat-direct-mint
+  namespace: jump
+  labels:
+    app.mdapi.ch/component: seat
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jump-seat-direct-mint
+subjects:
+  - kind: ServiceAccount
+    name: jump-seat-mcp
+    namespace: jump

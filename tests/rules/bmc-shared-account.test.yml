@@ -1,0 +1,45 @@
+# BmcSharedAccountLoginFailing (infra-m42.19): harvester-seeder logs in to every iLO with the
+# shared default/ilo-ooba-account. A BMC that keeps refusing it WHILE it still answers the
+# bmcread probe has a drifted per-BMC password (quarto, 2026-11-21: 117 IEL login failures,
+# nothing paged). A Gen8 flap (seeder fails once, the next reconcile connects) stays silent,
+# and an iLO that is down altogether belongs to BmcUnreachable, not to this alert.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1m
+tests:
+- name: drifted-password-pages-after-30m
+  interval: 1m
+  input_series:
+  - {series: 'kube_tinkerbell_machine_status_condition{namespace="harvester-system",machine="quarto",bmc_address="192.168.1.189",type="Contactable"}', values: '0x60'}
+  - {series: 'bmc_reachable{host="quarto"}', values: '1x60'}
+  alert_rule_test:
+  - {eval_time: 20m, groupname: app-batch-jobs.bmc-post, alertname: BmcSharedAccountLoginFailing, exp_alerts: []}
+  - eval_time: 45m
+    groupname: app-batch-jobs.bmc-post
+    alertname: BmcSharedAccountLoginFailing
+    exp_alerts:
+    - exp_labels: {host: quarto, machine: quarto, bmc_address: 192.168.1.189, namespace: harvester-system, type: Contactable, service: chassis, severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "harvester-seeder cannot log in to the iLO of quarto with the shared OOB account"
+        description: "The seeder's Machine quarto has been Contactable=False for 30 min while\nf/probe/bmc_post_health still reads the same iLO (192.168.1.189) with bmcread, so the\nBMC is up and refusing the shared account: a drifted per-BMC password. Check the\nseeder log (\"BMC connection failed\" for quarto), then set the password from\nAkeyless /mdapi/default/ilo-ooba-account/password on that iLO (quarto: in-band through\n/dev/hpilo). Memory ilo5_quarto_shared_oob_account_drift_inband_fix_2026_11_21.\n"
+- name: gen8-flap-is-silent
+  interval: 1m
+  input_series:
+  - {series: 'kube_tinkerbell_machine_status_condition{namespace="harvester-system",machine="qui",bmc_address="192.168.1.170",type="Contactable"}', values: '1x10 0x5 1x10 0x5 1x10 0x5 1x20'}
+  - {series: 'bmc_reachable{host="qui"}', values: '1x70'}
+  alert_rule_test:
+  - {eval_time: 65m, groupname: app-batch-jobs.bmc-post, alertname: BmcSharedAccountLoginFailing, exp_alerts: []}
+- name: bmc-down-is-bmcunreachable-not-this
+  interval: 1m
+  input_series:
+  - {series: 'kube_tinkerbell_machine_status_condition{namespace="harvester-system",machine="qua",bmc_address="192.168.1.182",type="Contactable"}', values: '0x60'}
+  - {series: 'bmc_reachable{host="qua"}', values: '0x60'}
+  alert_rule_test:
+  - {eval_time: 45m, groupname: app-batch-jobs.bmc-post, alertname: BmcSharedAccountLoginFailing, exp_alerts: []}
+- name: healthy-is-silent
+  interval: 1m
+  input_series:
+  - {series: 'kube_tinkerbell_machine_status_condition{namespace="harvester-system",machine="quo",bmc_address="192.168.1.181",type="Contactable"}', values: '1x60'}
+  - {series: 'bmc_reachable{host="quo"}', values: '1x60'}
+  alert_rule_test:
+  - {eval_time: 45m, groupname: app-batch-jobs.bmc-post, alertname: BmcSharedAccountLoginFailing, exp_alerts: []}

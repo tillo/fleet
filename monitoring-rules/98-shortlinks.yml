@@ -1,0 +1,169 @@
+## Short links — go.mdapi.ch (Shlink 5) and links.mdapi.ch (its web client).
+## Fleet bundle `shortlinks`; this file ships in the same commit as that bundle.
+##
+## Two halves, because they answer different questions:
+##   * the workload rules read kube-state-metrics — they see replicas, not
+##     reachability, so they catch the pod, never the path to it;
+##   * the blackbox probes see DNS, ingress, TLS and the app answering, and are
+##     blind to WHICH deployment died.
+##
+## The probes carry no `component`/`team` label on purpose: the three
+## SyntheticProbe* rules are critical and statuspage-coupled, and a family link
+## shortener does not wake anyone at 3am. The alerts below re-provide the two that
+## matter at warning tier — including TLS expiry, which otherwise would be measured
+## and never alerted on.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-shortlinks
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-shortlinks.workload
+    rules:
+    - alert: ShortlinksDeploymentUnavailable
+      expr: |
+        max by (namespace, deployment) (
+          ( kube_deployment_spec_replicas{
+              namespace="shortlinks", deployment=~".+"
+            }
+            - kube_deployment_status_replicas_available{
+              namespace="shortlinks", deployment=~".+"
+            }
+          ) > 0
+        )
+      for: 15m
+      labels:
+        service: '{{ or $labels.deployment "shortlinks" }}'
+        namespace: shortlinks
+        severity: warning
+        component: Websites
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "shortlinks/{{ $labels.deployment }} unavailable"
+        description: |
+          A Deployment in the shortlinks namespace has fewer available replicas than
+          desired. If it is shlink itself, every existing short link stops redirecting
+          and the web client cannot reach its API.
+          Check: kubectl -n shortlinks describe deploy {{ $labels.deployment }}
+
+    ## ⚠️ Do NOT tidy this arm away because it matches no Deployment today. The
+    ## coverage probe treats a namespace-only claim as covering BOTH kinds, so a
+    ## Deployment-only file would silently claim coverage of the CNPG StatefulSets
+    ## it can never fire on.
+    - alert: ShortlinksStatefulSetUnavailable
+      expr: |
+        max by (namespace, statefulset) (
+          ( kube_statefulset_replicas{
+              namespace="shortlinks", statefulset=~".+"
+            }
+            - kube_statefulset_status_replicas_available{
+              namespace="shortlinks", statefulset=~".+"
+            }
+          ) > 0
+        )
+      for: 15m
+      labels:
+        service: '{{ or $labels.statefulset "shortlinks" }}'
+        namespace: shortlinks
+        severity: warning
+        component: Websites
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "shortlinks/{{ $labels.statefulset }} unavailable"
+        description: |
+          A CNPG instance StatefulSet has fewer available replicas than desired.
+          Losing one of two instances keeps the shortener up; losing the primary
+          means a switchover is in progress or failed.
+          Check: kubectl -n shortlinks get cluster shortlinks-pg
+
+  - name: app-shortlinks.probes
+    rules:
+    ## Both hosts in one alert: `purpose=shortlinks` is the target label shared by
+    ## the two Probes at the bottom of this file. avg_over_time tolerates a single
+    ## failed scrape.
+    - alert: ShortlinksEndpointUnreachable
+      expr: |
+        avg_over_time(probe_success{purpose="shortlinks"}[5m]) < 0.8
+      for: 10m
+      labels:
+        service: shortlinks
+        namespace: shortlinks
+        severity: warning
+        component: Websites
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "{{ $labels.instance }} is not answering"
+        description: |
+          A blackbox probe to go.mdapi.ch or links.mdapi.ch has been failing for 10
+          minutes. The workload rules may still show every replica Available: this is
+          the half they cannot see — DNS, ingress routing, TLS, NetworkPolicy.
+          Check: curl -sS -o /dev/null -w '%{http_code}\n' {{ $labels.instance }}
+
+    ## SyntheticProbeTLSExpiringSoon keys on `component!=""`, which these targets
+    ## deliberately do not carry, so without this the cert is measured and nobody
+    ## hears about it.
+    - alert: ShortlinksTLSCertExpiringSoon
+      expr: |
+        probe_ssl_earliest_cert_expiry{purpose="shortlinks"} - time() < 14 * 24 * 3600
+      for: 30m
+      labels:
+        service: shortlinks
+        namespace: shortlinks
+        severity: warning
+        component: Websites
+        team: mdapi
+        statuspage: exclude
+      annotations:
+        summary: "TLS cert for {{ $labels.instance }} expires in {{ $value | humanizeDuration }}"
+        description: |
+          cert-manager renews before 30 days remaining; if this fires, issuance has
+          stalled. Check: kubectl -n shortlinks get certificate
+---
+## Liveness for the shortener: /rest/health is the API's own unauthenticated health
+## endpoint (designed for orchestrators) and it checks the database too. http_2xx
+## follows redirects, so a 503 from a broken DB is a failure rather than a pass.
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: shortlinks-go
+  namespace: monitoring
+  labels:
+    release: rancher-monitoring
+spec:
+  jobName: shortlinks-go
+  prober:
+    url: blackbox.monitoring.svc.cluster.local:9115
+  module: http_2xx
+  targets:
+    staticConfig:
+      static:
+        - https://go.mdapi.ch/rest/health
+      labels:
+        probe: shortlinks_go
+        purpose: shortlinks
+---
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: shortlinks-web
+  namespace: monitoring
+  labels:
+    release: rancher-monitoring
+spec:
+  jobName: shortlinks-web
+  prober:
+    url: blackbox.monitoring.svc.cluster.local:9115
+  module: http_any_redirect  # SSO-gated: a 302 to auth.mdapi.ch is healthy
+  targets:
+    staticConfig:
+      static:
+        - https://links.mdapi.ch
+      labels:
+        probe: shortlinks_web
+        purpose: shortlinks

@@ -1,0 +1,70 @@
+# BindAllSecondariesUnreachable (infra-es2sq).
+# f/probe/bind_zone_transfer_check runs every 6 h and Pushgateway holds each run's values
+# until the next one, so the series is a step function and `for: 1h` on the raw sum meant
+# ONE unlucky run. 2026-11-16 the 01:23Z run landed inside our own edge outage
+# (01:18-01:34Z): both peers missed their first 3 zones, both circuits opened, the sum read
+# 0 for 6 h and the rule fired while both secondaries answered with matching serials.
+# Every zero in 45 days of history was that one run. The rule must need two consecutive
+# runs in which no secondary answered, and must still fire for a real dual outage.
+# Pushgateway is scraped every minute, so the inputs are 5 m samples: a 30 m step would go
+# stale between samples and test nothing.
+rule_files:
+- monitoring-rules/07-dns.yml
+evaluation_interval: 5m
+tests:
+- name: one-bad-run-during-a-wan-blip-stays-silent
+  interval: 5m
+  input_series:
+  # one zone per peer queried every run; the bad run's 0s are those first-zone misses
+  - series: bind_zone_transfer_answer_ok{zone="mdapi.ch",server="69.65.50.192",role="secondary"}
+    values: '1x71 0x71 1x72'
+  - series: bind_zone_transfer_answer_ok{zone="mdapi.ch",server="204.42.254.5",role="secondary"}
+    values: '1x71 0x71 1x72'
+  # a later zone: skipped behind the open circuit, so ABSENT during the bad run
+  - series: bind_zone_transfer_answer_ok{zone="tillo.ch",server="204.42.254.5",role="secondary"}
+    values: '1x71 _x71 1x72'
+  - series: bind_zone_transfer_secondaries{zone="mdapi.ch"}
+    values: '2x215'
+  alert_rule_test:
+  - eval_time: 8h
+    groupname: app-dns.bind-replication
+    alertname: BindAllSecondariesUnreachable
+    exp_alerts: []
+  - eval_time: 11h30m
+    groupname: app-dns.bind-replication
+    alertname: BindAllSecondariesUnreachable
+    exp_alerts: []
+- name: two-consecutive-runs-with-no-secondary-answering-fires
+  interval: 5m
+  input_series:
+  - series: bind_zone_transfer_answer_ok{zone="mdapi.ch",server="69.65.50.192",role="secondary"}
+    values: '1x71 0x216'
+  - series: bind_zone_transfer_answer_ok{zone="mdapi.ch",server="204.42.254.5",role="secondary"}
+    values: '1x71 0x216'
+  - series: bind_zone_transfer_secondaries{zone="mdapi.ch"}
+    values: '2x287'
+  alert_rule_test:
+  - eval_time: 12h
+    groupname: app-dns.bind-replication
+    alertname: BindAllSecondariesUnreachable
+    exp_alerts: []
+  - eval_time: 14h
+    groupname: app-dns.bind-replication
+    alertname: BindAllSecondariesUnreachable
+    exp_alerts:
+    - exp_labels:
+        service: nameserver
+        namespace: nameserver
+        severity: warning
+        component: DNS
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Every external DNS secondary is unreachable — no delegation redundancy left"
+        description: |
+          Neither delegated secondary answered any zone in two consecutive probe
+          runs (6 h apart). Public resolution now depends
+          entirely on ns.mdapi.ch, so a primary restart becomes a public outage
+          rather than something resolvers ride out.
+          Check WAN egress first (both peers failing at once is more likely our side
+          than two independent third parties), then each peer.

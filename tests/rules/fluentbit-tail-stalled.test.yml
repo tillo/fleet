@@ -1,0 +1,90 @@
+# FluentbitTailStalled (infra-k91eo). On 2026-12-23 quo's root fluent-bit logged
+# 'tail.0 paused (mem buf overlimit)' and stopped reading at ~05:50Z, after root-fluentd went down
+# with qua's reset: tail.0 AND forward.0 both went flat until the pod was deleted at 06:57Z.
+# FluentbitShipperFrozen needs tail to keep reading, so it saw a "quiet node" and stayed silent.
+# The 30-day replay found the same shape for 77 h on qua and 67 h on quarto from 2026-12-04 21:10Z.
+#
+# A node is never quiet: outside those windows the smallest 15-minute tail increase on any node
+# in 30 days was in the thousands, so a whole 15 minutes with zero lines read is a stalled tail.
+# Short stalls that heal by themselves (a fluentd restart pauses every node for a few minutes)
+# must not page.
+rule_files:
+- monitoring-rules/15b-logging-pipeline-freshness.yml
+evaluation_interval: 1m
+tests:
+- name: tail-and-forward-flat-pages-after-45m
+  interval: 1m
+  input_series:
+  # quo: reading for 20 min, then tail pauses for good (output follows it to zero)
+  - series: fluentbit_input_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-gs5xg",node="quo",name="tail.0"}
+    values: '0+5000x20 100000x70'
+  - series: fluentbit_output_proc_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-gs5xg",node="quo",name="forward.0"}
+    values: '0+5000x20 100000x70'
+  # qua: a 20-minute pause that resumes by itself: must stay quiet
+  - series: fluentbit_input_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-mbt9d",node="qua",name="tail.0"}
+    values: '0+5000x20 100000x20 105000+5000x50'
+  # quarto: reads but does not ship: FluentbitShipperFrozen's case, not this one
+  - series: fluentbit_input_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-fntj7",node="quarto",name="tail.0"}
+    values: '0+5000x90'
+  - series: fluentbit_output_proc_records_total{namespace="cattle-logging-system",pod="rancher-logging-root-fluentbit-fntj7",node="quarto",name="forward.0"}
+    values: '0x90'
+  alert_rule_test:
+  # flat since minute 20: zero over 15m from minute 35, held 30m -> fires at minute 65
+  - eval_time: 60m
+    groupname: app-logging-freshness.fluentbit
+    alertname: FluentbitTailStalled
+    exp_alerts: []
+  - eval_time: 70m
+    groupname: app-logging-freshness.fluentbit
+    alertname: FluentbitTailStalled
+    exp_alerts:
+    - exp_labels:
+        namespace: cattle-logging-system
+        pod: rancher-logging-root-fluentbit-gs5xg
+        node: quo
+        service: rancher-logging-root-fluentbit
+        severity: warning
+        component: Logging
+        team: mdapi
+      exp_annotations:
+        summary: "fluent-bit on quo has read no log line for 45 minutes: its pod logs are not reaching OpenObserve"
+        description: |
+          fluent-bit's tail input on quo has not read a single line from /var/log/containers for
+          45 minutes, and a node is never that quiet. Usually the input paused on its memory buffer
+          ('tail.0 paused (mem buf overlimit)') while root-fluentd was unreachable and never resumed.
+          The process stays up and its forward output just has nothing to send, so neither
+          FluentbitShipperFrozen nor any restart alert fires, and every pod log from this node, plus
+          every log-derived alert (WAF, envoy_access, pod I/O, postfix), is lost until it recovers.
+          Seen on quo 2026-12-23 (1 h) and on qua and quarto from 2026-12-04 (3 days) (infra-k91eo).
+
+          Check its last lines for 'paused (mem buf overlimit)' without a later 'resume', then
+          restart that one pod (the DaemonSet recreates it):
+            kubectl -n cattle-logging-system logs rancher-logging-root-fluentbit-gs5xg --tail=20
+            kubectl -n cattle-logging-system delete pod rancher-logging-root-fluentbit-gs5xg
+          Lines written while it was stalled and since rotated away are lost.
+  - eval_time: 90m
+    groupname: app-logging-freshness.fluentbit
+    alertname: FluentbitShipperFrozen
+    exp_alerts:
+    - exp_labels:
+        namespace: cattle-logging-system
+        pod: rancher-logging-root-fluentbit-fntj7
+        node: quarto
+        service: rancher-logging-root-fluentbit
+        severity: warning
+        component: Logging
+        team: mdapi
+      exp_annotations:
+        summary: "fluent-bit on quarto reads logs but ships none: its pod logs are not reaching OpenObserve"
+        description: |
+          fluent-bit's tail input on quarto keeps reading new lines, but its forward output to
+          fluentd has shipped nothing for 15 minutes. The process is alive, so no restart or crash
+          alert fires, and every pod log from this node, plus every log-derived alert (WAF,
+          pod I/O, postfix, Redis BGSAVE), is lost until it recovers. On 2026-11-29 this went 23.6 h
+          unseen (infra-3lb8l).
+
+          Check its last lines for 'could not write forward entries', then restart that one pod
+          (the DaemonSet recreates it):
+            kubectl -n cattle-logging-system logs rancher-logging-root-fluentbit-fntj7 --tail=20
+            kubectl -n cattle-logging-system delete pod rancher-logging-root-fluentbit-fntj7
+          Lines read while it was frozen are lost: the tail position DB is an emptyDir.

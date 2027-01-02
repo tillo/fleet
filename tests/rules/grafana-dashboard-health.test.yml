@@ -1,0 +1,88 @@
+# Grafana dashboard health (infra-m08j4.4). A dashboard whose panels stay dark for a day
+# alerts once per dashboard; a retired dashboard and Harvester's event-driven migration
+# board do not count as "broken"; a retired dashboard that comes back alerts on its own.
+rule_files:
+- monitoring-rules/batch-jobs/94-grafana-dashboard-health.yml
+evaluation_interval: 1h
+tests:
+- name: dark-for-a-day-alerts-exclusions-hold-retired-alerts-separately
+  interval: 1h
+  input_series:
+  - series: grafana_dashboard_panels_broken{uid="backup-landscape",title="Backups",folder="Storage",job="grafana_dashboard_health"}
+    values: '3x30'
+  - series: grafana_dashboard_panels_broken{uid="mdapi-ups",title="UPS",folder="Home",job="grafana_dashboard_health"}
+    values: '0x30'
+  - series: grafana_dashboard_panels_broken{uid="harvester-vm-migration-details-1",title="Mig",folder="General",job="grafana_dashboard_health"}
+    values: '4x30'
+  - series: grafana_dashboard_panels_broken{uid="9fa0d141-d019-4ad7-8bc5-42196ee308bd",title="Prometheus / Overview",folder="Kubernetes",job="grafana_dashboard_health"}
+    values: '9x30'
+  - series: grafana_dashboard_retired_present{uid="9fa0d141-d019-4ad7-8bc5-42196ee308bd",title="Prometheus / Overview",job="grafana_dashboard_health"}
+    values: '1x30'
+  - series: grafana_dashboard_health_probe_success{job="grafana_dashboard_health"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 23h
+    groupname: app-batch-jobs.grafana-dashboard-health
+    alertname: GrafanaDashboardPanelsBroken
+    exp_alerts: []
+  - eval_time: 25h
+    groupname: app-batch-jobs.grafana-dashboard-health
+    alertname: GrafanaDashboardPanelsBroken
+    exp_alerts:
+    - exp_labels:
+        uid: backup-landscape
+        title: Backups
+        folder: Storage
+        service: grafana
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Grafana \"Backups\": 3 panel(s) show no data"
+        description: "Every query of these panels has returned nothing (or an error) for a day, and the panel\ndoes not declare an empty state. The job log of f/probe/grafana_dashboard_health lists\nthe panel titles (\"broken uid=backup-landscape ...\"). Repair the query in\n~/fleet/monitoring-grafana/dashboards/Storage/ (then regen-cm.sh), or set\nfieldConfig.defaults.noValue when empty is the healthy state.\n"
+  - eval_time: 2h
+    groupname: app-batch-jobs.grafana-dashboard-health
+    alertname: GrafanaRetiredDashboardBack
+    exp_alerts:
+    - exp_labels:
+        uid: 9fa0d141-d019-4ad7-8bc5-42196ee308bd
+        title: Prometheus / Overview
+        service: grafana
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Retired Grafana dashboard \"Prometheus / Overview\" is served again"
+        description: "A dashboard retired on purpose (RETIRED in f/probe/grafana_dashboard_health) came back,\nusually because a chart upgrade re-shipped its ConfigMap in cattle-dashboards. Find the\nowner: kubectl -n cattle-dashboards get cm -l grafana_dashboard=1, and turn it off in\nthat chart's values rather than deleting the ConfigMap by hand.\n"
+  - eval_time: 25h
+    groupname: app-batch-jobs.grafana-dashboard-health
+    alertname: GrafanaDashboardHealthProbeFailing
+    exp_alerts: []
+- name: probe-failing-two-runs-alerts
+  interval: 1h
+  input_series:
+  - series: grafana_dashboard_health_probe_success{job="grafana_dashboard_health"}
+    values: '0x20'
+  alert_rule_test:
+  - eval_time: 12h
+    groupname: app-batch-jobs.grafana-dashboard-health
+    alertname: GrafanaDashboardHealthProbeFailing
+    exp_alerts: []
+  - eval_time: 14h
+    groupname: app-batch-jobs.grafana-dashboard-health
+    alertname: GrafanaDashboardHealthProbeFailing
+    exp_alerts:
+    - exp_labels:
+        service: grafana
+        namespace: monitoring
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Grafana dashboard-health probe failing: dashboard breakage is unwatched"
+        description: "Two consecutive runs of f/probe/grafana_dashboard_health failed. Its job log prints the\nerror. Usual causes: the Viewer token f/probe/GRAFANA_DASHBOARD_HEALTH_TOKEN was revoked\n(Grafana service account windmill-dashboard-health), or Grafana/VictoriaMetrics is down.\n"

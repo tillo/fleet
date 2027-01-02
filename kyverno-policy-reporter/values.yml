@@ -1,0 +1,112 @@
+## Policy Reporter 3.11 — only what differs from the chart default, each with its reason.
+
+## All images via the zot pull-through cache (prefix kyverno/** on ghcr.io, which also
+## covers the nested plugin repositories); the pull Secret comes from kyverno-mdapi.
+image:
+  registry: zot.mdapi.ch
+imagePullSecrets:
+  - name: zot-pull
+priorityClassName: mdapi-default
+
+## Metrics for the Grafana violation panels (Security/admission-control). `detailed`
+## mode labels every series with the resource NAME — one series per resource per rule.
+## Custom labels keep it to policy x namespace, and pass/skip are dropped: the panels
+## count what is failing, never what is fine.
+metrics:
+  enabled: true
+  mode: custom
+  customLabels: [namespace, policy, rule, status, severity, source]
+  filter:
+    status:
+      exclude: [pass, skip]
+
+monitoring:
+  enabled: true
+  ## The estate provisions Grafana dashboards from files (monitoring-grafana/dashboards),
+  ## never from chart ConfigMaps, and this namespace is not watched for them.
+  grafana:
+    dashboards:
+      enabled: false
+
+## Reloader skips what the chart already checksums (infra-aoto): one change, one roll.
+podAnnotations:
+  secrets.exclude.reloader.stakater.com/reload: "policy-reporter-config"
+ui:
+  enabled: true
+  podAnnotations:
+    secrets.exclude.reloader.stakater.com/reload: "policy-reporter-ui-config,policy-reporter-ui-default-cluster"
+  image:
+    registry: zot.mdapi.ch
+  imagePullSecrets:
+    - name: zot-pull
+  priorityClassName: mdapi-default
+  ## Admins only (user decision 2026-12-03): the same oauth2-proxy-admin gate and WAF
+  ## audit as vmalert.mdapi.ch (monitoring-vm/vmalert-ing.yml).
+  ingress:
+    enabled: true
+    className: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      nginx.ingress.kubernetes.io/auth-response-headers: Authorization
+      nginx.ingress.kubernetes.io/auth-signin: https://auth.mdapi.ch/admin/oauth2/start?rd=https://$host$escaped_request_uri
+      nginx.ingress.kubernetes.io/auth-url: http://oauth2-proxy-admin.oauth2-proxy.svc.cluster.local/admin/oauth2/auth
+      nginx.ingress.kubernetes.io/modsecurity-transaction-id: "$request_id"
+    hosts:
+      - host: policy-reporter.mdapi.ch
+        paths:
+          - path: /
+            pathType: Prefix
+    tls:
+      - secretName: policy-reporter-cert
+        hosts:
+          - policy-reporter.mdapi.ch
+  ## Served by the Envoy edge (infra-qwet.18): the listener, SSO gate and Lua live in
+  ## edge/edge.yml. Authorization is stripped like nginx's auth-response-headers did; no
+  ## request timeout, as on nginx. The Ingress above stays as the rollback target.
+  httproute:
+    enabled: true
+    parentRefs:
+      - group: gateway.networking.k8s.io
+        kind: ListenerSet
+        name: policy-reporter
+    hostnames:
+      - policy-reporter.mdapi.ch
+    rules:
+      - filters:
+          - type: RequestHeaderModifier
+            requestHeaderModifier:
+              remove:
+                - Authorization
+        timeouts:
+          request: 0s
+
+plugin:
+  ## Policy details (rules, descriptions, exceptions) for Kyverno policies ...
+  kyverno:
+    enabled: true
+    # Reloader skips what the chart already checksums (infra-aoto): one change, one roll.
+    podAnnotations:
+      secrets.exclude.reloader.stakater.com/reload: "policy-reporter-kyverno-plugin-config"
+    image:
+      registry: zot.mdapi.ch
+    imagePullSecrets:
+      - name: zot-pull
+    priorityClassName: mdapi-default
+  ## ... and for the native ValidatingAdmissionPolicies Kyverno also reports on.
+  ## Only its detail API (port 8080, what the core and UI call) is used. Its TLS server
+  ## (8443) RECEIVES VAP events to build its own reports; Kyverno already reports VAP
+  ## results (features.validatingAdmissionPolicyReports), and that server needs a
+  ## certificate for an internal .svc name, which no ClusterIssuer here can sign — the
+  ## pod sat in ContainerCreating on a missing Secret on 2026-12-03.
+  vap:
+    enabled: true
+    # Reloader skips what the chart already checksums (infra-aoto): one change, one roll.
+    podAnnotations:
+      secrets.exclude.reloader.stakater.com/reload: "policy-reporter-vap-plugin"
+    server:
+      enabled: false
+    image:
+      registry: zot.mdapi.ch
+    imagePullSecrets:
+      - name: zot-pull
+    priorityClassName: mdapi-default

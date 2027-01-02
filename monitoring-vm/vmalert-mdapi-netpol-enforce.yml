@@ -1,0 +1,69 @@
+# ENFORCING (bead infra-ckjqo). vmalert-mdapi (rule evaluator UI and API) has no login at the Service: the edge
+# (oauth2-proxy / eg-edge ext_authz) is its only gate, so without this fence any pod in
+# the cluster is its admin.
+#
+# Written from learn.vmalert-mdapi (2026-12-23 .. 12-30, journald suppression 0 on every node,
+# rows resolved to workloads by pod IP at the time of each row). Callers it saw:
+# vmagent :8080/:8435 (scrape), ntfy-relay :8080 (VMALERT_URL, 175 rows), Windmill workers
+# :8080 (daily rule-load checks) and the jump seat :8080 (triage reads).
+# Kubelet probes are not policed (host -> local workload without a HostEndpoint).
+# Log then Deny: anything else is refused and leaves a netpol_flows row.
+# Egress is not touched.
+#
+# Revert: git revert this change (Fleet re-creates the object; a kubectl delete buys ~90 s).
+# Pinned by tests/test_ckjqo_sso_app_enforce_policies.py; proven daily by dast/sso-fence-probe.yml.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.vmalert-mdapi
+  namespace: monitoring
+spec:
+  order: 500
+  selector: app.kubernetes.io/name == "vmalert" && app.kubernetes.io/instance == "mdapi"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "edge-pp-nginx", "rke2-traefik"}
+      destination:
+        ports: [8080]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "eg-edge"
+        selector: gateway.envoyproxy.io/owning-gateway-name == "edge"
+      destination:
+        ports: [8080]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "monitoring"
+        selector: app.kubernetes.io/name == "vmagent" && app.kubernetes.io/instance == "mdapi"
+      destination:
+        ports: [8080, 8435]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "ntfy"
+        selector: app == "ntfy-relay"
+      destination:
+        ports: [8080]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "windmill"
+        selector: app == "windmill-workers"
+      destination:
+        ports: [8080]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "jump"
+        selector: app == "jump-bastion"
+      destination:
+        ports: [8080]
+    - action: Log
+    - action: Deny

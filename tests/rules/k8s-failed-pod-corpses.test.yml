@@ -1,0 +1,45 @@
+# K8sFailedPodCorpses = Failed pods NOTHING will clean (infra-r9mzd.112, 2026-12-04).
+# Until then it read k8s_orphan_audit_failed_pods > 10, i.e. failure VOLUME: one
+# bad hour of openbao-mirror (4 pods x failedJobsHistoryLimit 3) held it from
+# 2026-11-30 to 12-03 (o2 row infra-a1sne) although each failure had its own
+# alert (OpenBaoMirrorStale, MailReconcilerStale, CronJobStale). Fresh Job
+# failures are retained on purpose and k8s_job_janitor prunes them 7 d after they
+# finish on a weekly run, so only a pod older than 15 d is a corpse; the audit
+# counts those in k8s_orphan_audit_stale_failed_pods. Volume is K8sFailedPodStorm.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 5m
+tests:
+- name: fresh-volume-is-not-a-corpse-a-stale-pod-is
+  interval: 5m
+  input_series:
+  # prod: the 2026-12-01 shape, 30 Failed pods for two days, none stale
+  - series: k8s_orphan_audit_failed_pods{job="k8s_orphan_audit",cluster="prod"}
+    values: '30x576'
+  - series: k8s_orphan_audit_stale_failed_pods{job="k8s_orphan_audit",cluster="prod"}
+    values: '0x576'
+  # mgmt: a single Failed pod that outlives the janitor's reach
+  - series: k8s_orphan_audit_failed_pods{job="k8s_orphan_audit",cluster="mgmt"}
+    values: '1x576'
+  - series: k8s_orphan_audit_stale_failed_pods{job="k8s_orphan_audit",cluster="mgmt"}
+    values: '0x288 1x288'
+  alert_rule_test:
+  - eval_time: 23h
+    groupname: app-batch-jobs.k8s-orphan-audit
+    alertname: K8sFailedPodCorpses
+    exp_alerts: []
+  - eval_time: 25h
+    groupname: app-batch-jobs.k8s-orphan-audit
+    alertname: K8sFailedPodCorpses
+    exp_alerts:
+    - exp_labels:
+        job: k8s_orphan_audit
+        cluster: mgmt
+        service: kubernetes
+        severity: info
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "mgmt: 1 Failed pod(s) older than 15 d that nothing cleans"
+        description: "These Failed pods finished at least 15 d ago, beyond k8s_job_janitor (weekly, prod only: Job-owned pods go with their Job, ownerless ones after 7 d). Names: the 'stale_failed_pods' lines of the latest f/probe/k8s_orphan_audit run. Usual causes: a namespace heal may not delete in (K8sJobJanitorForbidden), a pod the janitor skips on purpose (Fleet-managed, kube-system, harvester-system), or mgmt, which has no janitor. Delete by hand: kubectl delete pod -n <ns> <name>."

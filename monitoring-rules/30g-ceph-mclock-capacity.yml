@@ -1,0 +1,58 @@
+## A pinned Ceph mClock capacity drifted from its measured value (infra-tmore.10).
+##
+## osd_mclock_max_capacity_iops_ssd tells mClock how many IOPS an OSD has to share
+## between client I/O and recovery. Every OSD got it from its startup burst bench (10.6k
+## to 15.2k on the P420i OSDs), while on the client path those drives hold 2k to 4k 4K
+## write IOPS before an op waits over 1 s (ladder, 2026-12-31 / 2027-01-01). mClock
+## handed the phantom headroom to recovery and client I/O paid for it.
+##
+## Windmill f/heal/ceph_mclock_capacity holds the measured TABLE, pins it (mode apply,
+## manual) and checks it hourly (mode check, `heal` worker): it reads the mon config db
+## (`ceph config get`) and the running daemon (`ceph config show`) for every pinned OSD
+## and pushes ceph_mclock_capacity_drift{osd} (1 = either differs from TABLE).
+## Drift happens when someone sets or removes the value by hand, or an OSD is rebuilt
+## under the same id and its new startup bench overwrites the value.
+##
+## for: 2h = two hourly runs, so one transient read cannot page. Severity warning
+## (internal Storage component): nothing breaks, recovery just gets the wrong share again.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-ceph-mclock-capacity
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-ceph-mclock-capacity
+    rules:
+    - alert: CephMclockCapacityDrift
+      expr: ceph_mclock_capacity_drift == 1
+      for: 2h
+      labels:
+        service: 'ceph'
+        namespace: 'rook-ceph'
+        severity: warning
+        component: Storage
+        team: mdapi
+      annotations:
+        summary: 'Ceph {{ $labels.osd }} mClock capacity differs from its pinned value'
+        description: |
+          The mon config db or the running {{ $labels.osd }} no longer carries the osd_mclock_max_capacity_iops_ssd pinned in f/heal/ceph_mclock_capacity (TABLE, measured on the client path, infra-tmore.10). mClock then plans recovery against the wrong capacity again.
+          Check: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph config get {{ $labels.osd }} osd_mclock_max_capacity_iops_ssd  (and `ceph config show` for the running value).
+          Fix: if the OSD was rebuilt, re-measure it (~/mclock-bench/ladder.py) and update TABLE; otherwise run f/heal/ceph_mclock_capacity with mode=apply. The alert clears on the next hourly check.
+    - alert: CephMclockCapacityProbeFailing
+      expr: ceph_mclock_capacity_probe_success == 0
+      for: 2h
+      labels:
+        service: 'ceph'
+        namespace: 'rook-ceph'
+        severity: warning
+        component: Storage
+        team: mdapi
+      annotations:
+        summary: 'f/heal/ceph_mclock_capacity check failed for 2h: no mClock capacity guard'
+        description: |
+          The hourly check could not read the pinned OSDs' osd_mclock_max_capacity_iops_ssd from the rook-ceph-tools pod, so its drift gauges were cleared and CephMclockCapacityDrift is blind.
+          Usual causes: the toolbox pod is down (cluster alerts cover it), or the heal worker lost its rook-ceph pods/exec grant (heal-ceph-exec-pin allows `ceph config get|show osd.<N> osd_mclock_max_capacity_iops_ssd`).
+          Read the last job log in Windmill (script f/heal/ceph_mclock_capacity, mode check).

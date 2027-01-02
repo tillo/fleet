@@ -1,0 +1,125 @@
+## Vaultwarden, the household password vault at vault.mdapi.ch (infra-6i2).
+## Warning tier and statuspage: exclude: an internal household service, and every
+## client keeps an offline copy of the vault, so an outage blocks only syncing and new
+## entries. Hence its own probe alerts instead of the critical SyntheticProbe* set.
+apiVersion: monitoring.coreos.com/v1
+kind: Probe
+metadata:
+  name: vaultwarden
+  namespace: monitoring
+  labels:
+    release: rancher-monitoring
+spec:
+  jobName: vaultwarden
+  prober:
+    url: blackbox.monitoring.svc.cluster.local:9115
+  ## Public host with no gate in front: / answers 200 (the web vault). A 401/403 here
+  ## would be a regression, so http_2xx and not http_any_redirect.
+  module: http_2xx
+  targets:
+    staticConfig:
+      static:
+        - https://vault.mdapi.ch/alive
+      labels:
+        probe: vaultwarden
+        purpose: vaultwarden
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-vaultwarden
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-vaultwarden.workload
+    rules:
+    ## Namespace-wide, both arms; deployment=~".+" / statefulset=~".+" are no-ops in
+    ## PromQL and load-bearing for f/probe/alert_coverage_check. Subtract rather than
+    ## test == 0 so a deliberate scale-to-zero stays silent. 15m covers a Recreate roll.
+    - alert: VaultwardenWorkloadUnavailable
+      expr: |
+        ( kube_deployment_spec_replicas{namespace="vaultwarden", deployment=~".+"}
+          - kube_deployment_status_replicas_available{namespace="vaultwarden", deployment=~".+"}
+        ) > 0
+      for: 15m
+      labels:
+        service: '{{ $labels.deployment }}'
+        severity: warning
+        component: Websites
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "vaultwarden/{{ $labels.deployment }}: {{ $value }} replica(s) unavailable"
+        description: |
+          The password vault is not serving. Clients keep working from their offline
+          copy, but nothing syncs and new entries stay on the device.
+            kubectl -n vaultwarden describe deploy {{ $labels.deployment }}
+            kubectl -n vaultwarden logs deploy/{{ $labels.deployment }} --tail=50
+    - alert: VaultwardenStatefulSetUnavailable
+      expr: |
+        ( kube_statefulset_replicas{namespace="vaultwarden", statefulset=~".+"}
+          - kube_statefulset_status_replicas_ready{namespace="vaultwarden", statefulset=~".+"}
+        ) > 0
+      for: 15m
+      labels:
+        service: '{{ $labels.statefulset }}'
+        severity: warning
+        component: Websites
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "vaultwarden/{{ $labels.statefulset }}: {{ $value }} replica(s) not ready"
+        description: "A StatefulSet in the vaultwarden namespace has been short of ready replicas for 15 minutes."
+    - alert: VaultwardenPodCrashLooping
+      expr: |
+        max by (namespace, pod, container) (
+          ksm_container:restarts:delta15m{namespace="vaultwarden"} / 15
+        ) > 0.5
+      for: 10m
+      labels:
+        service: '{{ $labels.container }}'
+        severity: warning
+        component: Websites
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "{{ $labels.namespace }}/{{ $labels.pod }} restarts continuously"
+        description: "Container {{ $labels.container }} is in a crash loop."
+  - name: app-vaultwarden.synthetic
+    rules:
+    - alert: VaultwardenEndpointUnreachable
+      expr: |
+        avg_over_time(probe_success{purpose="vaultwarden"}[5m]) < 0.8
+        unless on() estate:widespread_outage:holdback
+      for: 10m
+      labels:
+        service: vaultwarden
+        severity: warning
+        component: Websites
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Vaultwarden: {{ $labels.instance }} unreachable from outside for 10m"
+        description: |
+          The outside view: DNS, the Envoy edge, TLS, the WAF and the NetworkPolicy are
+          all in this path. If VaultwardenWorkloadUnavailable is NOT firing too, the pod
+          is up and the fault is in front of it:
+            kubectl -n vaultwarden get listenerset,httproute,certificate
+            curl -sS -o /dev/null -w '%{http_code}\n' https://vault.mdapi.ch/alive   # 200
+    - alert: VaultwardenTLSExpiringSoon
+      expr: |
+        probe_ssl_earliest_cert_expiry{purpose="vaultwarden"} - time() < 14 * 24 * 3600
+      for: 30m
+      labels:
+        service: vaultwarden
+        severity: warning
+        component: Websites
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Vaultwarden: TLS cert for {{ $labels.instance }} expires in {{ $value | humanizeDuration }}"
+        description: |
+          cert-manager renews at 30d remaining; under 14d means renewal has stalled.
+            kubectl -n vaultwarden get certificate,certificaterequest,order,challenge

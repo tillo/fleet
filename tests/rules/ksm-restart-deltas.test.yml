@@ -1,0 +1,62 @@
+# infra-r9mzd.245: the restart deltas every restart alert reads. A scrape gap and a KSM
+# move must read as no restart; restarts during a gap still count; a brand-new container's
+# whole count is restarts inside the window.
+rule_files:
+- monitoring-rules/18e-ksm-restart-deltas.yml
+evaluation_interval: 1m
+tests:
+- name: scrape-gap-longer-than-window-reads-real-restarts-only
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="n",pod="p",container="c",instance="10.52.1.85:8080"}
+    values: 6x40 _x90 7x70
+  metricsql_expr_test:
+  - expr: ksm_container:restarts:delta1h
+    eval_time: 150m
+    exp_samples:
+    - labels: 'ksm_container:restarts:delta1h{namespace="n",pod="p",container="c"}'
+      value: 1
+  - expr: ksm_container:restarts:delta15m
+    eval_time: 135m
+    exp_samples:
+    - labels: 'ksm_container:restarts:delta15m{namespace="n",pod="p",container="c"}'
+      value: 1
+- name: ksm-move-reads-zero
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="n",pod="p",container="c",instance="10.52.1.156:8080"}
+    values: 5x40 _x40
+  - series: kube_pod_container_status_restarts_total{namespace="n",pod="p",container="c",instance="10.52.1.85:8080"}
+    values: _x42 5x38
+  metricsql_expr_test:
+  - expr: ksm_container:restarts:delta1h
+    eval_time: 60m
+    exp_samples:
+    - labels: 'ksm_container:restarts:delta1h{namespace="n",pod="p",container="c"}'
+      value: 0
+  - expr: ksm_container:restarts:delta30m
+    eval_time: 75m
+    exp_samples:
+    - labels: 'ksm_container:restarts:delta30m{namespace="n",pod="p",container="c"}'
+      value: 0
+- name: new-container-counts-its-whole-history
+  interval: 1m
+  input_series:
+  - series: kube_pod_container_status_restarts_total{namespace="n",pod="p-new",container="c"}
+    values: _x30 2x50
+  metricsql_expr_test:
+  - expr: ksm_container:restarts:delta15m
+    eval_time: 40m
+    exp_samples:
+    - labels: 'ksm_container:restarts:delta15m{namespace="n",pod="p-new",container="c"}'
+      value: 2
+  - expr: ksm_container:restarts:delta1h
+    eval_time: 70m
+    exp_samples:
+    - labels: 'ksm_container:restarts:delta1h{namespace="n",pod="p-new",container="c"}'
+      value: 2
+  - expr: ksm_container:restarts:delta15m
+    eval_time: 70m
+    exp_samples:
+    - labels: 'ksm_container:restarts:delta15m{namespace="n",pod="p-new",container="c"}'
+      value: 0

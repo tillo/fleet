@@ -1,0 +1,58 @@
+# ENFORCING ingress fence for the beads tracker's Dolt SQL server.
+# Replaces learn.dolt (infra-92dar; user baseline 2026-12-03: every database is fenced).
+# Learn window 2026-12-03 -> 12-16 (from 12-07 for the fences fleet !3493 moved), attributed
+# only in node-hours with no replayed rows (~/database-netpol-analysis-20261216.md).
+# Callers seen, each backed by config:
+#   jump-bastion (bd) -> 3306; beads-app -> 3306 every hour; LAN seats through dolt-lb 192.168.1.63, which
+#   arrived SNATed from node tunnel IPs until dolt-lb moved to externalTrafficPolicy Local (same change)
+# One-hour bursts from unrelated pods (showcase, harvester-webhook, descheduler, CI runners...)
+# were pod-IP reuse or replayed rows, not callers. Order 500; ends in Log + Deny so a block is
+# answerable in netpol_flows. Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.dolt
+  namespace: backlog
+spec:
+  order: 500
+  selector: app == "dolt"
+  types:
+    - Ingress
+  ingress:
+    # The jump seat (bd).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "jump"
+        selector: app == "jump-bastion"
+      destination:
+        ports: [3306]
+    # The beads web app and API.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app == "beads-app"
+      destination:
+        ports: [3306]
+    # The daily logical dump (backlog/dolt-export, infra-ydify.7), read-only user beads-export.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app.kubernetes.io/name == "beads-dolt-export"
+      destination:
+        ports: [3306]
+    # LAN seats through dolt-lb (externalTrafficPolicy Local keeps their source address).
+    - action: Allow
+      protocol: TCP
+      source:
+        nets: [192.168.1.0/24]
+      destination:
+        ports: [3306]
+    # Edge DAST probes every database port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

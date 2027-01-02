@@ -1,0 +1,216 @@
+## CNPG replication: a standby that is up but does not stream (infra-3rm.32).
+##
+## 2026-11-08T09:00Z bussola-pg-1 stopped replaying WAL (looping on "record with
+## incorrect prev-link") and stayed that way for 4 days. Nothing alerted, because
+## everything else looked healthy:
+##   * the Cluster phase stayed "Cluster in healthy state" (it comes from pod
+##     readiness, not from replication);
+##   * the pod was Ready, so no pod or DatabaseUnready rule fired;
+##   * writes on the primary could hang in SyncRep, since the cluster runs
+##     synchronous replication (ANY 1) and its only standby was not confirming;
+##   * backup.target defaults to prefer-standby, so the daily Backups 11-09..11-12
+##     all ran ON the frozen standby, reported phase=completed with the same LSN
+##     range 1/AA000028-1/AB000000, and CnpgBackupStale (it reads backup TIME)
+##     stayed green.
+##
+## Two views of the same fault:
+##   CnpgReplicaNotStreaming     the primary's view, per cluster: it streams to
+##                               fewer standbys than the cluster has. critical
+##                               where synchronous replication is configured
+##                               (writes can hang), warning where it is not.
+##   CnpgStandbyNotReceivingWal  the standby's view, per pod: in recovery with no
+##                               WAL receiver. Names the pod to re-clone, and is
+##                               the signal for frozen prefer-standby backups --
+##                               there is no metric for a Backup's LSN, and while
+##                               this holds every backup taken on that pod stops
+##                               at the same position.
+##
+## ⛔ Not usable for this: cnpg_pg_replication_lag read 0 on bussola-pg-1 for the
+## whole 4 days (CNPG reports 0 when receive LSN == replay LSN, and a standby with
+## no receiver receives nothing), and cnpg_pg_stat_replication_* is published by
+## the primary only for standbys that are connected, so a disconnected one has no
+## series at all.
+##
+## Labels: cnpg_collector_up is the only CNPG series that carries `cluster`; it is
+## joined onto the others by (namespace, pod). `job` is <namespace>/<podmonitor>.
+##
+## Expected standbys = collectors that are up, minus one. A replica whose
+## collector is not scraped at all (pod gone, Pending, crashlooping) therefore
+## lowers the expectation instead of firing here. Single-instance clusters expect
+## 0 and never fire. ⛔ That case is NOT covered by any generic readiness rule:
+## litellm-pg-1, dependency-track-pg and ha-recorder-pg-2 crash-looped for 16-32 h
+## on 11-29/30 with nothing firing (ledger restart:litellm/litellm-pg). It is
+## CnpgInstanceNotReady below, keyed on the pods the Cluster CREATED
+## (kube_pod_info created_by_kind=Cluster), so it needs no CNPG metric at all.
+##
+## for: 15m, measured on VictoriaMetrics over 2026-10-13..11-12: outside bussola
+## the longest run of CnpgReplicaNotStreaming being true was 7 min (backstage and
+## guac, 11-08 08:26, a node drain) and of CnpgStandbyNotReceivingWal under 5 min,
+## so a switchover or a pod roll does not fire; bussola was true for 5607 min.
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-cnpg-replication
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: cnpg-replication.streaming
+      rules:
+        - record: cnpg:streaming_replicas:max
+          expr: |
+            max by (namespace, cluster) (
+              cnpg_pg_replication_streaming_replicas
+              * on (namespace, pod) group_left (cluster)
+              group by (namespace, pod, cluster) (cnpg_collector_up)
+            )
+        - record: cnpg:standbys_expected:count
+          expr: count by (namespace, cluster) (cnpg_collector_up == 1) - 1
+        - record: cnpg:sync_replicas_expected:max
+          expr: |
+            max by (namespace, cluster) (
+              cnpg_collector_sync_replicas{value="expected"}
+              * on (namespace, pod) group_left (cluster)
+              group by (namespace, pod, cluster) (cnpg_collector_up)
+            )
+        - alert: CnpgReplicaNotStreaming
+          expr: |
+            (cnpg:streaming_replicas:max < on (namespace, cluster) cnpg:standbys_expected:count)
+            and on (namespace, cluster) (cnpg:sync_replicas_expected:max > 0)
+          for: 15m
+          labels:
+            service: '{{ $labels.cluster }}'
+            severity: critical
+            component: Storage
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "CNPG {{ $labels.namespace }}/{{ $labels.cluster }}: the primary streams to {{ $value }} standby(s), fewer than the cluster has"
+            description: |
+              The primary of {{ $labels.namespace }}/{{ $labels.cluster }} streams WAL to fewer standbys
+              than the cluster has, while the Cluster phase can still read healthy. With synchronous
+              replication configured, writes on the primary can hang waiting for the missing standby;
+              backups with target prefer-standby run on the stuck standby and stop at a frozen LSN.
+              See which standby is missing on the primary:
+                kubectl -n {{ $labels.namespace }} exec <primary> -c postgres -- psql -c "select application_name, state, replay_lsn from pg_stat_replication"
+              CnpgStandbyNotReceivingWal names the stuck pod. Fix: re-clone it (delete its PVC with
+              --wait=false, then the pod; memory cnpg_replica_checkpoint_record_corrupt_reclone_2026_10_26).
+              Before that, take a backup with target: primary.
+        - alert: CnpgReplicaNotStreaming
+          expr: |
+            (cnpg:streaming_replicas:max < on (namespace, cluster) cnpg:standbys_expected:count)
+            unless on (namespace, cluster) (cnpg:sync_replicas_expected:max > 0)
+          for: 15m
+          labels:
+            service: '{{ $labels.cluster }}'
+            severity: warning
+            component: Storage
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "CNPG {{ $labels.namespace }}/{{ $labels.cluster }}: the primary streams to {{ $value }} standby(s), fewer than the cluster has"
+            description: |
+              The primary of {{ $labels.namespace }}/{{ $labels.cluster }} streams WAL to fewer standbys
+              than the cluster has, while the Cluster phase can still read healthy. With synchronous
+              replication configured, writes on the primary can hang waiting for the missing standby;
+              backups with target prefer-standby run on the stuck standby and stop at a frozen LSN.
+              See which standby is missing on the primary:
+                kubectl -n {{ $labels.namespace }} exec <primary> -c postgres -- psql -c "select application_name, state, replay_lsn from pg_stat_replication"
+              CnpgStandbyNotReceivingWal names the stuck pod. Fix: re-clone it (delete its PVC with
+              --wait=false, then the pod; memory cnpg_replica_checkpoint_record_corrupt_reclone_2026_10_26).
+              Before that, take a backup with target: primary.
+        - alert: CnpgStandbyNotReceivingWal
+          expr: |
+            (
+              (max by (namespace, pod) (cnpg_pg_replication_in_recovery) == 1)
+              and on (namespace, pod) (max by (namespace, pod) (cnpg_pg_replication_is_wal_receiver_up) == 0)
+              unless on (namespace, pod) (max by (namespace, pod) (cnpg_collector_replica_mode) == 1)
+            )
+            * on (namespace, pod) group_left (cluster)
+            group by (namespace, pod, cluster) (cnpg_collector_up)
+          for: 15m
+          labels:
+            service: '{{ $labels.cluster }}'
+            severity: warning
+            component: Backups
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "CNPG {{ $labels.namespace }}/{{ $labels.pod }}: standby has no WAL receiver, its data and its backups are frozen"
+            description: |
+              {{ $labels.namespace }}/{{ $labels.pod }} is in recovery but has no WAL receiver, so it
+              replays nothing new. Every backup that runs on it (backup.target prefer-standby, the
+              default) completes at the same LSN day after day while lastSuccessfulBackupTime stays
+              fresh. Compare beginLSN across the last Backups:
+                kubectl -n {{ $labels.namespace }} get backups.postgresql.cnpg.io -o custom-columns=NAME:.metadata.name,POD:.status.instanceID.podName,BEGIN:.status.beginLSN
+              and read why it does not stream:
+                kubectl -n {{ $labels.namespace }} logs {{ $labels.pod }} -c postgres --since=1h
+              Fix: re-clone the standby (memory cnpg_replica_checkpoint_record_corrupt_reclone_2026_10_26).
+    - name: cnpg-replication.instances
+      rules:
+        # 2026-12-08 (infra-ufnp6.10): ha-recorder-pg's primary filled max_connections
+        # (93 stuck CREATE ROLE backends behind SyncRep: its sync standby looped on a torn
+        # WAL record) and HA wrote no history for 8 h. Nothing fired: with the primary
+        # unreachable its collector reported cnpg_collector_up 0 and published no
+        # replication series, so CnpgReplicaNotStreaming (which counts collectors that are
+        # UP) expected 0 standbys, and the pod stayed Ready. A collector that cannot reach
+        # its own Postgres for an hour is the signal. for: 60m, back-tested 12-01..12-08:
+        # fires 5 times, all instances unreachable > 1 h (ha-recorder-pg-3 391 min on
+        # 12-08; litellm-pg-1 and ha-recorder-pg-1 63-139 min in the 12-04 node event);
+        # the 23 shorter node-event blips stay quiet.
+        - alert: CnpgInstanceUnreachableByCollector
+          expr: |
+            max by (namespace, cluster, pod) (cnpg_collector_up) == 0
+          for: 60m
+          labels:
+            service: '{{ $labels.cluster }}'
+            severity: warning
+            component: Storage
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "CNPG {{ $labels.namespace }}/{{ $labels.pod }}: its exporter cannot reach Postgres for 60 min"
+            description: |
+              The CNPG collector in {{ $labels.namespace }}/{{ $labels.pod }} reports cnpg_collector_up 0:
+              its own Postgres does not answer, while the pod can still read Ready. Usual causes:
+              max_connections exhausted (backends waiting in SyncRep for a standby that does not
+              confirm), or a hung instance. While it lasts the pod publishes no replication series, so
+              CnpgReplicaNotStreaming cannot fire for its cluster.
+                kubectl -n {{ $labels.namespace }} exec {{ $labels.pod }} -c postgres -- psql -c "select wait_event, count(*) from pg_stat_activity group by 1 order by 2 desc"
+              Many SyncRep waiters: re-clone the standby that does not confirm (memory
+              cnpg_replica_checkpoint_record_corrupt_reclone_2026_10_26).
+        # for: 60m, back-tested 2026-11-24..12-01 with continuous sampling: fires
+        # on litellm-pg + dependency-track-pg (16 h, 11-29/30), ha-recorder-pg
+        # (32 h) and bussola-pg (11-27, ~105 min); the node outages of 11-29 and
+        # 12-01 held instances not-ready for < 60 min and stay quiet.
+        - alert: CnpgInstanceNotReady
+          expr: |
+            count by (namespace, cluster) (
+              (max by (namespace, pod) (kube_pod_status_ready{condition=~"false|unknown"}) == 1)
+              * on (namespace, pod) group_left (cluster)
+              label_replace(
+                group by (namespace, pod, created_by_name) (kube_pod_info{created_by_kind="Cluster"}),
+                "cluster", "$1", "created_by_name", "(.*)"
+              )
+            )
+          for: 60m
+          labels:
+            service: '{{ $labels.cluster }}'
+            severity: warning
+            component: Storage
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "CNPG {{ $labels.namespace }}/{{ $labels.cluster }}: {{ $value }} instance(s) not Ready for 60 min"
+            description: |
+              {{ $value }} instance pod(s) of {{ $labels.namespace }}/{{ $labels.cluster }} have not been Ready for
+              an hour. A crash-looping or stuck-starting instance has no CNPG collector, so
+              CnpgReplicaNotStreaming / CnpgStandbyNotReceivingWal cannot see it, and the Cluster can
+              still serve from the primary while it has no standby.
+                kubectl -n {{ $labels.namespace }} get pods -l cnpg.io/cluster={{ $labels.cluster }}
+                kubectl -n {{ $labels.namespace }} logs <pod> -c postgres --previous | tail
+              A PANIC "could not locate a valid checkpoint record" or a refused future-timeline
+              history file means: re-clone the replica (memory
+              cnpg_replica_checkpoint_record_corrupt_reclone_2026_10_26).

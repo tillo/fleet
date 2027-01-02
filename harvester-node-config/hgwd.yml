@@ -1,0 +1,263 @@
+# Health-gated watchdog pet for the HP Gen8 nodes (infra-vkv2, ledger
+# node:qua:pressure-stall).
+#
+# WHY: systemd pets /dev/watchdog0 blindly (watchdog.yml, RuntimeWatchdogSec=120). In
+# a partial hang (kubelet dead, local disk stalled) PID 1 stays alive and keeps
+# petting, so the armed iLO watchdog never fires: 2026-09-03 qui/quo froze ~55 min.
+# hgwd takes the single-open device from PID 1 and stops petting only when both
+# kubelet 127.0.0.1:10248/healthz AND a 4 KiB fsync on /var/lib/rancher (sda5)
+# are failing. Both failing for 180 s stops petting and iLO resets the box 120 s later
+# (pretimeout=0; hpwdt.pretimeout=0 has been live since 2026-09-14). One failing
+# alone never resets: a cluster-wide storage stall (2026-11-21, 2026-12-08) must
+# not become a reboot loop again (infra-ufnp6.1).
+#
+# The live handoff uses a system.conf.d drop-in + `systemctl daemon-reload`, the
+# only path that works on these nodes: busctl cannot reach the systemd manager for
+# any property (ENXIO, measured 2026-12-17). /oem/95_watchdog.yaml is untouched.
+#
+# SELECTOR: every managed node, the same set watchdog.yml arms (quarto included: it
+# has the same HPE iLO hpwdt, 120 s, pretimeout=0). Widened after the supervised
+# fault test on the qua canary, 2026-12-27: force-fail 09:36:12Z, "NOT petting"
+# 180 s later, iLO reset 120 s after that (IML: application watchdog timeout NMI,
+# then "ASR Detected by System ROM"). Each node picks it up at its next reboot.
+# KNOWN GAP: after that ASR, qua hung in POST at "PCI Auto Configuration Complete"
+# for 3.7 h until a cold power cycle; qui/quo came back from an ASR in ~6 min on
+# 2026-09-03. A reset on qua can therefore end in a POST hang instead of a boot.
+#
+# Prerequisites that were met for the canary window and still hold:
+#   * windmill MR infra-vkv2-gate-hgwd-paths installed on the nodes FIRST: the
+#     parity probe hashes every CloudInit-declared path and its node-config-hashes
+#     gate allowlist is a closed folder list (infra-r9mzd.134, infra-suq96).
+#   * quiet-node-window SKILL.md carries the conditional /run/hgwd.maint step.
+#   * Any planned rke2 stop/restart on a node with hgwd running needs
+#     `sudo touch /run/hgwd.maint` first (or `systemctl stop hgwd`, which hands
+#     the device back to PID 1 at once).
+#   * Fault test: touch /run/hgwd.force-fail on the drained canary; expect kmsg
+#     "UNHEALTHY", "NOT petting" 180 s later, then an iLO reset ~120 s after that.
+#   * Rollback: `systemctl stop hgwd` (immediate) and point the selector away.
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-hgwd
+spec:
+  matchSelector:
+    harvesterhci.io/managed: "true"
+  filename: 95c_hgwd.yaml
+  contents: |
+    # Managed by CloudInit mdapi-hgwd (fleet harvester-node-config/hgwd.yml).
+    # harvester-node-manager reverts local edits: change it in git.
+    name: "health-gated watchdog pet (hgwd): stops petting hpwdt only when kubelet healthz and a local disk write both fail for 3 min; a partial hang then lets the armed iLO watchdog reset the node in ~2 min."
+    stages:
+      boot:
+        - name: "hgwd files (RAM only)"
+          files:
+            - path: /run/hgwd/hgwd.py
+              permissions: 0755
+              content: |
+                #!/usr/bin/python3
+                # hgwd — health-gated petter for /dev/watchdog0 (hpwdt, iLO4, 120 s, pretimeout=0).
+                #
+                # infra-vkv2, ledger node:qua:pressure-stall. systemd PETS /dev/watchdog0 blindly
+                # (RuntimeWatchdogSec=120): during a PARTIAL hang (kubelet dead, local disk
+                # stalled) PID 1 stays alive and keeps petting, so the armed iLO watchdog never
+                # fires (09-03: qui/quo frozen ~55 min). This daemon takes the single-open device
+                # from PID 1 and stops petting ONLY when the node is demonstrably wedged:
+                #   (a) kubelet does not answer http://127.0.0.1:10248/healthz within
+                #       KUBELET_TIMEOUT, AND
+                #   (b) a 4 KiB write+fdatasync on /var/lib/rancher (sda5) does not complete
+                #       within DISK_TIMEOUT.
+                # A node is declared WEDGED only when BOTH fail continuously for UNHEALTHY_GRACE.
+                # One check failing alone must not reset it: a cluster-wide storage outage makes
+                # kubelet healthz fail while the local OS disk is fine. Resetting every node
+                # every 5 min is what hung_task_panic did on 2026-11-21 and 2026-12-08
+                # (infra-ufnp6.1), and it must not come back through this door.
+                # Wedged => stop petting => iLO resets the box 120 s later (pretimeout=0: no NMI
+                # stage, out-of-band reset, needs no working kernel).
+                # Worst-case reset latency = UNHEALTHY_GRACE + 120 s.
+                #
+                # Safety valves (each makes it pet UNCONDITIONALLY, never stop):
+                #   * BOOT_GRACE after start, and until kubelet has been healthy ONCE
+                #     (Gen8 POST + time-wait-sync + rke2 start is slow; never reset a booting node).
+                #   * /run/hgwd.maint exists -> maintenance (quiet-node-window / a planned rke2
+                #     restart MUST touch this before stopping rke2, and remove it after).
+                #   * the disk probe has never succeeded yet -> treated as healthy (a broken
+                #     probe must not turn this into a kubelet-only resetter).
+                #   * any exception in the health logic -> treated as healthy (fail-SAFE toward
+                #     "no reset").
+                # Test hook: /run/hgwd.force-fail makes checks report unhealthy once armed
+                # (supervised test ONLY).
+                #
+                # Runs entirely from RAM: the script is written to /run by yip, the interpreter
+                # and imports are mlock'ed after start-up, so a stalled root disk cannot page it
+                # out. On exit it closes the device WITHOUT the magic-close 'V', so the hardware
+                # watchdog stays armed; the unit's ExecStopPost hands the device back to PID 1.
+                import ctypes, os, signal, sys, threading, time, urllib.request
+
+                WDT = "/dev/watchdog0"
+                PET_EVERY = 10          # s; hpwdt timeout is 120 s
+                KUBELET_URL = "http://127.0.0.1:10248/healthz"
+                KUBELET_TIMEOUT = 10
+                DISK_PROBE = "/var/lib/rancher/.hgwd-probe"   # sda5 — the disk that stalled 09-03
+                DISK_TIMEOUT = 10
+                DISK_STALE = DISK_TIMEOUT + KUBELET_TIMEOUT + PET_EVERY   # one loop may take this long
+                UNHEALTHY_GRACE = 180   # s continuously unhealthy before we stop petting
+                BOOT_GRACE = 1200       # s after daemon start
+                MAINT = "/run/hgwd.maint"
+                FORCE_FAIL = "/run/hgwd.force-fail"
+
+                MCL_CURRENT, MCL_FUTURE = 1, 2
+
+
+                def log(msg):
+                    # /dev/kmsg is RAM; journald may be the thing that is stuck.
+                    try:
+                        with open("/dev/kmsg", "w") as k:
+                            k.write(f"hgwd: {msg}\n")
+                    except Exception:
+                        pass
+
+
+                def verdict(kubelet_ok, disk_ok, *, maint, force_fail, armed, elapsed):
+                    """(healthy, armed) for one check. See the safety-valve rules above."""
+                    if maint:
+                        return True, armed
+                    if kubelet_ok and not force_fail:
+                        armed = True
+                    if not armed:
+                        return True, armed
+                    if force_fail:
+                        return False, armed
+                    if elapsed < BOOT_GRACE:
+                        return True, armed
+                    # BOTH must fail: kubelet-only failure can be a cluster-wide storage stall
+                    # (2026-12-08), disk-only failure is not a dead node.
+                    return (kubelet_ok or disk_ok), armed
+
+
+                def should_pet(now, bad_since, healthy, grace=UNHEALTHY_GRACE):
+                    """(bad_since, pet_now). Pet until the unhealthy streak reaches grace, then stop."""
+                    if healthy:
+                        return None, True
+                    if bad_since is None:
+                        bad_since = now
+                    return bad_since, (now - bad_since) < grace
+
+
+                def disk_fresh(ever_ok, now, ok_at, stale=DISK_STALE):
+                    """A probe that has never succeeded counts as healthy (fail-safe toward no reset)."""
+                    return (not ever_ok) or (now - ok_at) < stale
+
+
+                def _disk_worker(state):
+                    try:
+                        fd = os.open(DISK_PROBE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                        try:
+                            os.write(fd, b"x" * 4096)
+                            os.fdatasync(fd)
+                        finally:
+                            os.close(fd)
+                        state["ok_at"] = time.monotonic()
+                        state["ever_ok"] = True
+                    except Exception as e:
+                        log(f"disk probe error: {e}")
+                    finally:
+                        state["busy"] = False
+
+
+                def disk_ok(state):
+                    # Never stack threads behind a D-state write: at most one probe in flight.
+                    if not state["busy"]:
+                        state["busy"] = True
+                        threading.Thread(target=_disk_worker, args=(state,), daemon=True).start()
+                    return disk_fresh(state["ever_ok"], time.monotonic(), state["ok_at"])
+
+
+                def kubelet_ok():
+                    try:
+                        with urllib.request.urlopen(KUBELET_URL, timeout=KUBELET_TIMEOUT) as r:
+                            return r.status == 200 and r.read(16).strip() == b"ok"
+                    except Exception:
+                        return False
+
+
+                def check(state, armed, start):
+                    """(healthy, armed, reason) for one loop; any exception is fail-safe healthy."""
+                    try:
+                        maint = os.path.exists(MAINT)
+                        force_fail = os.path.exists(FORCE_FAIL)
+                        k = kubelet_ok() if not maint else True
+                        d = disk_ok(state) if not maint else True
+                        elapsed = time.monotonic() - start
+                        healthy, armed = verdict(k, d, maint=maint, force_fail=force_fail,
+                                                 armed=armed, elapsed=elapsed)
+                        reason = "maint" if maint else "force-fail" if force_fail else f"kubelet={k} disk={d}"
+                        return healthy, armed, reason
+                    except Exception as e:
+                        log(f"health logic exception, treating as healthy: {e}")
+                        return True, armed, "error"
+
+
+                def main():
+                    try:
+                        ctypes.CDLL("libc.so.6", use_errno=True).mlockall(MCL_CURRENT | MCL_FUTURE)
+                    except Exception as e:
+                        log(f"mlockall failed: {e}")
+                    fd = os.open(WDT, os.O_WRONLY)
+                    start = time.monotonic()
+                    state = {"busy": False, "ok_at": 0.0, "ever_ok": False}
+                    armed = False
+                    bad_since = None
+                    stop = {"now": False}
+                    signal.signal(signal.SIGTERM, lambda *_: stop.__setitem__("now", True))
+                    log(f"started; grace={UNHEALTHY_GRACE}s boot_grace={BOOT_GRACE}s")
+                    while not stop["now"]:
+                        healthy, armed, reason = check(state, armed, start)
+                        now = time.monotonic()
+                        was_bad = bad_since is not None
+                        if healthy and was_bad:
+                            log("recovered")
+                        bad_since, pet = should_pet(now, bad_since, healthy)
+                        if not healthy and not was_bad:
+                            log(f"UNHEALTHY ({reason}); will stop petting in {UNHEALTHY_GRACE}s")
+                        if pet:
+                            os.write(fd, b"\0")          # pet
+                        elif int(now - bad_since) % 30 < PET_EVERY:
+                            log(f"NOT petting for {int(now - bad_since - UNHEALTHY_GRACE)}s ({reason}); iLO reset pending")
+                        time.sleep(PET_EVERY)
+                    # Orderly stop: do NOT magic-close. The HW watchdog keeps running and the
+                    # unit's ExecStopPost hands the device back to systemd (RuntimeWatchdogSec=120).
+                    os.close(fd)
+                    log("stopped (watchdog left running; systemd resumes petting)")
+
+
+                if __name__ == "__main__":
+                    sys.exit(main())
+            - path: /run/systemd/system/hgwd.service
+              permissions: 0644
+              content: |
+                [Unit]
+                Description=Health-gated hpwdt petter (infra-vkv2, ledger node:qua:pressure-stall)
+                After=systemd-modules-load.service
+                ConditionPathExists=/dev/watchdog0
+
+                [Service]
+                Type=simple
+                # Release the single-open /dev/watchdog0 from PID 1. A live manager property change
+                # works only through a system.conf.d drop-in + daemon-reload on these nodes: busctl
+                # cannot reach the systemd manager for ANY property (ENXIO). zz-hgwd-off.conf sorts
+                # after 10-watchdog.conf so it overrides RuntimeWatchdogSec=120 while hgwd runs.
+                ExecStartPre=/bin/sh -c '/usr/bin/install -d /run/systemd/system.conf.d && printf "[Manager]\nRuntimeWatchdogSec=0\nRuntimeWatchdogPreSec=0\n" > /run/systemd/system.conf.d/zz-hgwd-off.conf && /usr/bin/systemctl daemon-reload'
+                ExecStart=/usr/bin/python3 /run/hgwd/hgwd.py
+                # Hand the device back to PID 1 on ANY stop/crash (hgwd closes without magic close,
+                # so the hardware watchdog stays armed through the handoff).
+                ExecStopPost=/bin/sh -c 'rm -f /run/systemd/system.conf.d/zz-hgwd-off.conf && /usr/bin/systemctl daemon-reload'
+                Restart=always
+                RestartSec=5
+                OOMScoreAdjust=-1000
+                Nice=-10
+
+                [Install]
+                WantedBy=multi-user.target
+          commands:
+            - systemctl daemon-reload
+            - systemctl start --no-block hgwd.service

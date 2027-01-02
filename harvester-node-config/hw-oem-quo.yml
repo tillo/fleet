@@ -1,0 +1,501 @@
+# quo: its hardware-specific /oem files as CloudInit CRs (infra-yxno), one per file.
+#
+# Each `contents` is the hand copy in /oem/<stem>.yaml on quo, byte for byte (sha256 measured
+# over SSH 2026-12-29, pinned in tests/test_harvester_hw_oem_crs.py). The filename gets an
+# `_mdapi_quo` suffix: a CR naming the hand copy's own filename would DELETE it on every node
+# its selector misses (fleet.yaml), these files differ per node, and the node-manager webhook
+# refuses a filename that another CloudInit already uses, on any node ("filename already in use").
+#
+# INERT AT MERGE: the selector also needs mdapi.ch/oem-hw=managed, which no node carries.
+# Nothing is written to any node until that label is set.
+#
+# ROLLOUT (quo, attended, in its node window, before the reboot; README "Hardware- or
+# node-specific"):
+#   kubectl --context mdapi-prod-direct label node quo mdapi.ch/oem-hw=managed
+#   kubectl --context mdapi-prod-direct -n harvester-system delete pod \
+#     -l app.kubernetes.io/name=harvester-node-manager --field-selector spec.nodeName=quo
+#   # status.rollouts: every mdapi-oemhw-quo-* CR Present on quo. Then on quo, for each stem:
+#   #   cmp /oem/<stem>.yaml /oem/<stem>_mdapi_quo.yaml && mv /oem/<stem>.yaml /oem/<stem>.yaml.retired-<date>
+#   # Never leave both: elemental would run the stage twice at boot. Then reboot and verify
+#   # (etcd on fio, Longhorn fio disks, Ceph OSDs, iomemory loaded). Rollback: unlabel the
+#   # node, restart its node-manager pod (the _mdapi_quo files are deleted), mv the hand copies back.
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quo-io-scheduler
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quo
+    mdapi.ch/oem-hw: managed
+  filename: 94_io_scheduler_mdapi_quo.yaml
+  contents: |
+    name: "io tuning: none scheduler + rotational=0 + rq_affinity=2 for P420i SSD data disks. Avoids the BFQ block-cgroup teardown hard-lockup that panicked qua 2026-06-07 when LDs were reconfigured, and lowers Longhorn write latency. Applied every boot."
+    stages:
+      boot:
+        - name: "tune P420i SSD logical drives"
+          commands:
+            - |
+              for d in /sys/block/sd*; do
+                m=$(cat "$d/device/model" 2>/dev/null | tr -s ' ' | sed 's/ *$//')
+                sz=$(( $(cat "$d/size" 2>/dev/null || echo 0) / 2097152 ))
+                if [ "$m" = "LOGICAL VOLUME" ] && [ "$sz" -gt 100 ]; then
+                  echo none > "$d/queue/scheduler" 2>/dev/null || true
+                  echo 0 > "$d/queue/rotational" 2>/dev/null || true
+                  echo 2 > "$d/queue/rq_affinity" 2>/dev/null || true
+                fi
+              done
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quo-fio-udev
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quo
+    mdapi.ch/oem-hw: managed
+  filename: 95_fio_udev_mdapi_quo.yaml
+  contents: |
+    name: "udev: create by-partlabel/by-partuuid symlinks for iomemory (fio*) partitions (udev skips them by default; new-card partitions are referenced ONLY via by-partlabel)"
+    stages:
+      boot:
+        - name: "fio partition symlinks"
+          files:
+            - path: /etc/udev/rules.d/68-iomemory-partlinks.rules
+              permissions: 420
+              owner: 0
+              group: 0
+              content: |
+                KERNEL=="fio*[0-9]", SUBSYSTEM=="block", IMPORT{builtin}="blkid"
+                KERNEL=="fio*[0-9]", SUBSYSTEM=="block", ENV{ID_PART_ENTRY_NAME}=="?*", SYMLINK+="disk/by-partlabel/$env{ID_PART_ENTRY_NAME}"
+                KERNEL=="fio*[0-9]", SUBSYSTEM=="block", ENV{ID_PART_ENTRY_UUID}=="?*", SYMLINK+="disk/by-partuuid/$env{ID_PART_ENTRY_UUID}"
+          commands:
+            - udevadm control --reload || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quo-lh-fio2-mount
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quo
+    mdapi.ch/oem-hw: managed
+  filename: 95b_lh_fio2_mount_mdapi_quo.yaml
+  contents: |
+    name: "Mount 2nd Longhorn fio disk (new card p3) at /var/lib/harvester/extra-disks/fio2-quo — by-partlabel (needs 95_fio_udev.yaml rule), nofail best-effort like the original LH mount"
+    stages:
+      boot:
+        - name: "install + enable lh-fio2 mount unit (quo)"
+          files:
+            - path: "/etc/systemd/system/var-lib-harvester-extra\\x2ddisks-fio2\\x2dquo.mount"
+              permissions: 420
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Description=2nd Longhorn fio disk (new card p3, by-partlabel)
+                [Mount]
+                What=/dev/disk/by-partlabel/quo-lh-fio2
+                Where=/var/lib/harvester/extra-disks/fio2-quo
+                Type=ext4
+                Options=defaults,noatime,nofail
+                [Install]
+                WantedBy=multi-user.target
+          commands:
+            - systemctl daemon-reload || true
+            - systemctl enable "var-lib-harvester-extra\\x2ddisks-fio2\\x2dquo.mount" || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quo-fio-discard
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quo
+    mdapi.ch/oem-hw: managed
+  filename: 95c_fio_discard_mdapi_quo.yaml
+  contents: |
+    name: "FusionIO fiob: advertise discard so fstrim can reclaim the FTL. The VSL4 port on kernel 6.12 sets only discard_max_hw_bytes (4294963200 = 8388600 x 512B sectors) and leaves discard_max_bytes=0, so FITRIM is refused, the FTL stays fully mapped (measured 95.6% mapped / 559,962,511 sectors) and the card writes ~6.8x amplification while past rated endurance. fiob ONLY - fioa carries quo-mgmt-etcd and must never advertise discard. Mechanism: a udev ATTR rule; udev 257 writing ATTR{queue/...} on this host+kernel was verified 2026-09-30 with a loop-device control test (hand-write proved the attr writable, then a rule+trigger changed it). fstrim.timer is enabled+active on quo, so once this lands the weekly fstrim reclaims fiob with no further operator action. NEVER write 0 to discard_max_bytes on a VSL4 device: it zeroes the read-only discard_granularity and every subsequent write returns EINVAL until the queue is re-created (reboot) - a one-way door, verified 2026-09-30."
+    stages:
+      boot:
+        - name: "fiob discard_max_bytes"
+          files:
+            - path: /etc/udev/rules.d/69-fiob-discard-max-bytes.rules
+              permissions: 420
+              owner: 0
+              group: 0
+              content: |
+                # Let fstrim reclaim the FusionIO FTL on fiob. The value is the driver's
+                # discard_max_hw_bytes (8388600 sectors x 512 bytes = 4294963200).
+                # fiob only: fioa carries quo-mgmt-etcd and must never advertise discard.
+                # NEVER set this to 0 - that zeroes discard_granularity irreversibly
+                # (every later write EINVALs until reboot) and is not an undo.
+                ACTION=="add|change", KERNEL=="fiob", SUBSYSTEM=="block", ATTR{queue/discard_max_bytes}="4294963200"
+          commands:
+            - udevadm control --reload || true
+            - udevadm trigger --action=change --sysname-match=fiob || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quo-fio-resize
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quo
+    mdapi.ch/oem-hw: managed
+  filename: 96_fio_resize_mdapi_quo.yaml
+  contents: |
+    name: "One-shot boot resize: shrink fioa1 (etcd) 50G->25G; carve fioa3 (15G raw, CephFS metadata OSD) + fioa4 (10G ext4, Rook dataDir). Pulled into boot via rke2-server Wants= drop-in. FAIL-SAFE: unexpected layout=>no-op; verify-fail=>restore GPT; idempotent once fioa3+fioa4 exist. Node-agnostic."
+    stages:
+      boot:
+        - name: "install fio-resize script + unit + rke2 Wants drop-in"
+          files:
+            - path: /usr/local/bin/fio-resize.sh
+              permissions: 0755
+              owner: 0
+              group: 0
+              content: |
+                #!/bin/sh
+                # /usr/local/bin/fio-resize.sh
+                # Boot ONE-SHOT: shrink fioa1 (etcd) 50GiB -> 25GiB and carve TWO new partitions
+                # from the freed space:
+                #   fioa3 (15GiB, raw)  -> CephFS metadata-pool OSD
+                #   fioa4 (10GiB, ext4) -> Rook dataDirHostPath /var/lib/rook (mon store; mounted
+                #                          by fio-rook-mount.service)
+                # Runs After=iomemory-vsl4 (so /dev/fioa exists), Before=fio-etcd-mount.
+                #
+                # FAIL-SAFE: unexpected layout / mounted / device-absent => NO-OP (etcd mounts at
+                # 50GiB). resize2fs before sgdisk. part1 START stays 256 => fs UUID unchanged.
+                # Post-change verify fail => restore original GPT from backup. Idempotent (skips
+                # once fioa3 AND fioa4 exist). DRYRUN=1 logs the plan only.
+                set -u
+                DEV=/dev/fioa; P1=/dev/fioa1; P3=/dev/fioa3; P4=/dev/fioa4
+                DBP=/var/lib/rancher/rke2/server/db
+                BAKDIR=/var/lib/fio-resize; LOG=/var/log/fio-resize.log
+                DRY="${DRYRUN:-0}"
+
+                # 4096B-sector geometry: etcd 25G / ceph-meta 15G / rook 10G ; longhorn (p2) untouched
+                P1_START=256;      P1_END=6553855       # 25GiB
+                P3_START=6553856;  P3_END=10486015      # 15GiB
+                P4_START=10486016; P4_END=13107199      # 10GiB (ends right before p2 @13107200)
+                RESIZE_TO=24G                            # < 25GiB partition; etcd uses ~2.2G
+                EXP_P1_START=256; EXP_P1_END=13107199; EXP_P2_START=13107200   # current 50GiB layout
+
+                log(){ echo "$(date -u +%FT%TZ) fio-resize: $*" | tee -a "$LOG" 2>/dev/null; }
+                mkdir -p "$BAKDIR" 2>/dev/null
+                log "=== start (DRYRUN=$DRY) ==="
+
+                i=0; while [ "$i" -lt 90 ]; do [ -b "$P1" ] && break; i=$((i+1)); sleep 1; done
+                [ -b "$P1" ] || { log "no-op: $P1 absent after 90s"; exit 0; }
+
+                # idempotent: both new partitions already present
+                [ -b "$P3" ] && [ -b "$P4" ] && { log "no-op: fioa3+fioa4 already exist"; exit 0; }
+
+                grep -q " $DBP " /proc/mounts && { log "no-op: $P1 already mounted (ran too late)"; exit 0; }
+
+                # verify EXACT current layout before touching anything
+                T=$(/sbin/sgdisk -p "$DEV" 2>/dev/null)
+                NP=$(echo "$T" | awk '$1 ~ /^[0-9]+$/{n++} END{print n+0}')
+                P1S=$(echo "$T" | awk '$1=="1"{print $2}'); P1E=$(echo "$T" | awk '$1=="1"{print $3}'); P1N=$(echo "$T" | awk '$1=="1"{print $NF}')
+                P2S=$(echo "$T" | awk '$1=="2"{print $2}')
+                FST=$(/sbin/blkid -s TYPE -o value "$P1" 2>/dev/null)
+                log "detect: nparts=$NP p1=${P1S}..${P1E} name=${P1N} fs=${FST} p2start=${P2S}"
+                [ "$NP" = 2 ]                || { log "no-op: expected 2 partitions, got $NP"; exit 0; }
+                [ "$P1N" = etcd ]            || { log "no-op: p1 name '$P1N' != etcd"; exit 0; }
+                [ "$FST" = ext4 ]            || { log "no-op: p1 fs '$FST' != ext4"; exit 0; }
+                [ "$P1S" = "$EXP_P1_START" ] && [ "$P1E" = "$EXP_P1_END" ] || { log "no-op: p1 geom ${P1S}..${P1E} != ${EXP_P1_START}..${EXP_P1_END}"; exit 0; }
+                [ "$P2S" = "$EXP_P2_START" ] || { log "no-op: p2 start $P2S != $EXP_P2_START"; exit 0; }
+
+                UUID0=$(/sbin/blkid -s UUID -o value "$P1" 2>/dev/null)
+                log "etcd fs UUID=$UUID0 (must persist)"
+
+                if [ "$DRY" = 1 ]; then
+                  log "DRY: e2fsck+resize2fs $P1 $RESIZE_TO"
+                  log "DRY: sgdisk -a 256 -d 1 -n 1:${P1_START}:${P1_END}(etcd) -n 3:${P3_START}:${P3_END}(ceph) -n 4:${P4_START}:${P4_END}(rook) $DEV"
+                  log "DRY: mkfs.ext4 -L fio-rook $P4"
+                  log "DRY complete"; exit 0
+                fi
+
+                BK="$BAKDIR/fioa.gpt.$(date -u +%s)"
+                /sbin/sgdisk --backup="$BK" "$DEV" && log "GPT backed up -> $BK" || { log "ABORT: GPT backup failed"; exit 1; }
+
+                # 1) shrink ext4 (atomic; on failure fs unchanged, etcd mounts at 50G)
+                /sbin/e2fsck -fy "$P1"; rc=$?; log "e2fsck rc=$rc"
+                [ "$rc" -ge 4 ] && { log "ABORT: e2fsck uncorrected (rc=$rc); no partition change"; exit 1; }
+                if ! /sbin/resize2fs "$P1" "$RESIZE_TO"; then log "ABORT: resize2fs failed; fs unchanged"; exit 1; fi
+                log "resize2fs -> $RESIZE_TO ok"
+
+                # 2) shrink p1 + create p3 (ceph) + p4 (rook), one atomic GPT write
+                if ! /sbin/sgdisk -a 256 -d 1 \
+                       -n 1:${P1_START}:${P1_END} -c 1:etcd          -t 1:8300 \
+                       -n 3:${P3_START}:${P3_END} -c 3:ceph-fio-meta -t 3:8300 \
+                       -n 4:${P4_START}:${P4_END} -c 4:rook-fio      -t 4:8300 "$DEV"; then
+                  log "sgdisk failed -> restoring GPT"; /sbin/sgdisk --load-backup="$BK" "$DEV"; /sbin/partprobe "$DEV"; exit 1
+                fi
+                /sbin/partprobe "$DEV"; sleep 2
+
+                # 3) format the rook partition (fioa3 stays RAW for the Ceph OSD)
+                if ! /sbin/mkfs.ext4 -F -L fio-rook "$P4"; then
+                  log "mkfs.ext4 $P4 failed -> restoring GPT"; /sbin/sgdisk --load-backup="$BK" "$DEV"; /sbin/partprobe "$DEV"; exit 1
+                fi
+                log "mkfs.ext4 -L fio-rook $P4 ok"
+
+                # 4) verify; revert on any doubt
+                UUID1=$(/sbin/blkid -s UUID -o value "$P1" 2>/dev/null)
+                P4FS=$(/sbin/blkid -s TYPE -o value "$P4" 2>/dev/null)
+                if [ -b "$P3" ] && [ -b "$P4" ] && [ "$P4FS" = ext4 ] && [ "$UUID1" = "$UUID0" ]; then
+                  log "SUCCESS: fioa1->25G, fioa3(15G,raw), fioa4(10G,ext4); etcd UUID intact"
+                  exit 0
+                fi
+                log "VERIFY FAILED (p3=$([ -b "$P3" ] && echo y||echo n) p4=$([ -b "$P4" ] && echo y||echo n) p4fs=$P4FS uuid=$UUID1 want=$UUID0) -> restoring GPT"
+                /sbin/sgdisk --load-backup="$BK" "$DEV"; /sbin/partprobe "$DEV"
+                log "original GPT restored; etcd mounts at 50G"
+                exit 1
+            - path: /etc/systemd/system/fio-resize.service
+              permissions: 0644
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Description=Resize fioa1 + carve fioa3/fioa4 for Ceph metadata + Rook (one-shot, fail-safe)
+                After=iomemory-vsl4.service local-fs.target
+                Before=fio-etcd-mount.service
+                ConditionPathExists=/usr/local/bin/fio-resize.sh
+                [Service]
+                Type=oneshot
+                RemainAfterExit=yes
+                TimeoutStartSec=300
+                ExecStart=/usr/local/bin/fio-resize.sh
+                [Install]
+                WantedBy=multi-user.target
+            - path: /etc/systemd/system/rke2-server.service.d/11-fio-resize-rook.conf
+              permissions: 0644
+              owner: 0
+              group: 0
+              content: |
+                # Pull fio-resize + fio-rook-mount into the boot (Wants, not Requires:
+                # a resize/mount failure must NOT block rke2 -> stays fail-safe).
+                [Unit]
+                Wants=fio-resize.service fio-rook-mount.service
+                After=fio-resize.service fio-rook-mount.service
+          commands:
+            - systemctl daemon-reload || true
+            - systemctl enable fio-resize.service || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quo-iomemory
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quo
+    mdapi.ch/oem-hw: managed
+  filename: 96_iomemory_mdapi_quo.yaml
+  contents: |
+    name: "FusionIO ioMemory: load RemixVSL iomemory-vsl4 at boot ONLY if a 1aed card is present. Card-aware + boot-safe: no Before=rke2 (never blocks boot, even if a dead card's insmod hangs in D-state), timeout-wrapped insmod, no hard dependents. Cardless/dead-card nodes boot normally. .ko in /usr/local (COS_PERSISTENT) — rebuild+replace on kernel upgrade. Clean rmmod on shutdown avoids slow unclean-shutdown rescans."
+    stages:
+      boot:
+        - name: "install + enable card-aware iomemory-vsl4 loader"
+          files:
+            - path: /etc/systemd/system/iomemory-vsl4.service
+              permissions: 0644
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Description=Load RemixVSL iomemory-vsl4 if a FusionIO ioMemory card is present
+                After=local-fs.target
+                ConditionPathExists=/usr/local/lib/iomemory/iomemory-vsl4.ko
+                [Service]
+                Type=oneshot
+                RemainAfterExit=yes
+                TimeoutStartSec=600
+                ExecStart=/bin/sh -c 'grep -qx 0x1aed /sys/bus/pci/devices/*/vendor 2>/dev/null || { echo "iomemory: no 1aed card present; skip"; exit 0; }; grep -q iomemory_vsl4 /proc/modules && { echo "iomemory: already loaded"; exit 0; }; echo "iomemory: card present, loading"; timeout 300 /usr/sbin/insmod /usr/local/lib/iomemory/iomemory-vsl4.ko || true'
+                ExecStop=/bin/sh -c '/usr/sbin/rmmod iomemory_vsl4 2>/dev/null || true'
+                [Install]
+                WantedBy=multi-user.target
+          commands:
+            - systemctl daemon-reload || true
+            - systemctl enable iomemory-vsl4.service || true
+            - systemctl start --no-block iomemory-vsl4.service || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quo-fio-etcd
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quo
+    mdapi.ch/oem-hw: managed
+  filename: 97_fio_etcd_mdapi_quo.yaml
+  contents: |
+    name: "FusionIO etcd+longhorn persistence (quo). Mounts fio etcd partition at the rke2 etcd db path BEFORE rke2-server, and GATES rke2 (Requires=) so it refuses to start if the fio etcd data is absent -> prevents empty-db etcd membership corruption. Longhorn partition best-effort. After=iomemory-vsl4.service. Per-node UUIDs. (Card is restored/worn RI-2 at 2400G, 4K, ~53% reserve.)"
+    stages:
+      boot:
+        - name: "install fio etcd/longhorn mount script + units (quo)"
+          files:
+            - path: /usr/local/bin/fio-etcd-mount.sh
+              permissions: 0755
+              owner: 0
+              group: 0
+              content: |
+                #!/bin/sh
+                # fio partitions have no /dev/disk/by-uuid symlinks (udev skips iomemory),
+                # so mount by device node but VERIFY UUID via blkid first (never mount wrong dev at etcd path).
+                set -u
+                ETCD_UUID="c126f04b-a9ea-4d06-94aa-3d10b3c9b131"
+                LH_UUID="50061b77-2686-4967-9acb-a869a45fd69d"
+                ETCD_DEV="/dev/fiob1"; LH_DEV="/dev/fiob2"
+                DBP="/var/lib/rancher/rke2/server/db"
+                LHP="/var/lib/harvester/extra-disks/fio-quo"
+                i=0; while [ $i -lt 90 ]; do [ -b "$ETCD_DEV" ] && break; i=$((i+1)); sleep 1; done
+                if [ ! -b "$ETCD_DEV" ]; then echo "fio-etcd: $ETCD_DEV absent"; exit 1; fi
+                GOT=$(/sbin/blkid -s UUID -o value "$ETCD_DEV" 2>/dev/null)
+                if [ "$GOT" != "$ETCD_UUID" ]; then echo "fio-etcd: $ETCD_DEV uuid mismatch (got '$GOT')"; exit 1; fi
+                mkdir -p "$DBP"
+                if ! grep -q " $DBP " /proc/mounts; then mount "$ETCD_DEV" "$DBP" || { echo "fio-etcd: mount failed"; exit 1; }; fi
+                if [ ! -d "$DBP/etcd/member" ]; then echo "fio-etcd: etcd member dir missing -> refuse (protect against empty-db start)"; exit 1; fi
+                if [ -b "$LH_DEV" ]; then GOTL=$(/sbin/blkid -s UUID -o value "$LH_DEV" 2>/dev/null); if [ "$GOTL" = "$LH_UUID" ]; then mkdir -p "$LHP"; grep -q " $LHP " /proc/mounts || mount "$LH_DEV" "$LHP" || true; fi; fi
+                echo "fio-etcd: ok"; exit 0
+            - path: /etc/systemd/system/fio-etcd-mount.service
+              permissions: 0644
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Description=Mount FusionIO etcd partition at rke2 db path (gates rke2-server)
+                After=iomemory-vsl4.service local-fs.target
+                Before=rke2-server.service
+                ConditionPathExists=/usr/local/bin/fio-etcd-mount.sh
+                [Service]
+                Type=oneshot
+                RemainAfterExit=yes
+                TimeoutStartSec=180
+                ExecStart=/usr/local/bin/fio-etcd-mount.sh
+                [Install]
+                WantedBy=multi-user.target
+            - path: /etc/systemd/system/rke2-server.service.d/10-fio-etcd.conf
+              permissions: 0644
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Requires=fio-etcd-mount.service
+                After=fio-etcd-mount.service
+          commands:
+            - systemctl daemon-reload || true
+            - systemctl enable fio-etcd-mount.service || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quo-rook-ceph
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quo
+    mdapi.ch/oem-hw: managed
+  filename: 98_rook_ceph_mdapi_quo.yaml
+  contents: |
+    name: "rook-ceph persistence 2026-06-15: mon store (Rook dataDirHostPath /var/lib/rook) moved to fio for low-latency mon RocksDB via fio-rook-mount.service (the partition carrying LABEL=fio-rook on ANY fio device -> /var/lib/rook; seeds from /usr/local/rook on first run; falls back to /usr/local bind if that partition is absent). TRANSPARENT to Rook (dataDirHostPath unchanged). /var/lib/ceph stays on COS_PERSISTENT (/usr/local). Loads rbd/nbd. OSD data on raw P420i + fioa3, unaffected. Supersedes the all-HDD bind."
+    stages:
+      fs:
+        - name: "bind /var/lib/ceph onto persistent /usr/local (rook handled by fio-rook-mount.service)"
+          commands:
+            - mkdir -p /usr/local/ceph /var/lib/ceph && ! mountpoint -q /var/lib/ceph && mount --bind /usr/local/ceph /var/lib/ceph || true
+      boot:
+        - name: "install fio-rook-mount (mon store on fio) + re-assert ceph bind + load ceph modules"
+          files:
+            - path: /usr/local/bin/fio-rook-mount.sh
+              permissions: 0755
+              owner: 0
+              group: 0
+              content: |
+                #!/bin/sh
+                # /usr/local/bin/fio-rook-mount.sh
+                # Make Rook's dataDirHostPath (/var/lib/rook) fio-backed so the mon RocksDB is on
+                # low-latency flash instead of the SAS HDD (/usr/local = /dev/sda5). TRANSPARENT to
+                # Rook: dataDirHostPath stays /var/lib/rook; only the backing changes.
+                # Runs After=iomemory-vsl4 + fio-resize, Before=rke2-server (before rook/mon start).
+                # First run seeds the existing mon store from /usr/local/rook. FALLBACK: if no fio
+                # partition carries LABEL=fio-rook, bind /usr/local/rook -> /var/lib/rook (old
+                # behaviour) so Rook still works.
+                set -u
+                # P4 is resolved by LABEL across EVERY fio partition, never hardcoded. Adding a
+                # 2nd card flips fioa/fiob enumeration (quo 2026-08-21, qui 2026-08-23); a
+                # hardcoded /dev/fioa4 then silently took the HDD fallback, putting the mon
+                # RocksDB on a ~1000ms-await disk and knocking mon.l out of quorum.
+                # udev SKIPS iomemory devices, so /dev/disk/by-label is NOT available -> scan.
+                P4=""
+                RP=/var/lib/rook
+                SRC=/usr/local/rook
+                LOG=/var/log/fio-resize.log
+                log(){ echo "$(date -u +%FT%TZ) fio-rook: $*" | tee -a "$LOG" 2>/dev/null; }
+
+                # first fio partition labelled fio-rook, whatever letter it enumerated as
+                find_rook_part(){
+                  for d in /dev/fio*[0-9]; do
+                    [ -b "$d" ] || continue
+                    if [ "$(/sbin/blkid -s LABEL -o value "$d" 2>/dev/null)" = fio-rook ]; then
+                      echo "$d"; return 0
+                    fi
+                  done
+                  return 1
+                }
+
+                mkdir -p "$RP" "$SRC" 2>/dev/null
+
+                # idempotent / re-run safe
+                if mountpoint -q "$RP"; then log "ok: $RP already mounted"; exit 0; fi
+
+                # wait briefly for the fio-rook partition to appear on ANY fio device
+                i=0; while [ "$i" -lt 30 ]; do
+                  P4="$(find_rook_part || true)"
+                  [ -n "$P4" ] && break
+                  i=$((i+1)); sleep 1
+                done
+
+                if [ -n "$P4" ] && [ -b "$P4" ]; then
+                  if mount "$P4" "$RP"; then
+                    log "mounted $P4 -> $RP (fio)"
+                    if [ ! -e "$RP/.fio-rook-init" ]; then
+                      if [ -d "$SRC" ] && [ -n "$(ls -A "$SRC" 2>/dev/null)" ]; then
+                        log "seeding mon store: cp -a $SRC/. $RP/"
+                        if cp -a "$SRC/." "$RP/"; then log "seed ok"; else log "WARN seed copy errors"; fi
+                      else
+                        log "no existing $SRC data to seed (fresh cluster)"
+                      fi
+                      touch "$RP/.fio-rook-init"
+                    else
+                      log "already seeded (.fio-rook-init present)"
+                    fi
+                    exit 0
+                  fi
+                  log "WARN: mount $P4 failed -> falling back to /usr/local bind"
+                fi
+
+                # FALLBACK: original behaviour (mon store on HDD) so Rook still comes up
+                if mount --bind "$SRC" "$RP"; then log "FALLBACK: bind $SRC -> $RP (HDD)"; exit 0; fi
+                log "ERROR: could not mount $RP from fio nor bind $SRC"; exit 1
+            - path: /etc/systemd/system/fio-rook-mount.service
+              permissions: 0644
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Description=Mount Rook dataDir /var/lib/rook on fio (low-latency mon store)
+                After=iomemory-vsl4.service local-fs.target fio-resize.service
+                Before=rke2-server.service
+                ConditionPathExists=/usr/local/bin/fio-rook-mount.sh
+                [Service]
+                Type=oneshot
+                RemainAfterExit=yes
+                TimeoutStartSec=180
+                ExecStart=/usr/local/bin/fio-rook-mount.sh
+                [Install]
+                WantedBy=multi-user.target
+          commands:
+            - mkdir -p /usr/local/ceph /var/lib/ceph && ! mountpoint -q /var/lib/ceph && mount --bind /usr/local/ceph /var/lib/ceph || true
+            - modprobe rbd || true
+            - modprobe nbd || true
+            - systemctl daemon-reload || true
+            - systemctl enable fio-rook-mount.service || true

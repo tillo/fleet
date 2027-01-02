@@ -1,0 +1,85 @@
+# app-batch-jobs.eg_edge_heap_heal (infra-bb8gl): the heal evicting an edge pod is
+# info, a spent daily budget or a failing heal is warning. Gauges as
+# f/heal/eg_edge_heap_heal pushes them.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 5m
+tests:
+- name: heal-evicted-is-info
+  interval: 5m
+  input_series:
+  - series: eg_edge_heap_heal_evicted{job="eg_edge_heap_heal"}
+    values: '1'
+  alert_rule_test:
+  - eval_time: 0m
+    groupname: app-batch-jobs.eg_edge_heap_heal
+    alertname: EgEdgeHeapHealEvicted
+    exp_alerts:
+    - exp_labels:
+        job: eg_edge_heap_heal
+        service: eg-edge
+        namespace: eg-edge
+        severity: info
+        component: Automation
+        team: mdapi
+      exp_annotations:
+        summary: "eg_edge_heap_heal evicted an edge Envoy pod whose envoy working set passed the threshold"
+        description: "Self-healed: the Coraza wasm heap on one eg-edge pod grew past the threshold (eg_edge_heap_heal_threshold_bytes) and the pod was evicted; the PDB kept the other replicas serving. The pod name is in the heal's last job log (EVICTED line). Roughly one per pod per day is expected; more often means the baseline growth got faster (infra-bb8gl)."
+- name: no-eviction-is-silent
+  interval: 5m
+  input_series:
+  - series: eg_edge_heap_heal_evicted{job="eg_edge_heap_heal"}
+    values: '0'
+  alert_rule_test:
+  - eval_time: 0m
+    groupname: app-batch-jobs.eg_edge_heap_heal
+    alertname: EgEdgeHeapHealEvicted
+    exp_alerts: []
+- name: budget-spent-is-warning
+  interval: 5m
+  input_series:
+  - series: eg_edge_heap_heal_budget_spent{job="eg_edge_heap_heal"}
+    values: '1x4'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: app-batch-jobs.eg_edge_heap_heal
+    alertname: EgEdgeHeapHealBudgetSpent
+    exp_alerts: []
+  - eval_time: 15m
+    groupname: app-batch-jobs.eg_edge_heap_heal
+    alertname: EgEdgeHeapHealBudgetSpent
+    exp_alerts:
+    - exp_labels:
+        job: eg_edge_heap_heal
+        service: eg-edge
+        namespace: eg-edge
+        severity: warning
+        component: Automation
+        team: mdapi
+      exp_annotations:
+        summary: "eg_edge_heap_heal spent its daily eviction budget and an edge pod is still over the threshold"
+        description: "The heal evicted max_per_day edge pods in 24 h and one is still above the threshold, so a fresh pod now grows past it within hours: the Coraza wasm heap growth got much faster (a new rule or plugin, as 200001 did on 2026-12-29) or the threshold sits below the new baseline. Compare envoy working set with rate(waf_filter_tx_total) per pod and the last WAF config change before raising the threshold (infra-bb8gl)."
+- name: failing-is-warning
+  interval: 5m
+  input_series:
+  - series: eg_edge_heap_heal_probe_success{job="eg_edge_heap_heal"}
+    values: '0x9'
+  alert_rule_test:
+  - eval_time: 40m
+    groupname: app-batch-jobs.eg_edge_heap_heal
+    alertname: EgEdgeHeapHealFailing
+    exp_alerts: []
+  - eval_time: 45m
+    groupname: app-batch-jobs.eg_edge_heap_heal
+    alertname: EgEdgeHeapHealFailing
+    exp_alerts:
+    - exp_labels:
+        job: eg_edge_heap_heal
+        service: windmill
+        namespace: windmill
+        severity: warning
+        component: Automation
+        team: mdapi
+      exp_annotations:
+        summary: "eg_edge_heap_heal is failing: a growing Coraza wasm heap on eg-edge would not be healed"
+        description: "The heal's last runs raised (VictoriaMetrics query, pod or Deployment read in eg-edge, or a 403 on pods/eviction). Read the error in its last job log; a 403 means the windmill-worker-heal-pod-evict RoleBinding in eg-edge is missing."

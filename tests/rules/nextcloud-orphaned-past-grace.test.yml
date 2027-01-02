@@ -1,0 +1,47 @@
+# NextcloudOrphanedPastGrace (infra-az8.2): the probe pushes one series per kind
+# (remnant, stray); a past-grace orphan of either kind fires that kind's alert after 1h,
+# zero stays silent.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1m
+tests:
+- name: remnant-past-grace-fires-stray-zero-stays-silent
+  interval: 1m
+  input_series:
+  - series: nextcloud_orphaned_past_grace{job="nextcloud_orphaned_user_audit",kind="remnant",namespace="monitoring"}
+    values: 2x90
+  - series: nextcloud_orphaned_past_grace{job="nextcloud_orphaned_user_audit",kind="stray",namespace="monitoring"}
+    values: '0x90'
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-batch-jobs.nextcloud-retention
+    alertname: NextcloudOrphanedPastGrace
+    exp_alerts: []
+  - eval_time: 75m
+    groupname: app-batch-jobs.nextcloud-retention
+    alertname: NextcloudOrphanedPastGrace
+    exp_alerts:
+    - exp_labels:
+        severity: info
+        service: nextcloud
+        component: Storage
+        team: mdapi
+        namespace: nextcloud
+        job: nextcloud_orphaned_user_audit
+        kind: remnant
+        exported_namespace: monitoring
+      exp_annotations:
+        summary: "2 orphaned Nextcloud remnant(s) past the 365-day retention grace"
+        description: "Nextcloud data that outlived its LDAP account has passed the 365-day\ngrace (the own-domain tier of the 2026-11-06 mail decision, infra-az8.1).\nNext step: ask the user for approval, then erase. Nothing is erased\nautomatically.\n\nremnant = a Nextcloud user whose LDAP entry is gone (occ\nldap:show-remnants). It still owns its shares and DB rows; erase with\n`occ user:delete <uid>` once approved, after offering an export of its\nfiles.\nstray = a data-dir entry that belongs to no known user and holds at\nleast 1 MiB; its age is the directory mtime, a lower bound.\n\nNo names in these metrics or in the job log: each row in the run of\nf/probe/nextcloud_orphaned_user_audit at https://windmill.mdapi.ch/runs\nis a `FAIL PAST-GRACE ref=<sha256[:10]>` line. Resolve the ref on the\nnextcloud-aio-nextcloud pod against `occ ldap:show-remnants --json`\n(ocName) or `ls` of the data dir.\n"
+- name: zero-in-both-kinds-is-silent
+  interval: 1m
+  input_series:
+  - series: nextcloud_orphaned_past_grace{job="nextcloud_orphaned_user_audit",kind="remnant"}
+    values: '0x90'
+  - series: nextcloud_orphaned_past_grace{job="nextcloud_orphaned_user_audit",kind="stray"}
+    values: '0x90'
+  alert_rule_test:
+  - eval_time: 80m
+    groupname: app-batch-jobs.nextcloud-retention
+    alertname: NextcloudOrphanedPastGrace
+    exp_alerts: []

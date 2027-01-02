@@ -1,0 +1,96 @@
+## The jump seat's routine-read RBAC (infra-qo96q.1, 2026-12-18).
+##
+## The ServiceAccount lives in jump/jump-seat-read.yml; this bundle owns its
+## cluster-scoped bindings (jump/fleet.yaml pins `namespace:`, which makes Fleet
+## drop cluster-scoped objects silently — see jump-rbac/fleet.yaml).
+##
+## Why these roles and not `view`: on this cluster Harvester ships
+## harvesterhci.io:view labelled aggregate-to-view with secrets get/list/watch,
+## so `view` reads every Secret (infra-p6q07.3). k8s-mcp-read is our own
+## aggregation of the view roles with Harvester excluded by label, and
+## k8s-mcp-cluster-read is the explicit cluster-scoped remainder (nodes, PVs,
+## storage classes, CRDs, metrics, Harvester's non-secret reads, NADs,
+## VolumeSnapshots) — no nodes/proxy, no pods/exec. Reusing them keeps one
+## definition of "secret-free cluster read" for both the MCP server and the
+## seat's read context.
+##
+## jump-seat-read-extra adds read-only access to the CRD groups those two do not
+## aggregate (Fleet, Longhorn, CNPG, Calico, VolSync, Harvester upgrades) —
+## measured 2026-12-18 from 4 weeks of sessions: the top reads outside the core
+## API were gitrepo/bundle/bundledeployment, volumes.longhorn.io,
+## clusters.postgresql.cnpg.io, calico networkpolicies and upgrades.harvesterhci.io.
+## Deliberately absent: fleet contents (rendered bundle data),
+## clusterregistrationtokens (tokens) and every Secret.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jump-seat-read-extra
+rules:
+  - apiGroups: ["fleet.cattle.io"]
+    resources: ["bundledeployments", "bundles", "clustergroups", "clusters",
+                "clusterregistrations", "bundlenamespacemappings", "gitrepos",
+                "helmops", "imagescans", "policies", "schedules"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["longhorn.io"]
+    resources: ["backups", "backupvolumes", "backuptargets",
+                "backupbackingimages", "engines", "nodes", "orphans",
+                "recurringjobs", "replicas", "settings", "snapshots", "volumes",
+                "volumeattachments"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["clusters", "backups", "scheduledbackups", "poolers",
+                "databases", "clusterimagecatalogs", "imagecatalogs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["volsync.backube"]
+    resources: ["replicationsources", "replicationdestinations"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["crd.projectcalico.org"]
+    resources: ["networkpolicies", "globalnetworkpolicies", "networksets",
+                "globalnetworksets", "hostendpoints", "ippools", "ipamblocks",
+                "ipamconfigs", "ipamhandles", "ipreservations",
+                "clusterinformations", "felixconfigurations", "tiers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["harvesterhci.io"]
+    resources: ["addons", "upgrades", "versions", "upgradelogs", "blockdevices",
+                "lvmvolumegroups", "networkfilesystems", "resourcequotas",
+                "schedulevmbackups", "virtualmachineimagedownloaders"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jump-seat-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-read
+subjects:
+  - kind: ServiceAccount
+    name: jump-seat-read
+    namespace: jump
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jump-seat-read-cluster
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8s-mcp-cluster-read
+subjects:
+  - kind: ServiceAccount
+    name: jump-seat-read
+    namespace: jump
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: jump-seat-read-extra
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: jump-seat-read-extra
+subjects:
+  - kind: ServiceAccount
+    name: jump-seat-read
+    namespace: jump

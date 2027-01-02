@@ -1,0 +1,30 @@
+## The jump seat's routine-read identity (infra-qo96q.1, 2026-12-18).
+##
+## Agents read the cluster constantly (get/describe/logs/top), and until this
+## existed every read authenticated as jump/jump-seat-direct — cluster-admin —
+## because that was the kubeconfig's only direct-API identity. The read context
+## `mdapi-prod-read` in ~/.kube/config authenticates AS this ServiceAccount and
+## is the kubeconfig's default; `mdapi-prod-direct` stays cluster-admin and is
+## explicit for writes, exec, port-forward and secret reads.
+##
+## It holds no RBAC of its own here: jump-rbac/ binds it to the same
+## secret-free read roles k8s-mcp uses (k8s-mcp-read = view aggregated WITHOUT
+## harvester, whose role reads every Secret; k8s-mcp-cluster-read = nodes/PVs/
+## metrics and the rest of the cluster-scoped reads) plus jump-seat-read-extra
+## for the CRDs those do not cover (Fleet, Longhorn, CNPG, Calico, VolSync,
+## Harvester upgrades).
+##
+## No token Secret, on purpose (infra-p6q07.5, 2026-11-19): the kubeconfig
+## holds a BOUND token from the TokenRequest API, kept only on the seat's home
+## PVC, never in the cluster:
+##   kubectl -n jump create token jump-seat-read \
+##     --duration=$(( $(date -d 2099-01-01 +%s) - $(date +%s) ))s
+## To revoke every copy of the token, delete and recreate this ServiceAccount
+## (the ClusterRoleBindings bind it by name and survive).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: jump-seat-read
+  namespace: jump
+  labels:
+    app.mdapi.ch/component: seat

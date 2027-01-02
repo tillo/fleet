@@ -1,0 +1,63 @@
+# chassis.psu-headroom (infra-m42.15): the Gen8 nodes run 2x 460 W PSUs in Failover mode.
+# When the draw of both bays together goes above 440 W, a single PSU or PDU-feed loss would
+# leave the survivor near or past its rating. Normal draw (30-day max 409 W on 2026-12-29)
+# and one 2-minute burst stay silent; a sustained draw above 440 W pages once per node, and
+# so does a node already running on one bay.
+rule_files:
+- monitoring-rules/109-chassis-psu-headroom.yml
+evaluation_interval: 1m
+tests:
+- name: normal-draw-is-silent
+  interval: 2m
+  input_series:
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.170",bay="1"}', values: '205x20'}
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.170",bay="2"}', values: '204x20'}
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.181",bay="1"}', values: '220x20'}
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.181",bay="2"}', values: '220x20'}
+  alert_rule_test:
+  - {eval_time: 30m, groupname: chassis.psu-headroom, alertname: ChassisPsuRedundancyHeadroomLow, exp_alerts: []}
+- name: one-burst-is-silent
+  interval: 2m
+  input_series:
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.181",bay="1"}', values: '150x5 250 150x10'}
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.181",bay="2"}', values: '150x5 250 150x10'}
+  alert_rule_test:
+  - {eval_time: 12m, groupname: chassis.psu-headroom, alertname: ChassisPsuRedundancyHeadroomLow, exp_alerts: []}
+  - {eval_time: 20m, groupname: chassis.psu-headroom, alertname: ChassisPsuRedundancyHeadroomLow, exp_alerts: []}
+- name: sustained-peak-pages-per-node
+  interval: 2m
+  input_series:
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.181",bay="1"}', values: '240x20'}
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.181",bay="2"}', values: '235x20'}
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.182",bay="1"}', values: '150x20'}
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.182",bay="2"}', values: '150x20'}
+  alert_rule_test:
+  - {eval_time: 2m, groupname: chassis.psu-headroom, alertname: ChassisPsuRedundancyHeadroomLow, exp_alerts: []}
+  - eval_time: 10m
+    groupname: chassis.psu-headroom
+    alertname: ChassisPsuRedundancyHeadroomLow
+    exp_alerts:
+    - exp_labels: {instance: 192.168.1.181, service: chassis, severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "iLO 192.168.1.181 reports 475 W across both PSUs, above the 440 W N+1 tripwire"
+        description: "The Gen8 nodes (iLO .170 qui, .181 quo, .182 qua) each run 2x 460 W PSUs\n(HP 656362-B21) in Failover mode. Above 440 W a single PSU or PDU-feed loss leaves\nthe survivor near or past its rating, so the node can go down with it. Accepted risk\n(user decision 2026-12-26, infra-m42.15): this is the tripwire, not a fault. Check\nwhat drives the load (CI bursts, a rebuild) and whether it is becoming the norm;\nthe hardware answer is 750 W PSUs (HP 656363-B21).\n"
+- name: exactly-the-threshold-is-silent
+  interval: 2m
+  input_series:
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.170",bay="1"}', values: '220x20'}
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.170",bay="2"}', values: '220x20'}
+  alert_rule_test:
+  - {eval_time: 30m, groupname: chassis.psu-headroom, alertname: ChassisPsuRedundancyHeadroomLow, exp_alerts: []}
+- name: node-on-one-bay-still-counts-its-load
+  interval: 2m
+  input_series:
+  - {series: 'cpqHeFltTolPowerSupplyCapacityUsed{job="ilo_snmp",instance="192.168.1.170",bay="1"}', values: '450x20'}
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: chassis.psu-headroom
+    alertname: ChassisPsuRedundancyHeadroomLow
+    exp_alerts:
+    - exp_labels: {instance: 192.168.1.170, service: chassis, severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "iLO 192.168.1.170 reports 450 W across both PSUs, above the 440 W N+1 tripwire"
+        description: "The Gen8 nodes (iLO .170 qui, .181 quo, .182 qua) each run 2x 460 W PSUs\n(HP 656362-B21) in Failover mode. Above 440 W a single PSU or PDU-feed loss leaves\nthe survivor near or past its rating, so the node can go down with it. Accepted risk\n(user decision 2026-12-26, infra-m42.15): this is the tripwire, not a fault. Check\nwhat drives the load (CI bursts, a rebuild) and whether it is becoming the norm;\nthe hardware answer is 750 W PSUs (HP 656363-B21).\n"

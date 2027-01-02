@@ -1,0 +1,65 @@
+## Ceph OSD primary affinity drifted back onto the DRAM-less consumer SSDs (infra-r9mzd.208).
+##
+## `ceph osd primary-affinity osd.N 0` (infra-r9mzd.19) steers PG primary (read) traffic
+## off the slow DRAM-less OSDs onto the fast TEAM primaries. The value lives only in the
+## OSD map: Rook has no field for it, and a RECREATED OSD comes back at 1. The 11-12
+## rebuild (infra-r9mzd.20) wiped the 11-04 setting silently and 500/1065 PGs had a slow
+## primary again for 11 days until someone noticed on 11-23.
+##
+## Source: f/probe/ceph_primary_affinity (hourly, `heal` worker) reads `ceph osd tree -f
+## json` in the toolbox and pushes ceph_osd_primary_affinity{ceph_daemon,tier} and
+## ceph_osd_crush_weight{ceph_daemon}. The slow set is defined ONLY in that probe
+## (SLOW_OSDS, tier="slow"); this file names no OSD id.
+##
+## `and on (ceph_daemon) ceph_osd_crush_weight > 0`: an OSD at CRUSH weight 0 holds no
+## PGs, so its affinity steers nothing yet (osd.10 sits there until its sanitize,
+## infra-tmore.18). The alert starts firing the moment the OSD is weighted in, before
+## the fill puts reads on it.
+##
+## Severity warning (internal Storage component): not an outage; reads degrade under
+## write load until the affinity is set back. Fix is one command per OSD, one host at a
+## time, and it does not auto-resolve by itself — a human has to act or explain.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-ceph-osd-primary-affinity
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-ceph-osd-primary-affinity
+    rules:
+    - alert: CephSlowOSDPrimaryAffinity
+      expr: |
+        (ceph_osd_primary_affinity{tier="slow"} > 0)
+        and on (ceph_daemon) (ceph_osd_crush_weight > 0)
+      for: 15m
+      labels:
+        service: 'ceph'
+        namespace: 'rook-ceph'
+        severity: warning
+        component: Storage
+        team: mdapi
+      annotations:
+        summary: 'Ceph slow OSD {{ $labels.ceph_daemon }} is a PG primary again (primary_affinity {{ $value }})'
+        description: |
+          {{ $labels.ceph_daemon }} is one of the DRAM-less consumer-SSD OSDs and its primary_affinity is {{ $value }} while it holds PGs (crush_weight > 0): PG primary reads are landing on a slow drive again, the cause of the cluster-wide IO stalls of 10-29..11-01 (infra-r9mzd.9/.19). The usual cause is a recreated OSD: a new OSD starts at affinity 1 and Rook does not manage the field.
+          Check: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd tree -f json  (the OSD's primary_affinity).
+          Fix, one host at a time: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph osd primary-affinity {{ $labels.ceph_daemon }} 0
+          Then confirm the slow-primary PG count fell back (ceph pg dump pgs_brief) and this alert clears on the next probe run. Probe: f/probe/ceph_primary_affinity.
+    - alert: CephPrimaryAffinityProbeFailing
+      expr: ceph_primary_affinity_probe_success == 0
+      for: 30m
+      labels:
+        service: 'ceph'
+        namespace: 'rook-ceph'
+        severity: warning
+        component: Storage
+        team: mdapi
+      annotations:
+        summary: 'f/probe/ceph_primary_affinity failed for 30 min: no primary-affinity guard'
+        description: |
+          The hourly probe could not read `ceph osd tree -f json` from the rook-ceph-tools pod, so no affinity reading exists (its gauges were cleared) and CephSlowOSDPrimaryAffinity is blind.
+          Usual causes: the toolbox pod is down (cluster alerts cover it), a slow-set OSD id is absent from the map because it was recreated under a new id (update SLOW_OSDS in the probe), or the heal worker SA lost its rook-ceph pods/exec grant (heal-ceph-exec-pin allows `ceph osd tree -f json`).
+          Read the last job log in Windmill (script f/probe/ceph_primary_affinity).

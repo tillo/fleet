@@ -1,0 +1,109 @@
+# VolSyncSourceNeverSynced (infra-6i2.1, 2026-12-29): vaultwarden-data was created at
+# 00:04Z and had no lastSyncTime until 11:17Z (restic Secret missing, then the mover pod
+# refused by PSA restricted). The Overdue rules read nextSyncTime, which a never-synced
+# source lacks, so they had nothing to judge. This rule judges the source by its age.
+# vmalert-tool's clock starts at 2000-01-01T00:00:00Z = 946684800, so a creation
+# timestamp of 946684800 means "created at eval_time 0".
+rule_files:
+- monitoring-rules/31-volsync.yml
+evaluation_interval: 5m
+tests:
+- name: a-new-source-with-no-sync-warns-after-2h-and-pages-after-12h
+  interval: 5m
+  input_series:
+  - series: volsync_rs_created_timestamp_seconds{obj_namespace="vaultwarden",obj_name="vaultwarden-data"}
+    values: '946684800x200'
+  # An old source that syncs normally must never fire.
+  - series: volsync_rs_created_timestamp_seconds{obj_namespace="paperless",obj_name="paperless-data-ceph"}
+    values: '946684800x200'
+  - series: volsync_rs_last_sync_timestamp_seconds{obj_namespace="paperless",obj_name="paperless-data-ceph"}
+    values: '946684800+300x200'
+  - series: volsync_restic_stale_lock_last_run_timestamp_seconds
+    values: '946684800+300x200'
+  alert_rule_test:
+  - eval_time: 2h10m
+    groupname: volsync-backups
+    alertname: VolSyncSourceNeverSynced
+    exp_alerts: []
+  - eval_time: 2h20m
+    groupname: volsync-backups
+    alertname: VolSyncSourceNeverSynced
+    exp_alerts:
+    - exp_labels:
+        alertgroup: volsync-backups
+        obj_namespace: vaultwarden
+        obj_name: vaultwarden-data
+        service: volsync
+        namespace: vaultwarden
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: include
+      exp_annotations:
+        summary: "VolSync source has never synced: vaultwarden/vaultwarden-data"
+        description: "ReplicationSource vaultwarden/vaultwarden-data was created 2h 20m 0s ago and has no lastSyncTime: its volume has no backup at all. Usual causes: the restic repository Secret does not exist (controller log \"Restic config secret does not exist\"), or the mover pod is refused (`kubectl -n vaultwarden describe job volsync-src-vaultwarden-data`, FailedCreate, e.g. PSA restricted needs runAsNonRoot + seccompProfile in moverSecurityContext). A first sync of a very large volume can take longer than 2h: if a volsync-src pod is Running, this clears when that sync completes."
+  - eval_time: 12h
+    groupname: volsync-backups
+    alertname: VolSyncSourceNeverSyncedSustained
+    exp_alerts: []
+  - eval_time: 12h20m
+    groupname: volsync-backups
+    alertname: VolSyncSourceNeverSyncedSustained
+    exp_alerts:
+    - exp_labels:
+        alertgroup: volsync-backups
+        obj_namespace: vaultwarden
+        obj_name: vaultwarden-data
+        service: volsync
+        namespace: vaultwarden
+        severity: critical
+        team: mdapi
+        component: Backups
+        statuspage: include
+      exp_annotations:
+        summary: "VolSync source has never synced in >12h: vaultwarden/vaultwarden-data"
+        description: "ReplicationSource vaultwarden/vaultwarden-data was created 12h 20m 0s ago and has never completed a sync, so no restore point of this volume exists. Check that the restic Secret exists and `kubectl -n vaultwarden describe job volsync-src-vaultwarden-data` for refused pods."
+- name: the-first-sync-clears-it
+  interval: 5m
+  input_series:
+  - series: volsync_rs_created_timestamp_seconds{obj_namespace="vaultwarden",obj_name="vaultwarden-data"}
+    values: '946684800x100'
+  - series: volsync_rs_last_sync_timestamp_seconds{obj_namespace="vaultwarden",obj_name="vaultwarden-data"}
+    values: '_x36 946695600x64'
+  - series: volsync_restic_stale_lock_last_run_timestamp_seconds
+    values: '946684800+300x100'
+  alert_rule_test:
+  - eval_time: 2h50m
+    groupname: volsync-backups
+    alertname: VolSyncSourceNeverSynced
+    exp_alerts:
+    - exp_labels:
+        alertgroup: volsync-backups
+        obj_namespace: vaultwarden
+        obj_name: vaultwarden-data
+        service: volsync
+        namespace: vaultwarden
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: include
+      exp_annotations:
+        summary: "VolSync source has never synced: vaultwarden/vaultwarden-data"
+        description: "ReplicationSource vaultwarden/vaultwarden-data was created 2h 50m 0s ago and has no lastSyncTime: its volume has no backup at all. Usual causes: the restic repository Secret does not exist (controller log \"Restic config secret does not exist\"), or the mover pod is refused (`kubectl -n vaultwarden describe job volsync-src-vaultwarden-data`, FailedCreate, e.g. PSA restricted needs runAsNonRoot + seccompProfile in moverSecurityContext). A first sync of a very large volume can take longer than 2h: if a volsync-src pod is Running, this clears when that sync completes."
+  - eval_time: 3h10m
+    groupname: volsync-backups
+    alertname: VolSyncSourceNeverSynced
+    exp_alerts: []
+- name: a-stale-exporter-stays-silent-instead-of-guessing
+  interval: 5m
+  input_series:
+  - series: volsync_rs_created_timestamp_seconds{obj_namespace="vaultwarden",obj_name="vaultwarden-data"}
+    values: '946684800x100'
+  # The heal last pushed at eval_time 0 and never again.
+  - series: volsync_restic_stale_lock_last_run_timestamp_seconds
+    values: '946684800x100'
+  alert_rule_test:
+  - eval_time: 3h
+    groupname: volsync-backups
+    alertname: VolSyncSourceNeverSynced
+    exp_alerts: []

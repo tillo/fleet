@@ -1,0 +1,131 @@
+# DNS over HTTPS for clients that browse THROUGH jump (user decision 2026-12-26).
+# Firefox on vm-fivephon-mda reaches the web via the jump-rev SOCKS forward; with this
+# resolver it resolves names itself and sees what jump sees — cluster.local and the
+# split-horizon answers — so Flagfox and friends get an IP. Backend is cluster CoreDNS
+# (the kube-dns Service), NOT the LAN resolvers: this is for jump-proxied clients only,
+# and Unbound/Technitium stay separate on purpose.
+#   URL:      https://doh.jump.mdapi.ch/dns-query   (no public record: clients bootstrap
+#             to the ClusterIP; Firefox sets network.trr.bootstrapAddr)
+#   Exposure: ClusterIP only, and the Calico fence below admits only the jump-bastion pod.
+# Test: tests/test_jump_doh_resolver.py
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: doh-jump-mdapi-ch
+  namespace: jump
+spec:
+  dnsNames:
+    - doh.jump.mdapi.ch
+  issuerRef:
+    kind: ClusterIssuer
+    name: letsencrypt-prod
+  secretName: doh-jump-mdapi-ch-tls
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: doh-resolver
+  namespace: jump
+data:
+  # https:// = DoH on /dns-query. One forward, to cluster CoreDNS: it answers
+  # cluster.local itself and sends the rest the way every pod resolves (split horizon
+  # first). forward names the Service IP, so the pod never needs its own resolv.conf.
+  # 8443 because the pod is non-root; the Service publishes it on 443.
+  Corefile: |
+    https://.:8443 {
+        tls /tls/tls.crt /tls/tls.key
+        forward . 10.53.0.10
+        cache 30
+        errors
+        log
+        health :8080
+        reload
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: doh-resolver
+  namespace: jump
+  labels: { app: doh-resolver }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: doh-resolver }
+  template:
+    metadata:
+      labels: { app: doh-resolver }
+      annotations:
+        reloader.stakater.com/auto: "true"   # cert renewal -> new pod reads the new key
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: coredns
+          image: docker.io/coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+          imagePullPolicy: IfNotPresent
+          args: [-conf, /etc/coredns/Corefile]
+          ports:
+            - { name: doh, containerPort: 8443, protocol: TCP }
+          readinessProbe:
+            httpGet: { path: /health, port: 8080 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: 8080 }
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            # The image ships /coredns with file capability cap_net_bind_service; with
+            # drop ALL alone the kernel refuses the exec (EPERM). Upstream adds it back too.
+            capabilities: { drop: [ALL], add: [NET_BIND_SERVICE] }
+          volumeMounts:
+            - { name: config, mountPath: /etc/coredns, readOnly: true }
+            - { name: tls, mountPath: /tls, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: doh-resolver }
+        - name: tls
+          secret: { secretName: doh-jump-mdapi-ch-tls }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: doh-resolver
+  namespace: jump
+spec:
+  type: ClusterIP
+  selector: { app: doh-resolver }
+  ports:
+    - { name: doh, port: 443, targetPort: doh, protocol: TCP }
+---
+# Ingress fence: only the bastion (where the SOCKS forward lands) may query it.
+# Order 500; ends in Log + Deny so a block is answerable in netpol_flows.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.doh-resolver
+  namespace: jump
+spec:
+  order: 500
+  selector: app == "doh-resolver"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app == "jump-bastion"
+      destination:
+        # The container port: Calico matches after the Service DNAT (443 -> 8443).
+        ports: [8443]
+    - action: Log
+    - action: Deny

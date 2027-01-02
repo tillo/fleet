@@ -1,0 +1,72 @@
+# CephHealthWarning (o2 row infra-kijjs, infra-r9mzd.242): pages only when a real,
+# unmuted, non-scrub health check holds HEALTH_WARN. The three AUTH_INSECURE_* checks
+# are muted on this cluster, so ceph_health_status ignores them, but the mgr exporter
+# still reports them as ceph_health_detail == 1. They must not count as the non-scrub
+# reason, or a scrub-only HEALTH_WARN pages despite the rule's own comment.
+rule_files:
+- monitoring-rules/30-ceph.yml
+evaluation_interval: 1m
+tests:
+- name: scrub-only-warn-with-muted-auth-checks-stays-silent
+  interval: 1m
+  input_series:
+  - series: ceph_health_status{cluster="rook-ceph",namespace="rook-ceph"}
+    values: '1x30'
+  - series: ceph_health_detail{name="PG_NOT_DEEP_SCRUBBED",severity="HEALTH_WARN"}
+    values: '1x30'
+  - series: ceph_health_detail{name="AUTH_INSECURE_CLIENT_KEY_TYPE",severity="HEALTH_WARN"}
+    values: '1x30'
+  - series: ceph_health_detail{name="AUTH_INSECURE_KEYS_ALLOWED",severity="HEALTH_WARN"}
+    values: '1x30'
+  - series: ceph_health_detail{name="AUTH_INSECURE_KEYS_CREATABLE",severity="HEALTH_WARN"}
+    values: '1x30'
+  - series: ceph_health_detail{name="OSD_DOWN",severity="HEALTH_WARN"}
+    values: '0x30'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: cluster health
+    alertname: CephHealthWarning
+    exp_alerts: []
+
+- name: real-check-beside-muted-auth-checks-fires-after-15m
+  interval: 1m
+  input_series:
+  - series: ceph_health_status{cluster="rook-ceph",namespace="rook-ceph"}
+    values: '1x30'
+  - series: ceph_health_detail{name="OSD_DOWN",severity="HEALTH_WARN"}
+    values: '1x30'
+  - series: ceph_health_detail{name="AUTH_INSECURE_CLIENT_KEY_TYPE",severity="HEALTH_WARN"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: cluster health
+    alertname: CephHealthWarning
+    exp_alerts: []
+  - eval_time: 20m
+    groupname: cluster health
+    alertname: CephHealthWarning
+    exp_alerts:
+    - exp_labels:
+        cluster: rook-ceph
+        namespace: rook-ceph
+        service: ceph
+        severity: warning
+        type: ceph_default
+        team: mdapi
+        component: Storage
+      exp_annotations:
+        description: The cluster state has been HEALTH_WARN for more than 15 minutes on cluster rook-ceph, and the cause is NOT just scrub staleness. Please check 'ceph health detail' for more information.
+        summary: Ceph is in the WARNING state on cluster rook-ceph
+
+- name: health-ok-with-muted-auth-checks-stays-silent
+  interval: 1m
+  input_series:
+  - series: ceph_health_status{cluster="rook-ceph",namespace="rook-ceph"}
+    values: '0x30'
+  - series: ceph_health_detail{name="AUTH_INSECURE_CLIENT_KEY_TYPE",severity="HEALTH_WARN"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: cluster health
+    alertname: CephHealthWarning
+    exp_alerts: []

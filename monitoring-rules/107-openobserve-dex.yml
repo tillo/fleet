@@ -1,0 +1,37 @@
+## openobserve/dex availability (infra-3av5). Dex is the only SSO path into OpenObserve
+## (logs.mdapi.ch -> Dex -> Keycloak o2-dex). One replica, memory storage. While it is down,
+## SSO sign-in fails, and root native login is the only way in, so warning tier.
+## Selector names the Deployment (alert-coverage contract, f/probe/alert_coverage_check).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: openobserve-dex
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: openobserve-dex.rules
+      rules:
+        - alert: OpenObserveDexUnavailable
+          expr: |
+            ( kube_deployment_spec_replicas{namespace="openobserve", deployment="dex"}
+              - kube_deployment_status_replicas_available{namespace="openobserve", deployment="dex"}
+            ) > 0
+          ## A reschedule plus a zot pull fits well inside 15m.
+          for: 15m
+          labels:
+            service: openobserve-dex
+            ## operator-only sign-in path; nothing visitor-facing depends on it
+            severity: warning
+            component: Platform
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "openobserve/dex unavailable: O2 SSO sign-in is down"
+            description: |
+              Dex has no available replica, so SSO sign-in to logs.mdapi.ch fails.
+              Root native login still works (O2_DEX_NATIVE_LOGIN_ENABLED). Check:
+                kubectl --context mdapi-prod-direct -n openobserve describe pod -l app=dex
+                kubectl --context mdapi-prod-direct -n openobserve logs deploy/dex --tail=50
+              Secrets: ExternalSecret dex (Akeyless /mdapi/openobserve/dex/*).

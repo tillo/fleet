@@ -1,0 +1,94 @@
+## Kyverno exception register (epic infra-yo6x7, phase 4 / infra-yo6x7.4).
+##
+## A Kyverno PolicyException is an accepted false positive or risk, granted by an MR in
+## kyverno-mdapi/exceptions/ for at most 180 days. Kyverno cannot expire one itself, so
+## f/security/kyverno_exception_register (daily 06:20 Zurich) publishes when each one
+## stops applying and opens the MR that deletes an expired file. These alerts watch that
+## loop: warn before the date, and complain when the date passed and it still applies,
+## when one was applied by hand, or when the register cannot be read.
+##
+## Gauges come through the Pushgateway, so they carry namespace="monitoring"; each rule
+## drops that label (`max without (namespace)`) and sets namespace: kyverno, where O2
+## groups the Kyverno incidents — no exported_namespace=monitoring noise on the alert. Staleness of the job
+## itself is BatchJobStale's (the cadence map reads the schedule).
+## Tests: tests/rules/kyverno-exceptions.test.yml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: kyverno-exceptions
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-security.kyverno-exceptions
+    rules:
+
+    - alert: KyvernoExceptionExpiresSoon
+      expr: |
+        (max without (namespace) (kyverno_exception_expires_timestamp_seconds) - time()) <= 14 * 86400
+          and (max without (namespace) (kyverno_exception_expires_timestamp_seconds) - time()) > 0
+      labels:
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "Kyverno exception {{ $labels.name }} stops applying within 14 days ({{ $labels.bead }})"
+        description: |
+          Renew it with a new MR in fleet kyverno-mdapi/exceptions/{{ $labels.name }}.yml (new granted and
+          expires, at most 180 days), or let it lapse: on the day after its expires date
+          f/security/kyverno_exception_register opens the MR that deletes it.
+
+    ## The removal MR opens at the next 06:20 run after the date; a day later it should
+    ## have merged and the series gone with the object.
+    - alert: KyvernoExceptionExpiredStillLive
+      expr: |
+        time() - max without (namespace) (kyverno_exception_expires_timestamp_seconds) > 86400
+      labels:
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "Kyverno exception {{ $labels.name }} expired but is still applied"
+        description: |
+          Its removal MR has not landed. Find it in fleet (branch kyverno-exception-expiry/...)
+          and the last run of f/security/kyverno_exception_register; merge it, or renew the
+          exception by MR.
+
+    - alert: KyvernoExceptionNotRegistered
+      expr: |
+        max without (namespace) (kyverno_exception_invalid) == 1
+      for: 1h
+      labels:
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "Kyverno exception {{ $labels.name }} is live without the register's annotations"
+        description: |
+          No readable mdapi.ch/exception-expires: it was applied by hand, never granted by an
+          MR, and nothing will ever expire it. Delete it, or grant it properly in fleet
+          kyverno-mdapi/exceptions/{{ $labels.name }}.yml.
+
+    - alert: KyvernoExceptionRegisterBroken
+      expr: |
+        max without (namespace) (kyverno_exception_register_check_ok) == 0
+      for: 30m
+      labels:
+        namespace: kyverno
+        service: kyverno
+        severity: warning
+        team: mdapi
+        component: Security
+      annotations:
+        summary: "Kyverno exception register could not be read"
+        description: |
+          f/security/kyverno_exception_register failed to list the PolicyExceptions or the
+          fleet register: expiry is not being enforced and the expiry gauges are absent, not
+          zero. Read the job's last run in Windmill.

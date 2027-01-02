@@ -1,0 +1,61 @@
+# infra-8lp51: on 2026-11-27 the Harvester upgrade halted the rancher-mgmt VMs by
+# design, the mgmt API answered "No route to host", and f/probe/pvc_backup_coverage
+# (daily 07:35Z) counted all three rancher-mgmt-<N>-etcd PVCs as having NO backup
+# story, so PvcBackupUncovered fired for the 24 h until the next run. The probe now
+# reports that state as UNVERIFIED (pvc_backup_etcd_snapshot_check_ok == 0), not as
+# uncovered. A single failed daily run is a maintenance window, already paged by
+# RancherMgmtVMNotRunning; two consecutive failed runs (> 25 h) mean the check itself
+# is broken (token, RBAC, API) and the etcd backups are unwatched.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 10m
+tests:
+- name: one-failed-daily-run-is-silent
+  interval: 10m
+  input_series:
+  - series: pvc_backup_etcd_snapshot_check_ok{job="pvc_backup_coverage",namespace="monitoring"}
+    values: 1x150 0x143 1x36
+  alert_rule_test:
+  - eval_time: 48h
+    groupname: app-batch-jobs.pvc-backup-coverage
+    alertname: PvcBackupEtcdCheckFailed
+    exp_alerts: []
+  - eval_time: 54h
+    groupname: app-batch-jobs.pvc-backup-coverage
+    alertname: PvcBackupEtcdCheckFailed
+    exp_alerts: []
+- name: two-consecutive-failed-runs-warn
+  interval: 10m
+  input_series:
+  - series: pvc_backup_etcd_snapshot_check_ok{job="pvc_backup_coverage",namespace="monitoring"}
+    values: 1x150 0x180
+  alert_rule_test:
+  - eval_time: 49h
+    groupname: app-batch-jobs.pvc-backup-coverage
+    alertname: PvcBackupEtcdCheckFailed
+    exp_alerts: []
+  - eval_time: 51h
+    groupname: app-batch-jobs.pvc-backup-coverage
+    alertname: PvcBackupEtcdCheckFailed
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: pvc-backups
+        component: Storage
+        team: mdapi
+        namespace: rancher-mgmt
+        job: pvc_backup_coverage
+        exported_namespace: monitoring
+      exp_annotations:
+        summary: "rancher-mgmt etcd snapshot inventory unreadable for 2 probe runs — mgmt etcd backups unverified"
+        description: "f/probe/pvc_backup_coverage could not list etcdsnapshotfiles on the\nmgmt cluster on two consecutive daily runs, so the rancher-mgmt-<N>-etcd\nPVCs are UNVERIFIED (not counted by PvcBackupUncovered). One failed run\nis a mgmt maintenance window (RancherMgmtVMNotRunning pages that); two\nmean the check itself is broken. Read the run log line\n\"ETCD SNAPSHOT CHECK BROKEN\" for the error, then check the probe's\nmgmt kubeconfig/token and RBAC on k3s.cattle.io etcdsnapshotfiles.\n"
+- name: healthy-check-is-silent
+  interval: 10m
+  input_series:
+  - series: pvc_backup_etcd_snapshot_check_ok{job="pvc_backup_coverage",namespace="monitoring"}
+    values: 1x330
+  alert_rule_test:
+  - eval_time: 55h
+    groupname: app-batch-jobs.pvc-backup-coverage
+    alertname: PvcBackupEtcdCheckFailed
+    exp_alerts: []

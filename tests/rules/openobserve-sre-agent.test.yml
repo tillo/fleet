@@ -1,0 +1,51 @@
+# openobserve/o2-sre-agent availability (o2 infra-pkafi): O2SreAgentUnavailable.
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/110-openobserve-sre-agent.yml
+evaluation_interval: 1m
+tests:
+# The replica is lost at t=5m: quiet for the 20m hold, then a warning.
+- name: lost-replica-warns-after-20m
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="openobserve",deployment="o2-sre-agent"}
+    values: '1x40'
+  - series: kube_deployment_status_replicas_available{namespace="openobserve",deployment="o2-sre-agent"}
+    values: '1x5 0x35'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: openobserve-sre-agent.rules
+    alertname: O2SreAgentUnavailable
+    exp_alerts: []
+  - eval_time: 30m
+    groupname: openobserve-sre-agent.rules
+    alertname: O2SreAgentUnavailable
+    exp_alerts:
+    - exp_labels:
+        namespace: openobserve
+        deployment: o2-sre-agent
+        service: openobserve-sre-agent
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "openobserve/o2-sre-agent unavailable: O2 incident RCA is not running"
+        description: "The O2 SRE agent has no available replica, so every O2 incident RCA run fails\n(\"o2-ai ... is unreachable\") and incidents arrive with no analysis.\nAlerting and incident correlation are unaffected. Check:\n  kubectl --context mdapi-prod-direct -n openobserve describe pod -l app=o2-sre-agent\n  kubectl --context mdapi-prod-direct -n openobserve logs deploy/o2-sre-agent --previous --tail=50\nA crash loop right after an image bump is the known shape (v1.3.0, fleet !4750).\n"
+# A healthy replica stays quiet; so does another namespace's o2-sre-agent.
+- name: healthy-is-quiet
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="openobserve",deployment="o2-sre-agent"}
+    values: '1x40'
+  - series: kube_deployment_status_replicas_available{namespace="openobserve",deployment="o2-sre-agent"}
+    values: '1x40'
+  - series: kube_deployment_spec_replicas{namespace="other",deployment="o2-sre-agent"}
+    values: '1x40'
+  - series: kube_deployment_status_replicas_available{namespace="other",deployment="o2-sre-agent"}
+    values: '0x40'
+  alert_rule_test:
+  - eval_time: 35m
+    groupname: openobserve-sre-agent.rules
+    alertname: O2SreAgentUnavailable
+    exp_alerts: []

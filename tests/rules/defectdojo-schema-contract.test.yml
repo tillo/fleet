@@ -1,0 +1,49 @@
+# DefectDojoSchemaContractBroken: f/security/defectdojo_metrics reads DefectDojo's tables
+# and checks its column contract first (f/security/defectdojo_db). A failed contract is
+# structural (an upgrade renamed/dropped a column, or a grant is missing), not flaky, so
+# ONE failed run pages, within the 5 min a push takes to be scraped.
+rule_files:
+- monitoring-rules/78-defectdojo.yml
+evaluation_interval: 1m
+tests:
+- name: a-held-contract-is-silent
+  interval: 1m
+  input_series:
+  - series: defectdojo_schema_contract_ok{job="defectdojo_metrics"}
+    values: 1+0x60
+  alert_rule_test:
+  - eval_time: 60m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoSchemaContractBroken
+    exp_alerts: []
+- name: one-broken-contract-pages
+  interval: 1m
+  input_series:
+  - series: defectdojo_schema_contract_ok{job="defectdojo_metrics"}
+    values: 1+0x10 0+0x30
+  alert_rule_test:
+  - eval_time: 13m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoSchemaContractBroken
+    exp_alerts: []
+  - eval_time: 17m
+    groupname: app-defectdojo.record
+    alertname: DefectDojoSchemaContractBroken
+    exp_alerts:
+    - exp_labels:
+        alertgroup: app-defectdojo.record
+        alertname: DefectDojoSchemaContractBroken
+        job: defectdojo_metrics
+        service: defectdojo
+        severity: warning
+        component: Security
+        team: mdapi
+      exp_annotations:
+        summary: "A DefectDojo column the SQL readers depend on is gone or ungranted"
+        description: |
+          f/security/defectdojo_metrics stopped before querying: a column in its
+          CONTRACT is not selectable by its login (dd_metrics). Either a DefectDojo
+          upgrade renamed, dropped or retyped it (the CI gate defectdojo-sql-contract
+          should have caught that; read its job on the upgrade MR) or a GRANT was
+          never run (a fresh initdb). The Windmill job's error names the columns.
+          The GRANTs are listed in fleet defectdojo-mdapi/defectdojo-pg.yml.

@@ -1,0 +1,73 @@
+# ENFORCING ingress fence for vmsingle-mdapi, the metrics store (bead infra-k1h9o; infra-92dar
+# baseline: every data store is fenced). Replaces learn.vmsingle-mdapi.
+# Why: :8429 has no credential on the read path; vmauth-vmsingle is the authenticated front
+# (vmsingle-admin-authkey-es.yml). Without a fence any pod reads every series.
+# Learn window 2026-12-16 22Z -> 2026-12-26 04Z (213 h; journald suppression 0 on qui/quo/qua),
+# attributed with replayed node-hours dropped (~/vmsingle-openobserve-netpol-analysis-20261226.md).
+# Callers seen, each backed by config, the same set in both halves of the window:
+#   vmauth-vmsingle (every read and write front), vmagent-mdapi (scrape + write),
+#   jump-bastion (seat queries), akeyless-pg-bridge (the CM-VM's producers MASQUERADEd
+#   through the WireGuard bridge onto ClusterIPs, reconnecting at each vmsingle restart).
+# Not seen but declared: the API-server service proxy the monitoring runbooks use
+# (`kubectl get --raw .../services/vmsingle-mdapi:8429/proxy/...`) arrives from a control-plane
+# node's flannel.1 address (10.52.N.0). Kubelet probes are host -> local workload, not policed.
+# One-hour bursts at pod moves (12-19 09Z, 12-22 20Z, 12-23 05Z) were pod-IP reuse, not callers.
+# Order 500; ends in Log + Deny so a block is answerable in netpol_flows.
+# Revert: git revert (Fleet re-creates the object; a kubectl delete buys ~90 s).
+# Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.vmsingle-mdapi
+  namespace: monitoring
+spec:
+  order: 500
+  selector: app.kubernetes.io/name == "vmsingle" && app.kubernetes.io/instance == "mdapi"
+  types:
+    - Ingress
+  ingress:
+    # vmauth front (every read and write).
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app.kubernetes.io/name == "vmauth" && app.kubernetes.io/instance == "vmsingle"
+      destination:
+        ports: [8429]
+    # vmagent (scrape + write).
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app.kubernetes.io/name == "vmagent" && app.kubernetes.io/instance == "mdapi"
+      destination:
+        ports: [8429]
+    # The jump seat.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "jump"
+        selector: app == "jump-bastion"
+      destination:
+        ports: [8429]
+    # CM-VM producers through the WireGuard bridge (MASQUERADE to the bridge pod IP).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "akeyless-pg-bridge"
+        selector: app == "akeyless-pg-bridge"
+      destination:
+        ports: [8429]
+    # API-server service proxy from the control-plane nodes (qui, quo, qua flannel.1).
+    - action: Allow
+      protocol: TCP
+      source:
+        nets: [10.52.0.0/32, 10.52.1.0/32, 10.52.2.0/32]
+      destination:
+        ports: [8429]
+    # Edge DAST probes every database port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

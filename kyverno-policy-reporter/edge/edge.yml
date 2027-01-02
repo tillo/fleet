@@ -1,0 +1,74 @@
+# policy-reporter.mdapi.ch on the Envoy edge (eg-edge/edge, infra-qwet.18 pilot).
+# The chart renders the HTTPRoute policy-reporter-ui (../values.yml ui.httproute); this
+# sub-bundle holds what the chart cannot: the listener, the admin SSO gate and the
+# SSO-redirect + frame-guard Lua, copied from what tools/edge_host.py writes for
+# vmalert.mdapi.ch (same gate, same annotations). Its own bundle because Fleet ignores
+# raw manifests beside a chart (tests/test_no_raw_manifest_beside_a_chart.py).
+# Rollback: revert the MR (route AND listener); with no listener the edge hands the host
+# back to nginx. Disabling only the route leaves the listener answering 404.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: policy-reporter
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: edge
+    namespace: eg-edge
+  listeners:
+  - name: policy-reporter
+    protocol: HTTPS
+    port: 443
+    hostname: policy-reporter.mdapi.ch
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: policy-reporter-cert
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: policy-reporter-ui
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: policy-reporter-ui
+  extAuth:
+    headersToExtAuth:
+    - cookie
+    - accept
+    - x-auth-request-redirect
+    http:
+      backendRefs:
+      - name: oauth2-proxy-admin
+        namespace: oauth2-proxy
+        port: 80
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: policy-reporter-ui-sso-redirect
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: policy-reporter-ui
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_request(request_handle)\n  local h = request_handle:headers()\n\
+      \  local host, path = h:get(\":authority\"), h:get(\":path\")\n  if host ~= nil and\
+      \ path ~= nil then\n    h:replace(\"x-auth-request-redirect\", \"https://\" .. host\
+      \ .. path)\n  end\nend\n"
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n\
+      \  if h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"content-security-policy\"\
+      )\n  if csp ~= nil and string.find(string.lower(csp), \"frame-ancestors\", 1, true)\
+      \ then return end\n  h:add(\"x-frame-options\", \"SAMEORIGIN\")\nend\n"

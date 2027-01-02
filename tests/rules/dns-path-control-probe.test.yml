@@ -1,0 +1,137 @@
+# The mail IP-literal control probe (infra-r9mzd.123, 2026-12-06): mail-control
+# reaches the docker-mailserver ClusterIP with no DNS lookup, so a green control
+# next to failing hostname probes means the name-resolution path is broken.
+# These cases pin three rules: the control never counts as a component fault, a
+# green control does not mute the per-port Mail page, and a control that stops
+# answering warns instead of rotting silently.
+rule_files:
+- monitoring-rules/11-blackbox-alerts.yml
+evaluation_interval: 1m
+tests:
+# A control probe failing on its own must not raise any probe-fault alert; the
+# only alert is the control's own staleness guard, after 30m.
+- name: control-probe-failing-alone-raises-only-the-control-staleness-warning
+  interval: 1m
+  input_series:
+  - series: probe_success{probe="submissions-control",instance="10.53.115.160:465",job="mail-control"}
+    values: 1x2 0x80
+  alert_rule_test:
+  - eval_time: 35m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeControlFailing
+    exp_alerts:
+    - exp_labels:
+        component: Mail
+        service: mail-control
+        severity: warning
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: 'Mail control probe failing for 30m: check the ClusterIP target'
+        description: "mail-control has been below 80% for 30m. Either the mail server is\nreally unreachable by IP (the per-port alert covers that) or the\ncontrol target is stale, for example because the docker-mailserver\nService was recreated and its ClusterIP changed. Compare with:\n  kubectl --context mdapi-prod-direct -n mail get svc docker-mailserver\n"
+  - eval_time: 35m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeFailing
+    exp_alerts: []
+  - eval_time: 35m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbesWidespreadFailing
+    exp_alerts: []
+  - eval_time: 35m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeDnsPathSuspect
+    exp_alerts: []
+# Hostname probe down, control green: the per-port Mail alert still pages (a
+# green control never mutes a real outage) and the suspect alert names the DNS
+# path.
+- name: mail-probe-down-with-a-green-control-pages-mail-and-flags-the-dns-path
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Mail",team="mdapi",instance="mail.mdapi.ch:465",probe="submissions",job="mail-submissions"}
+    values: 1x2 0x60
+  - series: probe_success{probe="submissions-control",instance="10.53.115.160:465",job="mail-control"}
+    values: 1x60
+  alert_rule_test:
+  - eval_time: 15m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeDnsPathSuspect
+    exp_alerts:
+    - exp_labels:
+        component: Mail
+        service: mail-control
+        severity: warning
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: 'Mail: hostname probes failing while the IP-literal control answers (DNS path suspect)'
+        description: "Mail probes have been below 80% for >4m while mail-control, which\nreaches the docker-mailserver ClusterIP on 465 with no DNS lookup,\nreports success the whole time. The server answers; name resolution\non the probe path is failing. Check cluster DNS before touching mail:\n  kubectl --context mdapi-prod-direct get nodes\n  kubectl --context mdapi-prod-direct -n kube-system get pods -o wide | grep coredns\nMemory: coredns_on_a_stalled_node_reports_ready_and_blackholes_dns_2026_12_05.\n"
+  - eval_time: 15m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeFailing
+    exp_alerts:
+    - exp_labels:
+        component: Mail
+        instance: mail.mdapi.ch:465
+        probe: submissions
+        job: mail-submissions
+        service: mail.mdapi.ch:465
+        severity: critical
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: 'Mail: probe submissions failing'
+        description: "Blackbox probe `mail.mdapi.ch:465` (module: )\nhas had <80% success over the last 5m for >4m.\nComponent Mail on statuspage will go to major_outage.\nInvestigate from a workstation:\n  curl -v mail.mdapi.ch:465    (for HTTP probes)\n  dig @mail.mdapi.ch:465 mdapi.ch  (for DNS)\n"
+  - eval_time: 15m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeControlFailing
+    exp_alerts: []
+# Hostname probe and control down together: a real mail outage. Mail pages, the
+# DNS-path suspicion stays quiet, and the control's guard has not reached 30m.
+- name: mail-probe-down-with-a-dead-control-pages-mail-without-the-dns-hint
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Mail",team="mdapi",instance="mail.mdapi.ch:465",probe="submissions",job="mail-submissions"}
+    values: 1x2 0x60
+  - series: probe_success{probe="submissions-control",instance="10.53.115.160:465",job="mail-control"}
+    values: 1x2 0x60
+  alert_rule_test:
+  - eval_time: 15m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeDnsPathSuspect
+    exp_alerts: []
+  - eval_time: 15m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeFailing
+    exp_alerts:
+    - exp_labels:
+        component: Mail
+        instance: mail.mdapi.ch:465
+        probe: submissions
+        job: mail-submissions
+        service: mail.mdapi.ch:465
+        severity: critical
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: 'Mail: probe submissions failing'
+        description: "Blackbox probe `mail.mdapi.ch:465` (module: )\nhas had <80% success over the last 5m for >4m.\nComponent Mail on statuspage will go to major_outage.\nInvestigate from a workstation:\n  curl -v mail.mdapi.ch:465    (for HTTP probes)\n  dig @mail.mdapi.ch:465 mdapi.ch  (for DNS)\n"
+  - eval_time: 15m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeControlFailing
+    exp_alerts: []
+# webmail.mdapi.ch is component Mail but is served through the ingress, not the
+# mailserver. An ingress rollout fails it while mail-control (port 465) stays
+# green; that must not be reported as a DNS-path failure. Only the four
+# mail.mdapi.ch ports are compared (2026-12-06, shortlinks ingress rollout).
+- name: webmail-down-with-a-green-control-is-not-a-dns-path-suspect
+  interval: 1m
+  input_series:
+  - series: probe_success{component="Mail",team="mdapi",instance="https://webmail.mdapi.ch",probe="webmail",job="mail-webmail"}
+    values: 1x2 0x60
+  - series: probe_success{probe="submissions-control",instance="10.53.115.160:465",job="mail-control"}
+    values: 1x60
+  alert_rule_test:
+  - eval_time: 15m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeDnsPathSuspect
+    exp_alerts: []

@@ -1,0 +1,55 @@
+# K8sEventsStreamStale (infra-kquhj). The O2 k8s_events stream went empty on
+# 2026-12-14 and nothing fired for 18 days. 12-03..12-14 every UTC hour carried
+# >= 244 events, so the probe's age stays well under 1h while the feed lives.
+# An empty 24h lookback makes the probe report age = 86400.
+rule_files:
+- monitoring-rules/15b-logging-pipeline-freshness.yml
+evaluation_interval: 1m
+tests:
+- name: an-empty-stream-pages-after-the-hold
+  interval: 5m
+  input_series:
+  - series: logging_stream_freshness_age_seconds{stream="k8s_events"}
+    values: '86400x12'
+  alert_rule_test:
+  - eval_time: 10m
+    groupname: app-logging-freshness.k8s-events
+    alertname: K8sEventsStreamStale
+    exp_alerts: []
+  - eval_time: 20m
+    groupname: app-logging-freshness.k8s-events
+    alertname: K8sEventsStreamStale
+    exp_alerts:
+    - exp_labels:
+        stream: k8s_events
+        service: event-tailer
+        namespace: cattle-logging-system
+        severity: warning
+        component: Logging
+        team: mdapi
+      exp_annotations:
+        summary: "k8s_events feed stale -- newest Kubernetes event in OpenObserve 1d 0h 0m 0s old"
+        description: |
+          No new row in the OpenObserve `k8s_events` stream for over 1h. Every
+          event-based O2 alert (lib_job_backoff_limit_exceeded_events) and the
+          preemption history behind the Kubernetes priorities board are blind
+          until it resumes. Check, in order: the event-tailer pod
+          (cattle-logging-system/harvester-default-event-tailer-0) still prints
+          {"verb":...} lines; the all-logs ClusterFlow still selects it ahead of
+          its cattle-logging-system exclude; the Cribl route k8s_events_to_oo
+          still matches (Live Capture >= 150 s, the tailer is bursty).
+          Source: Windmill f/probe/logging_pipeline_freshness.
+- name: a-bursty-but-live-feed-is-silent
+  interval: 5m
+  input_series:
+  # the tailer is bursty: ages of a few minutes, one 50-minute lull
+  - series: logging_stream_freshness_age_seconds{stream="k8s_events"}
+    values: '30 240 90 600 1200 1800 2400 3000 20 60 45 30'
+  # another stream's staleness is not this alert
+  - series: logging_stream_freshness_age_seconds{stream="modsec"}
+    values: '86400x12'
+  alert_rule_test:
+  - eval_time: 55m
+    groupname: app-logging-freshness.k8s-events
+    alertname: K8sEventsStreamStale
+    exp_alerts: []

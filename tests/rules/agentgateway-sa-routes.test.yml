@@ -1,0 +1,127 @@
+# The jump seat's MCP token routes (77d-agentgateway-sa-routes.yml).
+# vmalert-tool's clock starts at 2000-01-01T00:00:00Z: time() is 946684800 at eval 0,
+# so a frozen stamp is that constant and a healthy one walks forward with the clock.
+# The expected annotations are the rule file's own text (template value filled in):
+# vmalert-tool compares them exactly, so change both together.
+rule_files:
+- monitoring-rules/77d-agentgateway-sa-routes.yml
+evaluation_interval: 1m
+tests:
+- name: a-quiet-healthy-run-is-silent
+  interval: 1m
+  input_series:
+  - series: agentgateway_sa_routes_last_run_timestamp_seconds{job="agentgateway_sa_routes"}
+    values: 946684800+60x130
+  - series: agentgateway_sa_routes_probe_success{job="agentgateway_sa_routes"}
+    values: 1x131
+  - series: agentgateway_sa_routes_granted{job="agentgateway_sa_routes"}
+    values: 6x131
+  - series: agentgateway_sa_routes_changed{job="agentgateway_sa_routes"}
+    values: '0x131'
+  alert_rule_test:
+  - eval_time: 120m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesStale
+    exp_alerts: []
+  - eval_time: 120m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesFailed
+    exp_alerts: []
+  - eval_time: 120m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesNoneGranted
+    exp_alerts: []
+  - eval_time: 120m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesChanged
+    exp_alerts: []
+- name: a-stamp-older-than-26h-fires-after-30m
+  interval: 5m
+  input_series:
+  - series: agentgateway_sa_routes_last_run_timestamp_seconds{job="agentgateway_sa_routes"}
+    values: 946684800x340
+  alert_rule_test:
+  - eval_time: 25h50m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesStale
+    exp_alerts: []
+  - eval_time: 26h45m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesStale
+    exp_alerts:
+    - exp_labels:
+        job: agentgateway_sa_routes
+        service: agentgateway
+        severity: warning
+        component: Automation
+        team: mdapi
+      exp_annotations:
+        summary: The jump seat's MCP token routes have not been checked for over 26 hours
+        description: "agentgateway-sa-routes has not pushed a fresh stamp in more than 93600 s.\nIf the cluster's service-account signing key rotates meanwhile, the\n/sa/<server>/ routes keep the old keys and the seat's MCP calls get 401.\n  kubectl --context mdapi-prod-direct -n agentgateway get cronjob,job -l app.kubernetes.io/name=agentgateway-sa-routes\n  kubectl --context mdapi-prod-direct -n agentgateway logs -l app.kubernetes.io/name=agentgateway-sa-routes --tail=50\n"
+- name: a-failed-run-fires-at-once
+  interval: 1m
+  input_series:
+  - series: agentgateway_sa_routes_probe_success{job="agentgateway_sa_routes"}
+    values: '0x5'
+  alert_rule_test:
+  - eval_time: 2m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesFailed
+    exp_alerts:
+    - exp_labels:
+        job: agentgateway_sa_routes
+        service: agentgateway
+        severity: warning
+        component: Automation
+        team: mdapi
+      exp_annotations:
+        summary: The jump seat's MCP token route sync failed
+        description: "The last agentgateway-sa-routes run raised before finishing: the admin\nAPI on :4001, the read of /openid/v1/jwks, or a route PUT/DELETE. The\nroutes are as the previous good run left them. Rerun it by hand:\n  kubectl --context mdapi-prod-direct -n agentgateway create job --from=cronjob/agentgateway-sa-routes sa-routes-manual\n  kubectl --context mdapi-prod-direct -n agentgateway logs -l app.kubernetes.io/name=agentgateway-sa-routes --tail=50\n"
+- name: no-grant-and-a-rewrite-both-fire
+  interval: 1m
+  input_series:
+  - series: agentgateway_sa_routes_granted{job="agentgateway_sa_routes"}
+    values: '0x5'
+  - series: agentgateway_sa_routes_changed{job="agentgateway_sa_routes"}
+    values: 3x5
+  alert_rule_test:
+  - eval_time: 2m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesNoneGranted
+    exp_alerts:
+    - exp_labels:
+        job: agentgateway_sa_routes
+        service: agentgateway
+        severity: warning
+        component: Automation
+        team: mdapi
+      exp_annotations:
+        summary: The jump seat holds no MCP grant, so it has no token route
+        description: 'agentgateway-sa-routes found no server whose own route grants seat-jump,
+
+          and deleted every /sa/<server>/ route. Either the seat''s grants were
+
+          removed on purpose, or the apiKey policies were wiped. Compare with
+
+          agentgateway_mcp_seat_granted{seat="seat-jump"} from the catalog export.
+
+          '
+  - eval_time: 2m
+    groupname: app-agentgateway-sa-routes.rules
+    alertname: AgentgatewaySaRoutesChanged
+    exp_alerts:
+    - exp_labels:
+        job: agentgateway_sa_routes
+        service: agentgateway
+        severity: info
+        component: Automation
+        team: mdapi
+      exp_annotations:
+        summary: The jump seat's MCP token routes were rewritten (3)
+        description: 'The daily run rewrote 3 /sa/<server>/ routes: a new grant, a
+
+          changed backend, or rotated cluster signing keys. Nothing to do if the
+
+          seat''s MCP tools still answer; it clears after the next quiet run.
+
+          '

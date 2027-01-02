@@ -1,0 +1,97 @@
+# MailStsPolicyDrift vs MailStsPolicyUnfetchable (o2 row infra-be93s).
+#
+# f/probe/mail_auth_health pushes mail_auth_mtasts_policy_matches_deployed = 0 whenever
+# the policy FETCH fails, because there is nothing to compare. On 2026-12-29 the eg-edge
+# Coraza VM died on one Envoy worker (infra-cavfq) and the 13:40Z probe got HTTP 503 for
+# three domains. The probe runs every 2 h, so that one sample held for 2 h and paged
+# twice: Unfetchable (the right page) and Drift (a second page for the same 503, with
+# a runbook about ConfigMaps and DNS ids that has nothing to do with it).
+#
+# Drift means "a policy was fetched and differs from fleet". It needs policy_ok == 1.
+#
+# vmalert-tool evaluates at 2000-01-01T00:00:00Z + t.
+rule_files:
+- monitoring-rules/01-mail.yml
+evaluation_interval: 5m
+tests:
+# A fetch failure is Unfetchable only.
+- name: a-failed-fetch-is-not-drift
+  interval: 5m
+  input_series:
+  - series: mail_auth_mtasts_dns_ok{domain="lithia.eu"}
+    values: '1x48'
+  - series: mail_auth_mtasts_policy_ok{domain="lithia.eu"}
+    values: '0x48'
+  - series: mail_auth_mtasts_policy_matches_deployed{domain="lithia.eu"}
+    values: '0x48'
+  alert_rule_test:
+  - eval_time: 3h
+    groupname: app-mail.mail-auth
+    alertname: MailStsPolicyDrift
+    exp_alerts: []
+  - eval_time: 3h
+    groupname: app-mail.mail-auth
+    alertname: MailStsPolicyUnfetchable
+    exp_alerts:
+    - exp_labels:
+        domain: lithia.eu
+        service: docker-mailserver
+        namespace: mail
+        severity: critical
+        component: Mail
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: "lithia.eu advertises MTA-STS but the policy will not fetch"
+        description: "_mta-sts.lithia.eu advertises a policy that cannot be retrieved as\n200 text/plain without a redirect.\n\n⚠️ While the policy is mode=testing this only costs TLS-RPT reports. After the\nflip to mode=enforce it becomes a DELIVERY OUTAGE: conforming senders refuse\nto deliver rather than risk a downgrade. Treat accordingly once enforcing.\n\n  curl -sSv https://mta-sts.lithia.eu/.well-known/mta-sts.txt\n  kubectl -n mail get pods -l app=mta-sts\n  kubectl -n mail get certificate mta-sts-cert\n"
+
+# A fetched policy that differs from fleet is still Drift.
+- name: a-fetched-policy-that-differs-is-drift
+  interval: 5m
+  input_series:
+  - series: mail_auth_mtasts_dns_ok{domain="lithia.eu"}
+    values: '1x48'
+  - series: mail_auth_mtasts_policy_ok{domain="lithia.eu"}
+    values: '1x48'
+  - series: mail_auth_mtasts_policy_matches_deployed{domain="lithia.eu"}
+    values: '0x48'
+  alert_rule_test:
+  - eval_time: 3h
+    groupname: app-mail.mail-auth
+    alertname: MailStsPolicyUnfetchable
+    exp_alerts: []
+  - eval_time: 3h
+    groupname: app-mail.mail-auth
+    alertname: MailStsPolicyDrift
+    exp_alerts:
+    - exp_labels:
+        domain: lithia.eu
+        service: docker-mailserver
+        namespace: mail
+        severity: warning
+        component: Mail
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "lithia.eu serves an MTA-STS policy that differs from fleet"
+        description: "What mta-sts.lithia.eu serves does not match the mta-sts-policy\nConfigMap in fleet.\n\nRemember both halves move together: changing the policy REQUIRES bumping the\nid= in every _mta-sts.<domain> TXT record, or receivers keep serving\nthemselves the cached previous policy until max_age expires.\n\n  kubectl -n mail get cm mta-sts-policy -o jsonpath='{.data.mta-sts\\.txt}'\n  curl -s https://mta-sts.lithia.eu/.well-known/mta-sts.txt\n  dig +short @31.3.128.59 _mta-sts.lithia.eu TXT\n"
+
+# No MTA-STS record: neither alert (the existing dns_ok guard).
+- name: a-domain-without-mta-sts-is-silent
+  interval: 5m
+  input_series:
+  - series: mail_auth_mtasts_dns_ok{domain="mdapi.org"}
+    values: '0x48'
+  - series: mail_auth_mtasts_policy_ok{domain="mdapi.org"}
+    values: '0x48'
+  - series: mail_auth_mtasts_policy_matches_deployed{domain="mdapi.org"}
+    values: '0x48'
+  alert_rule_test:
+  - eval_time: 3h
+    groupname: app-mail.mail-auth
+    alertname: MailStsPolicyDrift
+    exp_alerts: []
+  - eval_time: 3h
+    groupname: app-mail.mail-auth
+    alertname: MailStsPolicyUnfetchable
+    exp_alerts: []

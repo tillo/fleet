@@ -1,0 +1,170 @@
+## Vaultwarden (Bitwarden-compatible server), one replica: the database is SQLite on an
+## RWO Ceph volume, so two pods would corrupt it. Recreate for the same reason.
+## Image pinned by digest; Renovate raises the pin (the server migrates its schema on
+## start, so a bump is read before it is merged).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vaultwarden
+  namespace: vaultwarden
+  annotations:
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vaultwarden
+  template:
+    metadata:
+      labels:
+        app: vaultwarden
+    spec:
+      automountServiceAccountToken: false
+      priorityClassName: mdapi-low
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: vaultwarden
+        image: docker.io/vaultwarden/server:1.38.0@sha256:56a42f2a8c00a9cdc4ba9e4bcbbe752799d2fa602544b380aa487ca1013ff950
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        envFrom:
+        - secretRef:
+            name: vaultwarden-admin
+        - secretRef:
+            name: vaultwarden-integrations
+        - secretRef:
+            name: vaultwarden-push
+        env:
+        - name: DOMAIN
+          value: "https://vault.mdapi.ch"
+        ## Unprivileged port: the image defaults to 80, which a non-root user cannot bind.
+        - name: ROCKET_PORT
+          value: "8080"
+        - name: DATA_FOLDER
+          value: "/data"
+        ## No password signups (user decision 2026-12-26). Every Person gets the vault
+        ## through SSO instead (user decision 2026-12-29): the first Keycloak login creates
+        ## the account, and kc-gate admits only role mdapi-vaultwarden = group /Person.
+        ## Admin invitations stay available for anyone outside /Person.
+        - name: SIGNUPS_ALLOWED
+          value: "false"
+        - name: INVITATIONS_ALLOWED
+          value: "true"
+        ## SSO through Keycloak realm tilloch, client `vaultwarden` (confidential, PKCE
+        ## S256). Callback: https://vault.mdapi.ch/identity/connect/oidc-signin.
+        ## SSO_ONLY=false: email + master password keeps working when Keycloak is down
+        ## (user decision 2026-12-29). The master password still decrypts the vault;
+        ## SSO replaces only the login step.
+        - name: SSO_ENABLED
+          value: "true"
+        - name: SSO_ONLY
+          value: "false"
+        - name: SSO_AUTHORITY
+          value: "https://idp.mdapi.ch/realms/tilloch"
+        - name: SSO_CLIENT_ID
+          value: "vaultwarden"
+        - name: SSO_PKCE
+          value: "true"
+        ## offline_access: Keycloak issues the refresh token the clients need to stay
+        ## logged in past the access-token lifetime.
+        - name: SSO_SCOPES
+          value: "email profile offline_access"
+        - name: SSO_SIGNUPS_ALLOWED
+          value: "true"
+        ## Links the SSO login to an account already registered with the same address.
+        ## Safe here because Keycloak trusts only LDAP-provisioned emails (trustEmail on
+        ## the openldap federation); keep SSO_ALLOW_UNKNOWN_EMAIL_VERIFICATION off.
+        - name: SSO_SIGNUPS_MATCH_EMAIL
+          value: "true"
+        - name: SSO_ALLOW_UNKNOWN_EMAIL_VERIFICATION
+          value: "false"
+        ## Mail: invitations, new-device login alerts, email 2FA, emergency access.
+        ## Submission on 587 with the SMTP-only login (SMTP_PASSWORD from
+        ## vaultwarden-integrations). From is on the bare domain: mdapi.ch publishes
+        ## aspf=s and sp=reject, so a subdomain sender would fail DMARC.
+        - name: SMTP_HOST
+          value: "mail.mdapi.ch"
+        - name: SMTP_PORT
+          value: "587"
+        - name: SMTP_SECURITY
+          value: "starttls"
+        - name: SMTP_USERNAME
+          value: "vaultwarden@smtp.mdapi.ch"
+        - name: SMTP_FROM
+          value: "vaultwarden@mdapi.ch"
+        - name: SMTP_FROM_NAME
+          value: "MDAPI Vault"
+        - name: SHOW_PASSWORD_HINT
+          value: "false"
+        ## Envoy appends the client address to X-Forwarded-For; failed logins are logged
+        ## with it.
+        - name: IP_HEADER
+          value: "X-Forwarded-For"
+        ## Favicons are fetched by the server, never by the client: no third-party
+        ## icon service learns which sites are in the vault.
+        - name: ICON_SERVICE
+          value: "internal"
+        - name: TZ
+          value: "Europe/Zurich"
+        ## Settings live in git only (user decision 2026-12-29). A Save in /admin writes
+        ## config.json, which outranks every env var here; the first one pinned
+        ## sso_enabled=false over this manifest. This path is on the read-only root fs
+        ## and does not exist, so nothing is read from it and a Save fails visibly.
+        ## Users, invites and diagnostics in /admin keep working.
+        ## Mobile push via Bitwarden's EU relay: phones sync at once instead of on app
+        ## open. Only device push tokens and "something changed" notices go to the relay;
+        ## vault data never does. ID and key come from vaultwarden-push.
+        - name: PUSH_ENABLED
+          value: "true"
+        - name: PUSH_RELAY_URI
+          value: "https://api.bitwarden.eu"
+        - name: PUSH_IDENTITY_URI
+          value: "https://identity.bitwarden.eu"
+        - name: CONFIG_FILE
+          value: "/etc/vaultwarden/config.json"
+        ## The one setting that Save carried and git did not.
+        - name: INVITATION_ORG_NAME
+          value: "MDAPI Vaultwarden"
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: tmp
+          mountPath: /tmp
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        livenessProbe:
+          httpGet: {path: /alive, port: 8080}
+          initialDelaySeconds: 15
+          periodSeconds: 30
+        readinessProbe:
+          httpGet: {path: /alive, port: 8080}
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 20m
+            memory: 64Mi
+          limits:
+            memory: 512Mi
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: vaultwarden-data
+      - name: tmp
+        emptyDir:
+          sizeLimit: 64Mi

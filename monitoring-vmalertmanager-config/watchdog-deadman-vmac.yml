@@ -1,0 +1,73 @@
+## Dead-man's switch — vmAM side. Pairs with the always-firing
+## WatchdogMdapi alert in monitoring-rules/16a-watchdog-mdapi.yml.
+##
+## Moved from the prior monitoring-alertmanager-config bundle on
+## 2026-06-05 (architectural cleanup: custom destinations don't belong
+## on the vendor Alertmanager).
+##
+## SETUP / SECRET STORE:
+## The hc-ping.com URL lives in akeyless at
+## /mdapi/pushover/healthchecks-watchdog-url. The folder is kept under
+## /mdapi/pushover/ because that path is in the ESO access-id's ACL.
+## (Original creation:
+##   akeyless create-secret \
+##     --name /mdapi/pushover/healthchecks-watchdog-url \
+##     --value 'https://hc-ping.com/<uuid>'
+##  — already done; this bundle just consumes it.)
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: healthchecks-watchdog-vm
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  refreshInterval: 1m0s
+  secretStoreRef:
+    kind: SecretStore
+    name: akeyless
+  target:
+    name: healthchecks-watchdog-vm
+    creationPolicy: Owner
+  data:
+    - remoteRef:
+        key: /mdapi/pushover/healthchecks-watchdog-url
+      secretKey: url
+---
+## VMAlertmanagerConfig: match the WatchdogMdapi alert, send to
+## hc-ping.com webhook every minute.
+##
+## Why every minute (infra-jjsu6): the check in healthchecks.io alerts only
+## after Period + Grace without a ping, and on 2026-12-17 it was measured at
+## 30 minutes (Period 10m + Grace ~20m: the DOWN mails for 11-18 and 12-08
+## both say "Last ping: 30 minutes ago"). The 11-08 monitoring blackout was
+## ~18 minutes, so the dead-man never fired. Sending a ping every minute lets
+## the check's Period + Grace be lowered to ~5 minutes without false pages
+## on ordinary jitter.
+##
+## Field naming follows VMAlertmanagerConfig snake_case (matches native
+## alertmanager.yaml), per the convention established in
+## mdapi-team-vmac.yml.
+apiVersion: operator.victoriametrics.com/v1beta1
+kind: VMAlertmanagerConfig
+metadata:
+  name: watchdog-deadman
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  route:
+    receiver: healthchecks-watchdog
+    matchers:
+      - 'alertname="WatchdogMdapi"'
+    group_wait: 0s
+    group_interval: 1m
+    repeat_interval: 1m
+  receivers:
+    - name: healthchecks-watchdog
+      webhook_configs:
+        - url_secret:
+            name: healthchecks-watchdog-vm
+            key: url
+          send_resolved: false
+          max_alerts: 1

@@ -1,0 +1,37 @@
+# ceph-csi-operator IMAGE SET — the one place the cephcsi plugin image is pinned.
+#
+# Why not the rook-ceph chart (`csi.cephcsi.{repository,tag}`, where it used to live)?
+# Rook v1.21.0's operator runs resetStaleCSIImageSetConfigMap()
+# (pkg/operator/ceph/csi/controller.go) on EVERY reconcile: if the chart's
+# `rook-csi-operator-image-set-configmap` holds a `plugin` value whose string merely
+# STARTS WITH `quay.io/cephcsi/cephcsi:v3.17`, it assumes a leftover v1.20 default and
+# blanks every key. A v3.17.1 pin matches that prefix, so the two layers fought in a
+# loop — Fleet wrote v3.17.1 at 06:40:02Z, Rook cleared it at 06:41:22Z on 2026-10-22 —
+# mdapi-prod-rook-ceph stayed `Modified`, which held rook-ceph-cluster behind
+# dependsOn, so the merged CephCluster image v19.2.7 never reached the cluster.
+#
+# Rook resets that configmap by literal name only. The OperatorConfig points
+# `driverSpecDefaults.imageSet` HERE instead, which the operator never touches.
+#
+# ⛔ Only `-rocky9` tags: qui/quo/qua are Xeon E5-2667 v2 (Ivy Bridge: AVX, no AVX2) and
+# the default cephcsi v3.18.x image is Rocky Linux 10 glibc -> "Fatal glibc error: CPU
+# does not support x86-64-v3" (exit 127), as on 2026-10-20 (Rook v1.21.0, !1130). Upstream
+# publishes Rocky 9 (x86-64-v2) builds as `<tag>-rocky9` from v3.18.2 on (rook/rook#18607).
+# v3.18.2-rocky9 was boot-tested on qui 2026-12-26 (cephcsi --version OK, Rocky Linux 9.8).
+# Before any bump: run the new tag once on an Ivy Bridge node.
+#
+# ⚠️ ceph-csi-operator v1.1.0 does not watch this ConfigMap's DATA. After editing
+# `plugin` here, restart the operator
+# (kubectl -n rook-ceph delete pod -l control-plane=ceph-csi-op-controller-manager),
+# or the CSI pods stay on the old tag until the ~10 h resync (ceph-csi-operator#643).
+#
+# Missing/empty keys fall through to ceph-csi-operator v1.1.0's own defaults
+# (internal/utils/core.go CopyNonEmptyValues ignores ""), so only `plugin` is pinned
+# here; the sidecars keep tracking the operator version.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rook-ceph-csi-image-set
+  namespace: rook-ceph
+data:
+  plugin: quay.io/cephcsi/cephcsi:v3.18.2-rocky9

@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: threadfin
+  namespace: tv
+spec:
+  selector:
+    matchLabels:
+      app: threadfin
+  ## Stopped 2026-12-14 to 2027-01-01 (infra-ufnp6.6): its bursts (2-4.4 GiB RSS per
+  ## pod) pushed quo, then at 94 GiB, into a memory stall. qua, quo and qui have
+  ## 256 GiB since 2026-12-31. quarto was not upgraded and is ~97 % reserved, so the
+  ## affinity below keeps the bursts off it.
+  replicas: 1
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: threadfin
+    spec:
+      ## SA tv/default holds no Role and the app has no Kubernetes client:
+      ## the token is unused (infra-p6q07.6).
+      automountServiceAccountToken: false
+      priorityClassName: mdapi-low
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: [quarto]
+      containers:
+      - name: threadfin
+        image: zot.mdapi.ch/mdapi/threadfin:latest@sha256:f11b7772992d6fb3ab5deff8ebcf075873e909aca100d36a96ed1e33be90e0e6
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 34400
+        resources:
+          requests:
+            cpu: 100m
+            memory: 2Gi
+          # Bumped 3Gi → 6Gi on 2026-05-15 after OOMKilled crashloop
+          # (26 restarts in 2h). XMLTV parse pass loads 15 k channels +
+          # 40 k+ programs into memory at peak; 3 Gi was sometimes
+          # enough but not always. 6 Gi gives generous headroom for
+          # provider feed growth.
+          limits:
+            cpu: 1
+            memory: 6Gi
+        env:
+        - name: TZ
+          value: Europe/Zurich
+        - name: PUID
+          value: '1001'
+        - name: PGID
+          value: '1001'
+        - name: THREADFIN_PORT
+          value: '34400'
+        volumeMounts:
+        - name: threadfin-config
+          mountPath: /home/threadfin/conf
+      volumes:
+      - name: threadfin-config
+        persistentVolumeClaim:
+          claimName: threadfin-config
+      imagePullSecrets:
+      - name: zot-pull

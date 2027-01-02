@@ -1,0 +1,42 @@
+## Stale CSI block staging heal (infra-avlng).
+##
+## f/heal/csi_stale_staging_heal (every 5 min) clears a kubelet CSI block staging entry whose
+## staged major:minor no longer matches /dev/longhorn/<vol>, then deletes the virt-launcher
+## pod it stranded. That left the Akeyless gateway VM (ciphertrust/cm) in Init for 146 min on
+## 2026-11-29 and ~80 min on 2026-12-01 until someone did it by hand.
+##
+## The heal's own failure is the only new thing to watch. A VM that stays stuck pages
+## already: VmStuckNotStarting (critical, 30 min). Staleness of the job: the generic
+## BatchJobStale via csi_stale_staging_heal_last_run_timestamp_seconds.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-batch-jobs.csi-stale-staging-heal
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-batch-jobs.csi-stale-staging-heal
+    rules:
+    - alert: CsiStaleStagingHealFailed
+      ## max_over_time: the gauge is per tick and resets to 0 on the next quiet tick, so a
+      ## single failed heal would otherwise be visible for 5 min only.
+      expr: max_over_time(csi_stale_staging_heal_failed[30m]) > 0
+      labels:
+        service: windmill
+        namespace: windmill
+        severity: warning
+        component: Automation
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Stale CSI staging heal failed on a node: a block-volume VM may stay stranded"
+        description: |
+          f/heal/csi_stale_staging_heal found a stale staging entry but could not clear it
+          (umount or rm failed, or its node Job left no report). The job log names the node
+          and volume ("<node>: report {...}"). Manual fix, from a privileged hostPID pod on
+          that node: nsenter -t 1 -m -- umount + rm
+          /var/lib/kubelet/plugins/kubernetes.io/csi/volumeDevices/staging/<vol>/<vol>
+          after checking stat -c %t,%T against /dev/longhorn/<vol>, then delete the launcher
+          pod. Memory: stale_csi_staging_after_node_reboot.

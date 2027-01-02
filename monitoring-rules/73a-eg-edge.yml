@@ -1,0 +1,152 @@
+## eg-edge: the public Envoy edge (Gateway eg-edge/edge, VIP 192.168.1.68).
+## Every :80/:443 from the internet enters here since 2026-12-14 (infra-qwet.12);
+## hosts not yet moved pass through it to edge-pp-nginx.
+##
+## Until 2026-12-22 nothing alerted on the Deployment itself: the qua replica
+## OOM-looped 20:44-21:36Z (54 kills at 1Gi) and only the coverage backstop
+## UncoveredWorkloadUnavailable fired (infra-qwet.9). OOM loops are already caught
+## by 18a-pod-oom.yml; these rules answer "is the edge serving".
+##
+## Selectors are NAMESPACE-WIDE with deployment=~".+" on purpose (alert-coverage
+## contract, see 73-ingress-catchall.yml).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-eg-edge
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: app-eg-edge.rules
+      rules:
+        - alert: EdgeEnvoyReplicaUnavailable
+          ## > 0 only: a rollout surge (available > spec) must stay quiet.
+          expr: |
+            ( kube_deployment_spec_replicas{namespace="eg-edge", deployment=~".+"}
+              - kube_deployment_status_replicas_available{namespace="eg-edge", deployment=~".+"}
+            ) > 0
+          for: 10m
+          labels:
+            service: '{{ $labels.deployment }}'
+            severity: warning
+            component: Platform
+            team: mdapi
+            ## Redundancy loss: the other replica still serves .68.
+            statuspage: exclude
+          annotations:
+            summary: "eg-edge/{{ $labels.deployment }} has {{ $value }} unavailable replica(s)"
+            description: |
+              One public-edge Envoy is not available. With externalTrafficPolicy Local the VIP
+              .68 is still served by the other replica, but the next loss takes every public
+              host down. Check OOMKilled first (cold start loads every host chain's Coraza plugin).
+                kubectl --context mdapi-prod-direct -n eg-edge get pods -o wide
+                kubectl --context mdapi-prod-direct -n eg-edge describe deploy/{{ $labels.deployment }}
+
+        - alert: EdgeEnvoyDown
+          expr: |
+            kube_deployment_status_replicas_available{namespace="eg-edge", deployment=~".+"} == 0
+              and kube_deployment_spec_replicas{namespace="eg-edge", deployment=~".+"} > 0
+          for: 2m
+          labels:
+            service: '{{ $labels.deployment }}'
+            severity: critical
+            component: Platform
+            team: mdapi
+            ## Every public host is down: strangers see it.
+            statuspage: include
+          annotations:
+            summary: "eg-edge/{{ $labels.deployment }} has NO available Envoy: every public host is down"
+            description: |
+              All :80/:443 from the internet enters through eg-edge (VIP .68, bpi-r4 DNATs).
+              Global rollback: restore /etc/config/firewall.pre-eg-edge-2026-12-14 on bpi-r4.
+                kubectl --context mdapi-prod-direct -n eg-edge get pods -o wide
+
+        ## A replica that is Ready yet fails its own traffic. 2026-12-29 13:24-13:59Z a
+        ## Coraza wasm panic (runtime.hashmapSet in ProcessRequestBody) killed one
+        ## worker's WAF VM on one pod: with failOpen false, Envoy answered 503
+        ## wasm_fail_stream on every stream that worker took (~50% of that pod, 5257
+        ## requests), the pod stayed Ready, and nothing fired (infra-cavfq). Envoy has no
+        ## per-VM health stat that is scraped, so the rule reads the symptom: one pod's 5xx
+        ## share high while its siblings' is not. The rate floor (0.2/s) keeps quiet the
+        ## low-volume blips seen in the 14 days before (one 10-min window each, ~0.02/s);
+        ## the sibling clause leaves a backend outage, which 5xxes through every replica,
+        ## to the backend's own rules.
+        - alert: EdgeEnvoyReplicaServing5xx
+          expr: |
+            (
+              ( sum by (namespace, pod) (rate(envoy_http_downstream_rq_xx{namespace="eg-edge", envoy_response_code_class="5"}[5m]))
+                / sum by (namespace, pod) (rate(envoy_http_downstream_rq_xx{namespace="eg-edge"}[5m]))
+              ) > 0.2
+              and sum by (namespace, pod) (rate(envoy_http_downstream_rq_xx{namespace="eg-edge", envoy_response_code_class="5"}[5m])) > 0.2
+            )
+            unless on (namespace)
+            count by (namespace) (
+              ( sum by (namespace, pod) (rate(envoy_http_downstream_rq_xx{namespace="eg-edge", envoy_response_code_class="5"}[5m]))
+                / sum by (namespace, pod) (rate(envoy_http_downstream_rq_xx{namespace="eg-edge"}[5m]))
+              ) > 0.2
+            ) > 1
+          for: 10m
+          labels:
+            service: edge
+            severity: warning
+            component: Platform
+            team: mdapi
+            ## The siblings still serve; a third of the edge's requests fail meanwhile.
+            statuspage: exclude
+          annotations:
+            summary: "eg-edge/{{ $labels.pod }} answers {{ $value | humanizePercentage }} of its requests with 5xx while its siblings do not"
+            description: |
+              One public-edge Envoy is failing requests while its siblings are not. Read
+              status_detail first:
+                SELECT status_detail, vhost, count(*) FROM "envoy_access" WHERE k8s_pod='{{ $labels.pod }}' AND status >= 500 GROUP BY status_detail, vhost
+              wasm_fail_stream = a dead Coraza WAF VM (a wasm panic on one worker; the pod stays
+              Ready and fails every stream that worker takes, infra-cavfq): delete the pod.
+                kubectl --context mdapi-prod-direct -n eg-edge delete pod {{ $labels.pod }}
+              upstream_* or via_upstream = a backend fault whose traffic happens to sit on this
+              pod (12-24, 12-27: one client's connection to a refusing backend): fix the backend,
+              deleting the pod does nothing.
+
+        ## The Envoy Gateway CONTROLLER (envoy-gateway-system). Running Envoys keep
+        ## their last config while it is down, so traffic is served; what stops is
+        ## every route, listener and policy change (a host move, a rollback, a cert
+        ## rotation reaching Envoy). Moved here from the retired PoC rules
+        ## (92-envoy-gateway-poc.yml, 2026-12-28); the StatefulSet arm matches
+        ## nothing today and stays for the alert-coverage contract.
+        - alert: EnvoyGatewayControllerUnavailable
+          expr: |
+            ( kube_deployment_spec_replicas{namespace="envoy-gateway-system", deployment=~".+"}
+              - kube_deployment_status_replicas_available{namespace="envoy-gateway-system", deployment=~".+"}
+            ) > 0
+          for: 15m
+          labels:
+            service: '{{ or $labels.deployment "envoy-gateway" }}'
+            severity: warning
+            component: Platform
+            team: mdapi
+            statuspage: exclude  # config changes stop, public traffic does not
+          annotations:
+            summary: "envoy-gateway-system/{{ $labels.deployment }} unavailable: edge config changes are not applied"
+            description: |
+              The Envoy Gateway controller has fewer available replicas than desired.
+              eg-edge keeps serving its last config; new or changed routes, listeners,
+              policies and certificates do not reach Envoy until it is back.
+                kubectl --context mdapi-prod-direct -n envoy-gateway-system get pods -o wide
+                kubectl --context mdapi-prod-direct -n envoy-gateway-system logs deploy/envoy-gateway --tail=50
+
+        - alert: EnvoyGatewayControllerStatefulSetUnavailable
+          expr: |
+            ( kube_statefulset_replicas{namespace="envoy-gateway-system", statefulset=~".+"}
+              - kube_statefulset_status_replicas_available{namespace="envoy-gateway-system", statefulset=~".+"}
+            ) > 0
+          for: 15m
+          labels:
+            service: '{{ or $labels.statefulset "envoy-gateway" }}'
+            severity: warning
+            component: Platform
+            team: mdapi
+            statuspage: exclude  # config changes stop, public traffic does not
+          annotations:
+            summary: "envoy-gateway-system/{{ $labels.statefulset }} unavailable"
+            description: |
+              A StatefulSet in envoy-gateway-system has fewer available replicas than desired.

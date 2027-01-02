@@ -1,0 +1,80 @@
+# ContainerMemcgThrash (2026-12-22, infra-45nwo): a container pinned at its memory limit
+# that stalls on memory re-reads its own file pages from disk and can take the node down
+# (qua NotReady 20:47Z). Stall > 5% with the working set > 90% of the limit for 10m
+# fires; a container at its limit without stalls, or stalling far below its limit (node
+# pressure, not the cgroup), never does.
+rule_files:
+- monitoring-rules/18d-container-memcg-thrash.yml
+evaluation_interval: 1m
+tests:
+- name: at-limit-and-stalling-fires-after-10m
+  interval: 1m
+  input_series:
+  # 0.2 s of full memory stall per second: the counter grows 12 s per minute
+  - series: container_pressure_memory_stalled_seconds_total{namespace="monitoring",pod="vmalert-x",container="vmalert",node="qua"}
+    values: '0+12x30'
+  - series: container_memory_working_set_bytes{namespace="monitoring",pod="vmalert-x",container="vmalert",node="qua"}
+    values: '260000000x30'
+  - series: kube_pod_container_resource_limits{namespace="monitoring",pod="vmalert-x",container="vmalert",resource="memory"}
+    values: '268435456x30'
+  alert_rule_test:
+  - eval_time: 8m
+    groupname: container-memcg-thrash
+    alertname: ContainerMemcgThrash
+    exp_alerts: []
+  - eval_time: 20m
+    groupname: container-memcg-thrash
+    alertname: ContainerMemcgThrash
+    exp_alerts:
+    - exp_labels:
+        namespace: monitoring
+        pod: vmalert-x
+        container: vmalert
+        node: qua
+        service: vmalert
+        severity: warning
+        component: Platform
+        team: mdapi
+        statuspage: exclude
+      exp_annotations:
+        summary: "monitoring/vmalert-x (vmalert) on qua is thrashing at its memory limit"
+        description: |
+          Container vmalert in monitoring/vmalert-x has spent more than 5% of the
+          last 5 minutes fully stalled on memory, with its working set above 90%
+          of its limit, for 10 minutes. Its anonymous memory leaves no room for its
+          own page cache, so the kernel keeps evicting its file pages and reading
+          them back from disk. On 2026-12-22 three such containers saturated qua's
+          disk and the node went NotReady on PLEG (infra-45nwo).
+
+          Raise the memory limit to at least 2x the RSS peak:
+            max_over_time(container_memory_rss{namespace="monitoring", container="vmalert"}[30d])
+          Relief now: delete the pod so it restarts with an empty page cache, on a
+          less loaded node if the disk is saturated.
+- name: at-limit-without-stall-never-fires
+  interval: 1m
+  input_series:
+  - series: container_pressure_memory_stalled_seconds_total{namespace="monitoring",pod="vmalert-x",container="vmalert",node="qua"}
+    values: '0+0.6x40'
+  - series: container_memory_working_set_bytes{namespace="monitoring",pod="vmalert-x",container="vmalert",node="qua"}
+    values: '260000000x40'
+  - series: kube_pod_container_resource_limits{namespace="monitoring",pod="vmalert-x",container="vmalert",resource="memory"}
+    values: '268435456x40'
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: container-memcg-thrash
+    alertname: ContainerMemcgThrash
+    exp_alerts: []
+- name: stalling-far-below-limit-never-fires
+  interval: 1m
+  input_series:
+  - series: container_pressure_memory_stalled_seconds_total{namespace="monitoring",pod="vmalert-x",container="vmalert",node="qua"}
+    values: '0+12x40'
+  - series: container_memory_working_set_bytes{namespace="monitoring",pod="vmalert-x",container="vmalert",node="qua"}
+    values: '100000000x40'
+  - series: kube_pod_container_resource_limits{namespace="monitoring",pod="vmalert-x",container="vmalert",resource="memory"}
+    values: '268435456x40'
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: container-memcg-thrash
+    alertname: ContainerMemcgThrash
+    exp_alerts: []

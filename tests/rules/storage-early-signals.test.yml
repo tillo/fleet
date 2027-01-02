@@ -1,0 +1,70 @@
+# NodeIOPressureSustained and CephOSDHostDownLong (infra-tmore.4).
+rule_files:
+- monitoring-rules/102-storage-early-signals.yml
+evaluation_interval: 1m
+tests:
+- name: io-pressure-fires-after-5m-above-60pct-not-for-a-short-burst
+  interval: 1m
+  input_series:
+  # quo: idle 5 min, then 70 % waiting for 15 min
+  - series: node_pressure_io_waiting_seconds_total{instance="192.168.1.192:9796"}
+    values: 0+0.6x5 3+42x15
+  # qua: 3-minute burst only, then idle
+  - series: node_pressure_io_waiting_seconds_total{instance="192.168.1.193:9796"}
+    values: 0+0.6x5 3+42x3 128+0.6x12
+  alert_rule_test:
+  - eval_time: 8m
+    groupname: storage-early-signals
+    alertname: NodeIOPressureSustained
+    exp_alerts: []
+  # a 2 m `for` would already fire here for quo, and for qua's 3 m burst
+  - eval_time: 10m
+    groupname: storage-early-signals
+    alertname: NodeIOPressureSustained
+    exp_alerts: []
+  - eval_time: 16m
+    groupname: storage-early-signals
+    alertname: NodeIOPressureSustained
+    exp_alerts:
+    - exp_labels:
+        instance: 192.168.1.192:9796
+        service: 192.168.1.192:9796
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: '192.168.1.192:9796: I/O pressure 70% for 5 min'
+        description: |
+          Tasks on 192.168.1.192:9796 have waited on disk I/O for 70% of the last 2 minutes, sustained 5 min (PSI "some").
+          This is the leading edge of the storage-stall family: on 2026-12-09 quo reached this about 10 min before it went NotReady.
+          Look at what is writing (Ceph backfill/recovery, a restore, a CI job) and slow it down BEFORE the node stops answering.
+          Do not add automatic reactions: 12-08 and 12-09 were caused by automatic reactions to a stalled node.
+- name: host-down-escalates-after-30m
+  interval: 1m
+  input_series:
+  - series: ceph_health_detail{name="OSD_HOST_DOWN"}
+    values: 1x45
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: storage-early-signals
+    alertname: CephOSDHostDownLong
+    exp_alerts: []
+  - eval_time: 35m
+    groupname: storage-early-signals
+    alertname: CephOSDHostDownLong
+    exp_alerts:
+    - exp_labels:
+        name: OSD_HOST_DOWN
+        service: ceph
+        severity: critical
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: 'A Ceph OSD host has been down for 30 min: it will NOT be rebuilt automatically'
+        description: |
+          Since 2026-12-09 mon_osd_down_out_subtree_limit=host: when a whole host is down, Ceph does not mark its OSDs out
+          and does not re-replicate their data, because rebuilding onto the other hosts is what stalled the next node twice.
+          So the cluster stays degraded (size 3, min_size 2) until someone acts. Check `ceph osd tree` and the node.
+          If the host stays gone, mark its OSDs out on purpose and rebuild one PG batch at a time.

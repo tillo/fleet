@@ -1,0 +1,92 @@
+# GitlabCIBuildPodsStarved vs GitlabCIBulkFailure (infra-3rm.27).
+#
+# f/probe/gitlab_ci_failure_groupby now reads the trace of a runner_system_failure:
+# signature pod_unschedulable (scheduler refused the build pod, "Insufficient memory")
+# or pod_preempted (evicted for a higher-priority pod) means the cluster had no room,
+# so it alerts as node pressure. Every other runner failure (image pull 502, cgroup
+# error) keeps signature "runner" and stays a CI alert. A starved group must never
+# raise GitlabCIBulkFailure as well.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1h
+tests:
+- name: starved-build-pods-alert-as-node-pressure-not-as-ci
+  interval: 1h
+  input_series:
+  - series: gitlab_ci_failures_grouped{job="gitlab_ci_failure_groupby",job_name="pytest",failure_reason="runner_system_failure",signature="pod_unschedulable"}
+    values: '6x3'
+  - series: gitlab_ci_failures_grouped{job="gitlab_ci_failure_groupby",job_name="renovate",failure_reason="runner_system_failure",signature="pod_preempted"}
+    values: '1x3'
+  alert_rule_test:
+  - eval_time: 2h
+    groupname: app-batch-jobs.image-builder-health
+    alertname: GitlabCIBuildPodsStarved
+    exp_alerts:
+    - exp_labels:
+        service: kubernetes
+        severity: warning
+        component: Platform
+        subsystem: capacity
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Cluster capacity: 7 CI build pods could not get a node in 24h (unschedulable or preempted)"
+        description: |
+          The k8s runner's build pods are being refused by the scheduler or evicted for
+          higher-priority pods: the cluster is out of room, and CI is only the first
+          workload to notice. On 2026-09-04 this signal led the NVR OOM by an hour.
+
+          Check node allocation before any .gitlab-ci.yml:
+            ~/bin/vmq.py requests <node>      (memory requests vs allocatable)
+            kubectl get events -n gitlab-ci-jobs --field-selector reason=FailedScheduling
+          The groups (job, signature, projects, a sample pipeline) are in the latest
+          Windmill run of f/probe/gitlab_ci_failure_groupby.
+  - eval_time: 2h
+    groupname: app-batch-jobs.image-builder-health
+    alertname: GitlabCIBulkFailure
+    exp_alerts: []
+
+- name: two-starved-pods-are-not-yet-pressure
+  interval: 1h
+  input_series:
+  - series: gitlab_ci_failures_grouped{job="gitlab_ci_failure_groupby",job_name="pytest",failure_reason="runner_system_failure",signature="pod_unschedulable"}
+    values: '2x3'
+  alert_rule_test:
+  - eval_time: 2h
+    groupname: app-batch-jobs.image-builder-health
+    alertname: GitlabCIBuildPodsStarved
+    exp_alerts: []
+
+- name: other-runner-failures-stay-a-ci-alert
+  interval: 1h
+  input_series:
+  - series: gitlab_ci_failures_grouped{job="gitlab_ci_failure_groupby",job_name="fleet-lint",failure_reason="runner_system_failure",signature="runner"}
+    values: '5x3'
+  alert_rule_test:
+  - eval_time: 2h
+    groupname: app-batch-jobs.image-builder-health
+    alertname: GitlabCIBuildPodsStarved
+    exp_alerts: []
+  - eval_time: 2h
+    groupname: app-batch-jobs.image-builder-health
+    alertname: GitlabCIBulkFailure
+    exp_alerts:
+    - exp_labels:
+        job: gitlab_ci_failure_groupby
+        job_name: fleet-lint
+        failure_reason: runner_system_failure
+        signature: runner
+        service: gitlab-gitlab-runner
+        namespace: bootstrap
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "GitLab CI: 5 mdapi/* projects failing at fleet-lint / runner_system_failure"
+        description: |
+          A single root cause is cascading across multiple mdapi/* projects:
+          5 projects failed in the last 24h at the same job
+          (fleet-lint) for the same reason (runner_system_failure).
+          Inspect the latest Windmill run of f/probe/gitlab_ci_failure_groupby
+          for the full project list + a sample pipeline URL.

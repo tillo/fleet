@@ -1,0 +1,52 @@
+## certspotter: CT-log monitoring for every watched domain (infra-3rm.12).
+##
+## Certificate EXPIRY is covered five ways; MIS-ISSUANCE only by this one pod, and a
+## dead CT monitor is visible only as the absence of the notices it would have sent.
+##
+## Measured 2026-12-25: a torn logs/<id>/state.json (Google argon2027h1, written
+## 2026-10-25) made certspotter exit about 3 s into every run. The image wrapped it
+## in `while true; certspotter; sleep 3600`, so the pod stayed Running with 0
+## restarts and 47 of 130 CT logs had no successful pass for two months. The image
+## now execs certspotter (mdapi/certspotter, infra-3rm.12): an exit is a container
+## restart, and this rule turns repeated restarts into an alert.
+##
+## Two other failure modes are covered elsewhere:
+##   * never becomes available (bad image, PVC): UncoveredWorkloadUnavailable;
+##   * running but falling behind on a log, or the log list unreadable: certspotter's
+##     own -healthcheck (24 h) fires an error event through hooks.d, which is Pushover.
+## Test: tests/rules/certspotter.test.yml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: certspotter
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-security.certspotter
+    rules:
+    - alert: CertspotterRestarting
+      ## The KSM-churn-safe delta (18e), never a raw increase(): a KSM pod move
+      ## re-counts every restart. 3 in 1 h is a crash loop; one restart is noise.
+      expr: |
+        max by (namespace, pod, container) (
+          ksm_container:restarts:delta1h{namespace="certspotter", container="certspotter"}
+        ) >= 3
+      for: 5m
+      labels:
+        service: certspotter
+        severity: warning
+        component: Security
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "certspotter restarted {{ $value }} times in 1h: CT monitoring is not running"
+        description: |
+          certspotter runs as a daemon; the container exits only when certspotter does.
+          While it crash-loops no CT log is followed, so a mis-issued certificate for a
+          watched domain goes unseen. Read why it exits:
+          kubectl -n certspotter logs deploy/certspotter --previous
+          A torn logs/<id>/state.json ("error loading log state ... unexpected end of
+          JSON") is the known cause (2026-10-25): restore that log's newest complete
+          state.json.tmp.* over it, keeping a copy of the torn file.

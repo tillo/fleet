@@ -1,0 +1,59 @@
+# ENFORCING ingress fence for Stream's MongoDB.
+# Replaces learn.stream-mongodb (infra-92dar; user baseline 2026-12-03: every database is fenced).
+# Learn window 2026-12-03 -> 12-16 (from 12-07 for the fences fleet !3493 moved), attributed
+# only in node-hours with no replayed rows (~/database-netpol-analysis-20261216.md).
+# Callers seen, each backed by config:
+#   stream -> 27017 (pooled); the rs-init Job -> 27017; windmill workers default (stream_license_usage) -> 27017
+#   every hour; o2-dbmetrics-collector -> 27017
+# One-hour bursts from unrelated pods (showcase, harvester-webhook, descheduler, CI runners...)
+# were pod-IP reuse or replayed rows, not callers. Order 500; ends in Log + Deny so a block is
+# answerable in netpol_flows. Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.stream-mongodb
+  namespace: stream
+spec:
+  order: 500
+  selector: app == "stream-mongodb"
+  types:
+    - Ingress
+  ingress:
+    # Stream itself.
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: app.kubernetes.io/name == "stream"
+      destination:
+        ports: [27017]
+    # The replica-set init Job (job-name label only).
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: job-name starts with "stream-mongodb-rs-init-"
+      destination:
+        ports: [27017]
+    # Windmill workers (f/probe/stream_license_usage).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "windmill"
+        selector: app == "windmill-workers" && workerGroup == "default"
+      destination:
+        ports: [27017]
+    # OpenObserve dbmetrics collector (otelcol receivers).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "openobserve"
+        selector: app.kubernetes.io/name == "o2-dbmetrics-collector"
+      destination:
+        ports: [27017]
+    # Edge DAST probes every database port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

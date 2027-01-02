@@ -1,0 +1,82 @@
+# estate.statefulset-roll-pending (infra-wvd5t): a StatefulSet pod that still runs an older
+# controller revision than the set's updateRevision for a day. Under OnDelete nothing rolls
+# it and .status.currentRevision never advances, so the pod's own label is the only truth.
+rule_files:
+- monitoring-rules/106-statefulset-roll-pending.yml
+evaluation_interval: 1m
+tests:
+- name: an-ondelete-pod-on-the-old-revision-fires-after-24h
+  interval: 1m
+  input_series:
+  - series: kube_pod_labels{namespace="openbao",pod="openbao-0",uid="u1",label_controller_revision_hash="openbao-6559789467",instance="ksm"}
+    values: '1x2000'
+  - series: kube_pod_owner{namespace="openbao",pod="openbao-0",uid="u1",owner_kind="StatefulSet",owner_name="openbao",owner_is_controller="true",instance="ksm"}
+    values: '1x2000'
+  - series: kube_statefulset_status_update_revision{namespace="openbao",statefulset="openbao",revision="openbao-668f46f7c7",instance="ksm"}
+    values: '1x2000'
+  # currentRevision stays at a third, much older revision under OnDelete: it must not matter
+  - series: kube_statefulset_status_current_revision{namespace="openbao",statefulset="openbao",revision="openbao-7d9f9dd767",instance="ksm"}
+    values: '1x2000'
+  alert_rule_test:
+  - eval_time: 23h
+    groupname: estate.statefulset-roll-pending
+    alertname: StatefulSetPodRollPending
+    exp_alerts: []
+  - eval_time: 25h
+    groupname: estate.statefulset-roll-pending
+    alertname: StatefulSetPodRollPending
+    exp_alerts:
+    - exp_labels: {namespace: openbao, statefulset: openbao, pod: openbao-0, revision: openbao-6559789467, update_revision: openbao-668f46f7c7, service: openbao, severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "openbao/openbao-0 still runs StatefulSet revision openbao-6559789467, the template is openbao-668f46f7c7 (24h+)"
+        description: "The pod openbao/openbao-0 has run an older controller revision than its\nStatefulSet's updateRevision for over a day, so a template change (image,\nconfig checksum, env) is not live. Under updateStrategy OnDelete nothing\nrolls it and .status.currentRevision never advances: delete the pod when it\nis safe (a 1-replica set means a short outage). Under RollingUpdate a stuck\nroll shows here too: `kubectl -n openbao rollout status sts/openbao`.\nDiff: `kubectl -n openbao get controllerrevision openbao-6559789467 openbao-668f46f7c7 -o yaml`.\n"
+- name: a-pod-on-the-update-revision-stays-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_labels{namespace="openbao",pod="openbao-0",uid="u2",label_controller_revision_hash="openbao-668f46f7c7",instance="ksm"}
+    values: '1x2000'
+  - series: kube_pod_owner{namespace="openbao",pod="openbao-0",uid="u2",owner_kind="StatefulSet",owner_name="openbao",owner_is_controller="true",instance="ksm"}
+    values: '1x2000'
+  - series: kube_statefulset_status_update_revision{namespace="openbao",statefulset="openbao",revision="openbao-668f46f7c7",instance="ksm"}
+    values: '1x2000'
+  alert_rule_test:
+  - eval_time: 30h
+    groupname: estate.statefulset-roll-pending
+    alertname: StatefulSetPodRollPending
+    exp_alerts: []
+- name: a-daemonset-pod-with-a-revision-hash-is-not-a-statefulset-pod
+  interval: 1m
+  input_series:
+  - series: kube_pod_labels{namespace="jump",pod="seat-image-prepull-abc",uid="u3",label_controller_revision_hash="5d8f7c9b6",instance="ksm"}
+    values: '1x2000'
+  - series: kube_pod_owner{namespace="jump",pod="seat-image-prepull-abc",uid="u3",owner_kind="DaemonSet",owner_name="seat-image-prepull",owner_is_controller="true",instance="ksm"}
+    values: '1x2000'
+  alert_rule_test:
+  - eval_time: 30h
+    groupname: estate.statefulset-roll-pending
+    alertname: StatefulSetPodRollPending
+    exp_alerts: []
+- name: a-ksm-move-does-not-double-or-split-the-alert
+  interval: 1m
+  input_series:
+  - series: kube_pod_labels{namespace="openbao",pod="openbao-0",uid="u1",label_controller_revision_hash="openbao-6559789467",instance="ksm-a"}
+    values: '1x2000'
+  - series: kube_pod_labels{namespace="openbao",pod="openbao-0",uid="u1",label_controller_revision_hash="openbao-6559789467",instance="ksm-b"}
+    values: '_x1000 1x1000'
+  - series: kube_pod_owner{namespace="openbao",pod="openbao-0",uid="u1",owner_kind="StatefulSet",owner_name="openbao",owner_is_controller="true",instance="ksm-a"}
+    values: '1x2000'
+  - series: kube_pod_owner{namespace="openbao",pod="openbao-0",uid="u1",owner_kind="StatefulSet",owner_name="openbao",owner_is_controller="true",instance="ksm-b"}
+    values: '_x1000 1x1000'
+  - series: kube_statefulset_status_update_revision{namespace="openbao",statefulset="openbao",revision="openbao-668f46f7c7",instance="ksm-a"}
+    values: '1x2000'
+  - series: kube_statefulset_status_update_revision{namespace="openbao",statefulset="openbao",revision="openbao-668f46f7c7",instance="ksm-b"}
+    values: '_x1000 1x1000'
+  alert_rule_test:
+  - eval_time: 25h
+    groupname: estate.statefulset-roll-pending
+    alertname: StatefulSetPodRollPending
+    exp_alerts:
+    - exp_labels: {namespace: openbao, statefulset: openbao, pod: openbao-0, revision: openbao-6559789467, update_revision: openbao-668f46f7c7, service: openbao, severity: warning, component: Platform, statuspage: exclude, team: mdapi}
+      exp_annotations:
+        summary: "openbao/openbao-0 still runs StatefulSet revision openbao-6559789467, the template is openbao-668f46f7c7 (24h+)"
+        description: "The pod openbao/openbao-0 has run an older controller revision than its\nStatefulSet's updateRevision for over a day, so a template change (image,\nconfig checksum, env) is not live. Under updateStrategy OnDelete nothing\nrolls it and .status.currentRevision never advances: delete the pod when it\nis safe (a 1-replica set means a short outage). Under RollingUpdate a stuck\nroll shows here too: `kubectl -n openbao rollout status sts/openbao`.\nDiff: `kubectl -n openbao get controllerrevision openbao-6559789467 openbao-668f46f7c7 -o yaml`.\n"

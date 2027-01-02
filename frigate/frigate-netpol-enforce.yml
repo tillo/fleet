@@ -1,0 +1,63 @@
+# ENFORCING (bead infra-ckjqo). Frigate (camera NVR) has no login at the Service: the edge
+# (oauth2-proxy / eg-edge ext_authz) is its only gate, so without this fence any pod in
+# the cluster is its admin.
+#
+# Written from learn.frigate (2026-12-23 .. 12-30, journald suppression 0 on every node,
+# rows resolved to workloads by pod IP at the time of each row). Callers it saw:
+# home-assistant :5000 (317 rows, the frigate integration), Windmill workers :5000/:1984/
+# :8554 (the default and heal groups; Windmill scripts name frigate :5000 and :1984), vmagent :5000 (scrape).
+# HA gets go2rtc :1984 and RTSP :8554 too by intent: its camera entities stream from them.
+# Kubelet probes are not policed (host -> local workload without a HostEndpoint).
+# Log then Deny: anything else is refused and leaves a netpol_flows row.
+# Egress is not touched.
+#
+# Revert: git revert this change (Fleet re-creates the object; a kubectl delete buys ~90 s).
+# Pinned by tests/test_ckjqo_sso_app_enforce_policies.py; proven daily by dast/sso-fence-probe.yml.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.frigate
+  namespace: frigate
+spec:
+  order: 500
+  selector: app == "frigate"
+  types:
+    - Ingress
+  ingress:
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "edge-pp-nginx", "rke2-traefik"}
+      destination:
+        ports: [5000]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "eg-edge"
+        selector: gateway.envoyproxy.io/owning-gateway-name == "edge"
+      destination:
+        ports: [5000]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "home-assistant"
+        selector: app == "home-assistant"
+      destination:
+        ports: [5000, 1984, 8554]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "windmill"
+        selector: app == "windmill-workers"
+      destination:
+        ports: [5000, 1984, 8554]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "monitoring"
+        selector: app.kubernetes.io/name == "vmagent" && app.kubernetes.io/instance == "mdapi"
+      destination:
+        ports: [5000]
+    - action: Log
+    - action: Deny

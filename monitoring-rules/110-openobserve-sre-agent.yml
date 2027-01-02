@@ -1,0 +1,40 @@
+## openobserve/o2-sre-agent availability (o2 infra-pkafi). The agent runs the RCA for
+## every O2 incident. From 12-26 to 12-29 it crash-looped for 3.5 days after a Renovate
+## bump to v1.3.0 (fleet !4750) and only the P3 backstop UncoveredWorkloadUnavailable
+## noticed. One replica; when it is down incidents still open, just with no analysis,
+## so warning tier.
+## Selector names the Deployment (alert-coverage contract, f/probe/alert_coverage_check).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: openobserve-sre-agent
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: openobserve-sre-agent.rules
+      rules:
+        - alert: O2SreAgentUnavailable
+          expr: |
+            ( kube_deployment_spec_replicas{namespace="openobserve", deployment="o2-sre-agent"}
+              - kube_deployment_status_replicas_available{namespace="openobserve", deployment="o2-sre-agent"}
+            ) > 0
+          ## Recreate strategy plus an opencode plugin reinstall on start: a normal roll
+          ## takes a few minutes, 20m matches the backstop it replaces.
+          for: 20m
+          labels:
+            service: openobserve-sre-agent
+            severity: warning
+            component: Platform
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "openobserve/o2-sre-agent unavailable: O2 incident RCA is not running"
+            description: |
+              The O2 SRE agent has no available replica, so every O2 incident RCA run fails
+              ("o2-ai ... is unreachable") and incidents arrive with no analysis.
+              Alerting and incident correlation are unaffected. Check:
+                kubectl --context mdapi-prod-direct -n openobserve describe pod -l app=o2-sre-agent
+                kubectl --context mdapi-prod-direct -n openobserve logs deploy/o2-sre-agent --previous --tail=50
+              A crash loop right after an image bump is the known shape (v1.3.0, fleet !4750).

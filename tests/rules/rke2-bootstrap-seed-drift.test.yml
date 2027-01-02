@@ -1,0 +1,70 @@
+# Rke2BootstrapSeedDrift vs its own heal (2026-12-29): f/heal/rke2_bootstrap_reseed
+# re-seeds ONE node per run every 2 h (etcd-gated by design), so after a zot or storage
+# bump the fourth node waits up to ~8 h. With `for: 6h` the last node in line always
+# paged (12-29: quarto missing 08:30Z, re-seeded 14:40Z, alert 14:15-14:40Z).
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 1m
+tests:
+- name: heal-pass-across-four-nodes-is-not-an-alert
+  interval: 1m
+  input_series:
+  - series: rke2_bootstrap_seed_missing{node="quarto"}
+    values: 1x480 0x120
+  alert_rule_test:
+  - eval_time: 7h
+    groupname: app-batch-jobs.rgw-offsite-backup
+    alertname: Rke2BootstrapSeedDrift
+    exp_alerts: []
+  - eval_time: 8h20m
+    groupname: app-batch-jobs.rgw-offsite-backup
+    alertname: Rke2BootstrapSeedDrift
+    exp_alerts: []
+- name: drift-the-heal-cannot-clear-still-fires
+  interval: 1m
+  input_series:
+  - series: rke2_bootstrap_seed_missing{node="quarto"}
+    values: 1x720
+  alert_rule_test:
+  - eval_time: 10h
+    groupname: app-batch-jobs.rgw-offsite-backup
+    alertname: Rke2BootstrapSeedDrift
+    exp_alerts:
+    - exp_labels:
+        service: rke2-bootstrap
+        severity: warning
+        component: Storage
+        team: mdapi
+        node: quarto
+        alertgroup: app-batch-jobs.rgw-offsite-backup
+      exp_annotations:
+        summary: RKE2 bootstrap seed on quarto is missing 1 storage-layer image(s)
+        description: 'The on-node bootstrap image seed no longer matches what the storage
+
+          layer actually runs, so a cold recovery would import the WRONG image
+
+          versions — while the directory still looks full and healthy.
+
+          Almost always the aftermath of a Longhorn/Rook/Ceph upgrade, or a node
+
+          reinstall that cleared the directory.
+
+          Re-seed from the jump seat, one node at a time:
+
+          `python3 ~/bin/rke2-bootstrap-reseed.py <node>` (~12 s/image). It derives
+
+          the expected set as the probe does, gates every image on etcd WAL
+
+          fsync p99, caps root-disk writes at 20 MB/s, validates each tarball''s
+
+          index.json and moves superseded tarballs aside instead of deleting.
+
+          Background: ~/rke2-bootstrap-image-seeding-20260917.md.
+
+          ⛔ `ctr images export` alone will fail — RKE2''s containerd discards
+
+          unpacked layers, so each image needs `ctr content fetch` first, and
+
+          `crictl pull` will NOT repair it.
+
+          '

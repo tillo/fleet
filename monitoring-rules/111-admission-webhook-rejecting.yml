@@ -1,0 +1,46 @@
+## A validating/mutating admission webhook that keeps DENYING requests (o2 infra-j3rd9).
+## Replaces the O2 library rule lib_admission_webhook_failures_high, retired in
+## openobserve/scripts/oo-lib-alert-queries.py: O2 holds no node-cordon metric, so it
+## could not tell a planned node window from a real fault.
+##
+## Measured 2026-12-02..2027-01-01: every episode above 0.5/s was an echo of node or
+## control-plane restarts. The embedded Rancher re-creates its management cluster while its
+## webhook cannot finish SubjectAccessReview / cache lookups (CREATE answered 503 at ~10/s).
+## Outside node windows the longest ran 16 min (12-26 16:29); inside one it ran 30 min
+## (12-31 23:25, qua drain), which beat the O2 20-minute pin. With the node-maintenance
+## holdback and for: 20m the backtest is 0 firings in 30 d. A webhook that keeps denying
+## for 20 min with no node window is a real fault (bad policy, broken webhook backend).
+## rejected="true" means the webhook ANSWERED deny; a call error under failurePolicy
+## Ignore is not counted here.
+## Test: tests/rules/admission-webhook-rejecting.test.yml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: admission-webhook-rejecting
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+    - name: admission-webhook-rejecting.rules
+      rules:
+        - alert: AdmissionWebhookRejecting
+          expr: |
+            sum by (name) (rate(apiserver_admission_webhook_request_total{rejected="true"}[5m])) > 0.5
+            unless on() estate:node_maintenance:holdback
+          for: 20m
+          labels:
+            service: kube-apiserver
+            severity: warning
+            component: Platform
+            statuspage: exclude
+            team: mdapi
+          annotations:
+            summary: "Admission webhook {{ $labels.name }} has been rejecting requests for 20m"
+            description: |
+              {{ $labels.name }} denied {{ $value | printf "%.2f" }} requests/s, above 0.5/s
+              for 20 min, with no node cordoned. Which operation and code:
+                ~/bin/vmq.py 'sum by (operation, code) (rate(apiserver_admission_webhook_request_total{rejected="true",name="{{ $labels.name }}"}[5m]))'
+              code 503 from rancher.cattle.io.* while rancher pods restart is the known
+              control-plane echo (memory o2_lib_admission_webhook_failures_rancher_restart_echo);
+              it should stop once the rancher and rancher-webhook pods settle.

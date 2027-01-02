@@ -1,0 +1,256 @@
+# quarto: its hardware-specific /oem files as CloudInit CRs (infra-yxno), one per file.
+#
+# Each `contents` is the hand copy in /oem/<stem>.yaml on quarto, byte for byte (sha256 measured
+# over SSH 2026-12-29, pinned in tests/test_harvester_hw_oem_crs.py). The filename gets an
+# `_mdapi_quarto` suffix: a CR naming the hand copy's own filename would DELETE it on every node
+# its selector misses (fleet.yaml), these files differ per node, and the node-manager webhook
+# refuses a filename that another CloudInit already uses, on any node ("filename already in use").
+#
+# INERT AT MERGE: the selector also needs mdapi.ch/oem-hw=managed, which no node carries.
+# Nothing is written to any node until that label is set.
+#
+# ROLLOUT (quarto, attended, in its node window, before the reboot; README "Hardware- or
+# node-specific"):
+#   kubectl --context mdapi-prod-direct label node quarto mdapi.ch/oem-hw=managed
+#   kubectl --context mdapi-prod-direct -n harvester-system delete pod \
+#     -l app.kubernetes.io/name=harvester-node-manager --field-selector spec.nodeName=quarto
+#   # status.rollouts: every mdapi-oemhw-quarto-* CR Present on quarto. Then on quarto, for each stem:
+#   #   cmp /oem/<stem>.yaml /oem/<stem>_mdapi_quarto.yaml && mv /oem/<stem>.yaml /oem/<stem>.yaml.retired-<date>
+#   # Never leave both: elemental would run the stage twice at boot. Then reboot and verify
+#   # (etcd on fio, Longhorn fio disks, Ceph OSDs, iomemory loaded). Rollback: unlabel the
+#   # node, restart its node-manager pod (the _mdapi_quarto files are deleted), mv the hand copies back.
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quarto-io-scheduler
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quarto
+    mdapi.ch/oem-hw: managed
+  filename: 94_io_scheduler_mdapi_quarto.yaml
+  contents: |
+    name: "io tuning: keep the data LDs off BFQ and set rq_affinity=2. Quarto-adapted from qua/qui/quo's 94_io_scheduler.yaml (identical md5 54ff0832... on all three) with ONE deliberate, load-bearing deviation: this file does NOT write queue/rotational. The peer file forces rotational=0 on every 'LOGICAL VOLUME' disk. On quarto that is a lie with a specific consequence: Ceph derives an OSD's device class from the rotational flag whenever no deviceClass is set - which is exactly how the peers' raw (non-fio) OSD devices are classed - so rotational=0 would silently class quarto's HDD-backed OSDs as 'ssd' and destroy the hdd/ssd device-class split this node is being built for. Leaving the flag truthful keeps the P408i-a's own per-LD reporting authoritative (rot=1 for the SAS-HDD RAID5 LD today, rot=0 for an SSD-backed LD later), and the scheduler branch then follows the real medium instead of the lie: mq-deadline for rotational, none for non-rotational. The BFQ block-cgroup teardown hard-lockup that panicked qua 2026-06-07 needs BFQ *selected* on the device; quarto's sdc is on mq-deadline today, so this is insurance for the controller reconfiguration that adding the Ceph disks requires - the same reconfiguration that triggered the qua incident. Selector is size-based (>=100 GiB) rather than model-based so it also covers the two bare 600 GB SAS disks (sda/sdb, model EG000600JWJNP) that the peer model-match misses; the >=100 GiB filter excludes every iLO/LUN device on this node (largest is a 20 GiB VIRTUAL-DISK). Applied every boot. Adapted for quarto 2026-10-10."
+    stages:
+      boot:
+        - name: "data-disk io tuning: never BFQ, rq_affinity=2, rotational left truthful"
+          commands:
+            - |
+              for d in /sys/block/sd*; do
+                [ -r "$d/size" ] || continue
+                sz=$(( $(cat "$d/size" 2>/dev/null || echo 0) / 2097152 ))
+                [ "$sz" -gt 100 ] || continue
+                if [ "$(cat "$d/queue/rotational" 2>/dev/null)" = "0" ]; then
+                  echo none > "$d/queue/scheduler" 2>/dev/null || true
+                else
+                  echo mq-deadline > "$d/queue/scheduler" 2>/dev/null || true
+                fi
+                echo 2 > "$d/queue/rq_affinity" 2>/dev/null || true
+              done
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quarto-fio-udev
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quarto
+    mdapi.ch/oem-hw: managed
+  filename: 95_fio_udev_mdapi_quarto.yaml
+  contents: |
+    name: "udev: create by-partlabel/by-partuuid symlinks for iomemory (fio*) partitions (udev skips them by default; new-card partitions are referenced ONLY via by-partlabel)"
+    stages:
+      boot:
+        - name: "fio partition symlinks"
+          files:
+            - path: /etc/udev/rules.d/68-iomemory-partlinks.rules
+              permissions: 420
+              owner: 0
+              group: 0
+              content: |
+                KERNEL=="fio*[0-9]", SUBSYSTEM=="block", IMPORT{builtin}="blkid"
+                KERNEL=="fio*[0-9]", SUBSYSTEM=="block", ENV{ID_PART_ENTRY_NAME}=="?*", SYMLINK+="disk/by-partlabel/$env{ID_PART_ENTRY_NAME}"
+                KERNEL=="fio*[0-9]", SUBSYSTEM=="block", ENV{ID_PART_ENTRY_UUID}=="?*", SYMLINK+="disk/by-partuuid/$env{ID_PART_ENTRY_UUID}"
+          commands:
+            - udevadm control --reload || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quarto-lh-fio-mount
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quarto
+    mdapi.ch/oem-hw: managed
+  filename: 95b_lh_fio_mount_mdapi_quarto.yaml
+  contents: |
+    name: "Mount quarto's Longhorn fio disk (PX600 1.3 TB, PFIO1300MP SN 1421G1242) at /var/lib/harvester/extra-disks/fio-quarto, by-partlabel (needs 95_fio_udev.yaml rule), nofail best-effort like the peers' LH mounts"
+    stages:
+      boot:
+        - name: "install + enable lh-fio mount unit (quarto)"
+          files:
+            - path: "/etc/systemd/system/var-lib-harvester-extra\\x2ddisks-fio\\x2dquarto.mount"
+              permissions: 420
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Description=Longhorn fio disk (PX600 1.3 TB, by-partlabel)
+                [Mount]
+                What=/dev/disk/by-partlabel/quarto-lh-fio
+                Where=/var/lib/harvester/extra-disks/fio-quarto
+                Type=ext4
+                Options=defaults,noatime,nofail
+                [Install]
+                WantedBy=multi-user.target
+          commands:
+            # quarto's umask is 0027: a root mkdir leaves the parent 0750 and node-exporter
+            # (uid 65534) then cannot statfs the fio mounts (device_error=1, infra-r9mzd.144)
+            - mkdir -p /var/lib/harvester/extra-disks && chmod 0755 /var/lib/harvester/extra-disks || true
+            - systemctl daemon-reload || true
+            - systemctl enable "var-lib-harvester-extra\\x2ddisks-fio\\x2dquarto.mount" || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quarto-lh-fio2-mount
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quarto
+    mdapi.ch/oem-hw: managed
+  filename: 95c_lh_fio2_mount_mdapi_quarto.yaml
+  contents: |
+    name: "Mount quarto 2nd Longhorn fio disk (PX600 2.6 TB, PFIO2600MP SN 1421G1007, p5) at /var/lib/harvester/extra-disks/fio2-quarto, by-partlabel (needs 95_fio_udev.yaml rule), nofail best-effort like the peers' LH mounts"
+    stages:
+      boot:
+        - name: "install + enable lh-fio2 mount unit (quarto)"
+          files:
+            - path: "/etc/systemd/system/var-lib-harvester-extra\\x2ddisks-fio2\\x2dquarto.mount"
+              permissions: 420
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Description=Longhorn fio disk (PX600 2.6 TB p5, by-partlabel)
+                [Mount]
+                What=/dev/disk/by-partlabel/quarto-lh-fio2
+                Where=/var/lib/harvester/extra-disks/fio2-quarto
+                Type=ext4
+                Options=defaults,noatime,nofail
+                [Install]
+                WantedBy=multi-user.target
+          commands:
+            - systemctl daemon-reload || true
+            - systemctl enable "var-lib-harvester-extra\\x2ddisks-fio2\\x2dquarto.mount" || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quarto-iomemory
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quarto
+    mdapi.ch/oem-hw: managed
+  filename: 96_iomemory_mdapi_quarto.yaml
+  contents: |
+    name: "FusionIO ioMemory: load RemixVSL iomemory-vsl4 at boot ONLY if a 1aed card is present. Card-aware + boot-safe: no Before=rke2 (never blocks boot, even if a dead card's insmod hangs in D-state), timeout-wrapped insmod, no hard dependents. Cardless/dead-card nodes boot normally. .ko in /usr/local (COS_PERSISTENT) — rebuild+replace on kernel upgrade. Clean rmmod on shutdown avoids slow unclean-shutdown rescans."
+    stages:
+      boot:
+        - name: "install + enable card-aware iomemory-vsl4 loader"
+          files:
+            - path: /etc/systemd/system/iomemory-vsl4.service
+              permissions: 0644
+              owner: 0
+              group: 0
+              content: |
+                [Unit]
+                Description=Load RemixVSL iomemory-vsl4 if a FusionIO ioMemory card is present
+                After=local-fs.target
+                ConditionPathExists=/usr/local/lib/iomemory/iomemory-vsl4.ko
+                [Service]
+                Type=oneshot
+                RemainAfterExit=yes
+                TimeoutStartSec=600
+                ExecStart=/bin/sh -c 'grep -qx 0x1aed /sys/bus/pci/devices/*/vendor 2>/dev/null || { echo "iomemory: no 1aed card present; skip"; exit 0; }; grep -q iomemory_vsl4 /proc/modules && { echo "iomemory: already loaded"; exit 0; }; echo "iomemory: card present, loading"; timeout 300 /usr/sbin/insmod /usr/local/lib/iomemory/iomemory-vsl4.ko || true'
+                ExecStop=/bin/sh -c '/usr/sbin/rmmod iomemory_vsl4 2>/dev/null || true'
+                [Install]
+                WantedBy=multi-user.target
+          commands:
+            - systemctl daemon-reload || true
+            - systemctl enable iomemory-vsl4.service || true
+            - systemctl start --no-block iomemory-vsl4.service || true
+---
+apiVersion: node.harvesterhci.io/v1beta1
+kind: CloudInit
+metadata:
+  name: mdapi-oemhw-quarto-rook-ceph
+spec:
+  matchSelector:
+    kubernetes.io/hostname: quarto
+    mdapi.ch/oem-hw: managed
+  filename: 98_rook_ceph_mdapi_quarto.yaml
+  contents: |
+    name: "rook/ceph persistent state: bind /usr/local/{rook,ceph} (on the persistent COS_PERSISTENT partition) over /var/lib/{rook,ceph}. This is the worker variant of quo/qui's 98_rook_ceph.yaml (md5 f16670b7...) - the peers' version additionally mounts an fio partition at /var/lib/rook and installs a fio-rook-mount unit, which is meaningless on a node with no fio devices. What both need is the same: neither /var/lib/rook nor /var/lib/ceph is listed in this node's PERSISTENT_STATE_PATHS (see 90_custom.yaml), so without this bind rook and ceph state lands on the ephemeral rootfs overlay and is LOST on every reboot - for a Ceph OSD that means its metadata is gone and the OSD crash-loops until it is purged and re-created by hand. Quarto is the storage-less worker today; it becomes a Ceph node when its disks are installed (planned 2026-10-10), and even before that a Harvester worker needs the rbd module to mount Ceph RBD volumes. The peers bind /var/lib/ceph in the fs stage and re-assert it in the boot stage; this file does the same for both paths, and adds an enabled oneshot unit ordered Before=kubelet/rke2-agent so the bind is re-asserted at every start even if an initramfs-stage bind does not survive the rootfs switch."
+    stages:
+        fs:
+            - name: "bind rook/ceph state onto the persistent partition"
+              commands:
+                - |
+                  mkdir -p /usr/local/rook /usr/local/ceph /var/lib/rook /var/lib/ceph
+                  ! mountpoint -q /var/lib/rook && mount --bind /usr/local/rook /var/lib/rook || true
+                  ! mountpoint -q /var/lib/ceph && mount --bind /usr/local/ceph /var/lib/ceph || true
+        boot:
+            - name: "re-assert the binds, install the re-assert unit, load rbd/nbd"
+              files:
+                - path: /usr/local/bin/rook-ceph-bind.sh
+                  permissions: 493
+                  owner: 0
+                  group: 0
+                  content: |
+                    #!/bin/sh
+                    # Re-assert the rook/ceph state binds onto the persistent
+                    # COS_PERSISTENT partition. Idempotent, and always exits 0 so it
+                    # can never fail and hold up boot.
+                    is_mnt() { awk -v d="$1" '$5==d{found=1} END{exit !found}' /proc/self/mountinfo; }
+                    b() {
+                        mkdir -p "$1" "$2" 2>/dev/null || true
+                        is_mnt "$2" && return 0
+                        mount --bind "$1" "$2" 2>/dev/null || true
+                    }
+                    b /usr/local/rook /var/lib/rook
+                    b /usr/local/ceph /var/lib/ceph
+                    exit 0
+                - path: /etc/systemd/system/rook-ceph-bind.service
+                  permissions: 420
+                  owner: 0
+                  group: 0
+                  content: |
+                    [Unit]
+                    Description=Bind rook/ceph state onto the persistent COS_PERSISTENT partition
+                    DefaultDependencies=no
+                    After=local-fs.target
+                    Before=kubelet.service rke2-agent.service
+                    Requires=local-fs.target
+
+                    [Service]
+                    Type=oneshot
+                    RemainAfterExit=yes
+                    ExecStart=/usr/local/bin/rook-ceph-bind.sh
+
+                    [Install]
+                    WantedBy=multi-user.target
+              commands:
+                - |
+                  mkdir -p /usr/local/rook /usr/local/ceph /var/lib/rook /var/lib/ceph
+                  ! mountpoint -q /var/lib/rook && mount --bind /usr/local/rook /var/lib/rook || true
+                  ! mountpoint -q /var/lib/ceph && mount --bind /usr/local/ceph /var/lib/ceph || true
+                  # /usr/sbin is absent from a non-interactive PATH on this image, so
+                  # resolve modprobe explicitly rather than relying on a bare call.
+                  for m in /usr/sbin/modprobe /sbin/modprobe modprobe; do
+                    "$m" rbd 2>/dev/null && break
+                  done || true
+                  for m in /usr/sbin/modprobe /sbin/modprobe modprobe; do
+                    "$m" nbd 2>/dev/null && break
+                  done || true
+                  /usr/bin/systemctl daemon-reload 2>/dev/null || true
+                  /usr/bin/systemctl enable rook-ceph-bind.service 2>/dev/null || true

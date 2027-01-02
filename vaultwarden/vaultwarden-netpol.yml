@@ -1,0 +1,37 @@
+## Who may talk to the vault: only the edge. The API carries encrypted vault blobs and
+## the login endpoint, so no workload in the cluster has a reason to reach it directly.
+## Kubelet probes are not policed (Calico always lets a host reach its own pods).
+## Egress is left open: the server fetches favicons (ICON_SERVICE=internal) and the
+## VolSync mover writes to B2.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vaultwarden-from-edge-only
+  namespace: vaultwarden
+spec:
+  podSelector:
+    matchLabels:
+      app: vaultwarden
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        ## ingress-nginx (rollback path), edge-pp-nginx and Traefik in kube-system, plus
+        ## the Envoy edge that serves the host (same list as spider3).
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [rke2-ingress-nginx, edge-pp-nginx, rke2-traefik]
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: eg-edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              gateway.envoyproxy.io/owning-gateway-name: edge
+      ports:
+        - protocol: TCP
+          port: 8080

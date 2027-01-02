@@ -1,0 +1,51 @@
+# openobserve/dex availability (infra-3av5): OpenObserveDexUnavailable.
+# vmalert-tool's clock is 2000-01-01 (946684800 + eval_time).
+rule_files:
+- monitoring-rules/107-openobserve-dex.yml
+evaluation_interval: 1m
+tests:
+# The replica is lost at t=5m: quiet for the 15m hold, then a warning.
+- name: lost-replica-warns-after-15m
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="openobserve",deployment="dex"}
+    values: '1x40'
+  - series: kube_deployment_status_replicas_available{namespace="openobserve",deployment="dex"}
+    values: '1x5 0x35'
+  alert_rule_test:
+  - eval_time: 15m
+    groupname: openobserve-dex.rules
+    alertname: OpenObserveDexUnavailable
+    exp_alerts: []
+  - eval_time: 25m
+    groupname: openobserve-dex.rules
+    alertname: OpenObserveDexUnavailable
+    exp_alerts:
+    - exp_labels:
+        namespace: openobserve
+        deployment: dex
+        service: openobserve-dex
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "openobserve/dex unavailable: O2 SSO sign-in is down"
+        description: "Dex has no available replica, so SSO sign-in to logs.mdapi.ch fails.\nRoot native login still works (O2_DEX_NATIVE_LOGIN_ENABLED). Check:\n  kubectl --context mdapi-prod-direct -n openobserve describe pod -l app=dex\n  kubectl --context mdapi-prod-direct -n openobserve logs deploy/dex --tail=50\nSecrets: ExternalSecret dex (Akeyless /mdapi/openobserve/dex/*).\n"
+# A healthy replica stays quiet; so does another namespace's dex.
+- name: healthy-is-quiet
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="openobserve",deployment="dex"}
+    values: '1x40'
+  - series: kube_deployment_status_replicas_available{namespace="openobserve",deployment="dex"}
+    values: '1x40'
+  - series: kube_deployment_spec_replicas{namespace="other",deployment="dex"}
+    values: '1x40'
+  - series: kube_deployment_status_replicas_available{namespace="other",deployment="dex"}
+    values: '0x40'
+  alert_rule_test:
+  - eval_time: 35m
+    groupname: openobserve-dex.rules
+    alertname: OpenObserveDexUnavailable
+    exp_alerts: []

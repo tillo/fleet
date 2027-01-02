@@ -1,0 +1,42 @@
+# LonghornBackupOverdue is the one stale-backup alert (infra-30h.2).
+# LonghornBackupStale (`longhorn_backup_age_days > 40`, infra-health) overlapped the
+# per-class LonghornBackupOverdue for every default-class volume past 40 d. Over the
+# 100-day soak (2026-09-16 to 12-25) Stale never fired, while Overdue fired for 4 real
+# cases, and every longhorn_backup_age_days series had a matching longhorn_pvc_backup_intent
+# series. One default-class volume that is 45 d stale must raise ONE alert, not two.
+# LonghornBackupMissing (lastBackupAt empty) stays: it also watches class-none volumes.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 5m
+tests:
+- name: a-45-day-stale-default-volume-raises-overdue-only
+  interval: 5m
+  input_series:
+  - series: longhorn_pvc_backup_overdue{namespace="mail",pvc="mail-data",class="default",state="attached",ever="yes"}
+    values: '1x30'
+  - series: longhorn_backup_age_days{namespace="mail",pvc="mail-data"}
+    values: '45x30'
+  alert_rule_test:
+  - eval_time: 2h
+    groupname: app-batch-jobs.longhorn-labels
+    alertname: LonghornBackupOverdue
+    exp_alerts:
+    - exp_labels:
+        alertname: LonghornBackupOverdue
+        namespace: mail
+        pvc: mail-data
+        class: default
+        state: attached
+        ever: "yes"
+        service: longhorn
+        severity: warning
+        component: Backups
+        statuspage: include
+        team: mdapi
+      exp_annotations:
+        summary: "mail/mail-data has no recent backup (class default)"
+        description: "Last Garage backup is older than the class cadence plus grace. Check the Longhorn recurring job and the backup target."
+  - eval_time: 2h
+    groupname: app-batch-jobs.infra-health
+    alertname: LonghornBackupStale
+    exp_alerts: []

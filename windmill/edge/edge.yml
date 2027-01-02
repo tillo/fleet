@@ -1,0 +1,103 @@
+# windmill.mdapi.ch on the Envoy edge (eg-edge/edge, infra-qwet.18). HAND-OWNED: drafted with
+# tools/edge_host.render_host from the chart's pinned Ingress
+# (tests/edge_chart_hosts/windmill.yaml); test_edge_hosts.py checks it against that Ingress.
+# Not carried over, by user decision 2026-12-24:
+#   * nginx cookie affinity (`route`, persistent): windmill-app keeps no session state
+#     (sessions live in Postgres), so the 2 pods are plain round-robin;
+#   * enable-opentelemetry + trust-incoming-span: eg-edge emits no spans. Envoy passes
+#     the browser's traceparent to Windmill unchanged, so RUM -> backend traces stay linked,
+#     without the edge span in between.
+# /ws/ and /ws_debug/ (windmill-extra) are WebSocket upgrades, which Envoy Gateway allows by default.
+# Rollback: revert the MR. With no listener, the edge passes the host back to nginx.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: ListenerSet
+metadata:
+  name: windmill
+spec:
+  parentRef:
+    group: gateway.networking.k8s.io
+    kind: Gateway
+    name: edge
+    namespace: eg-edge
+  listeners:
+  - name: windmill
+    protocol: HTTPS
+    port: 443
+    hostname: windmill.mdapi.ch
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: windmill-cert
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: windmill
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: windmill
+  hostnames:
+  - windmill.mdapi.ch
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /ws/
+    backendRefs:
+    - name: windmill-extra
+      port: 3000
+    timeouts:
+      request: 0s
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /ws_debug/
+    backendRefs:
+    - name: windmill-extra
+      port: 3000
+    timeouts:
+      request: 0s
+  - backendRefs:
+    - name: windmill-app
+      port: 8000
+    timeouts:
+      request: 0s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: windmill-frame-guard
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: windmill
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n\
+      \  if h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"\
+      content-security-policy\")\n  if csp ~= nil and string.find(string.lower(csp),\
+      \ \"frame-ancestors\", 1, true) then return end\n  h:add(\"x-frame-options\"\
+      , \"SAMEORIGIN\")\nend\n"
+  - type: Inline
+    inline: "function envoy_on_request(request_handle)\n  local h = request_handle:headers()\n\
+      \  local accept = h:get(\"accept\")\n  if accept ~= nil and string.find(string.lower(accept),\
+      \ \"text/html\", 1, true) then\n    h:remove(\"accept-encoding\")\n  end\nend\n\
+      \nfunction envoy_on_response(response_handle)\n  local h = response_handle:headers()\n\
+      \  local ct = h:get(\"content-type\")\n  if ct == nil or not string.find(string.lower(ct),\
+      \ \"text/html\", 1, true) then return end\n  if h:get(\"content-encoding\")\
+      \ ~= nil then return end\n  local declared = tonumber(h:get(\"content-length\"\
+      ) or \"0\") or 0\n  if declared > 786432 then return end\n  local body = response_handle:body()\n\
+      \  if body == nil or body:length() == 0 then return end\n  local b = body:getBytes(0,\
+      \ body:length())\n  local i = string.find(string.lower(b), \"</head>\", 1, true)\n\
+      \  if i == nil then return end\n  body:setBytes(string.sub(b, 1, i - 1) .. '<script\
+      \ defer src=\"https://rum.mdapi.ch/rum.js\"></script>' .. string.sub(b, i))\n\
+      end\n"

@@ -1,0 +1,86 @@
+# pushgateway.mdapi.ch `/` (LAN reads, e.g. GET /api/v1/metrics) on the Envoy edge
+# (eg-edge/edge, infra-qwet.28). The chart Ingress `pushgateway` (../values.yml ingress)
+# serves this path on nginx; its writes (/metrics/job) already moved with
+# monitoring-vm/edge.yml, which also owns the `pushgateway` ListenerSet this route joins.
+# HAND-OWNED: drafted with tools/edge_host.render_host from the chart Ingress (same
+# source allowlist, WAF on, 10m body cap, frame guard); the generator cannot read a chart
+# render, so this sub-bundle holds the route.
+# Without it, moving LAN DNS from .191 to the edge (.68) turns every LAN read into 404:
+# Envoy picks the longest matching prefix, so /metrics/job keeps going to vmauth.
+# Rollback: revert the MR; the edge then 404s `/` again and LAN DNS must point at .191.
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: pushgateway-read
+  annotations:
+    ## Rendered from the chart Ingress `pushgateway`; its own name because monitoring-vm
+    ## already holds pushgateway-* policies in this namespace (tests/test_edge_hosts.py).
+    edge.mdapi.ch/ingress: pushgateway
+spec:
+  parentRefs:
+  - group: gateway.networking.k8s.io
+    kind: ListenerSet
+    name: pushgateway
+  hostnames:
+  - pushgateway.mdapi.ch
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /
+    backendRefs:
+    - name: pushgateway
+      port: 9091
+    timeouts:
+      request: 0s
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: pushgateway-read
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: pushgateway-read
+  authorization:
+    defaultAction: Deny
+    rules:
+    - name: whitelist-source-range
+      action: Allow
+      principal:
+        clientCIDRs:
+        - 192.168.1.0/24
+        - 192.168.164.3/32
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: pushgateway-read
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: pushgateway-read
+  mergeType: StrategicMerge
+  requestBuffer:
+    limit: 10Mi
+    mode: LimitOnly
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: pushgateway-read-frame-guard
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: HTTPRoute
+    name: pushgateway-read
+  mergeType: StrategicMerge
+  lua:
+  - type: Inline
+    inline: "function envoy_on_response(response_handle)\n  local h = response_handle:headers()\n  if\
+      \ h:get(\"x-frame-options\") ~= nil then return end\n  local csp = h:get(\"content-security-policy\"\
+      )\n  if csp ~= nil and string.find(string.lower(csp), \"frame-ancestors\", 1, true) then return\
+      \ end\n  h:add(\"x-frame-options\", \"SAMEORIGIN\")\nend\n"

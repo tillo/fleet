@@ -1,0 +1,75 @@
+# AdmissionWebhookRejecting (o2 infra-j3rd9): a webhook that keeps denying requests for 20m,
+# outside a planned node window. Replaces the O2 library rule lib_admission_webhook_failures_high.
+# Rates: a counter step of 600 per minute is 10/s, the ceiling the Rancher echo reaches.
+rule_files:
+- monitoring-rules/100-node-maintenance.yml
+- monitoring-rules/111-admission-webhook-rejecting.yml
+evaluation_interval: 1m
+tests:
+# Denials from t=5m onwards and no node cordoned: quiet for the hold, then a warning.
+- name: sustained-rejections-warn-after-20m
+  interval: 1m
+  input_series:
+  - series: kube_node_spec_unschedulable{node="qua"}
+    values: '0x60'
+  - series: apiserver_admission_webhook_request_total{name="validator.example.io",operation="CREATE",code="403",rejected="true",instance="a"}
+    values: '0x5 0+600x55'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: admission-webhook-rejecting.rules
+    alertname: AdmissionWebhookRejecting
+    exp_alerts: []
+  - eval_time: 35m
+    groupname: admission-webhook-rejecting.rules
+    alertname: AdmissionWebhookRejecting
+    exp_alerts:
+    - exp_labels:
+        name: validator.example.io
+        service: kube-apiserver
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "Admission webhook validator.example.io has been rejecting requests for 20m"
+        description: |
+          validator.example.io denied 10.00 requests/s, above 0.5/s
+          for 20 min, with no node cordoned. Which operation and code:
+            ~/bin/vmq.py 'sum by (operation, code) (rate(apiserver_admission_webhook_request_total{rejected="true",name="validator.example.io"}[5m]))'
+          code 503 from rancher.cattle.io.* while rancher pods restart is the known
+          control-plane echo (memory o2_lib_admission_webhook_failures_rancher_restart_echo);
+          it should stop once the rancher and rancher-webhook pods settle.
+# The Rancher restart echo: 15 min of 503 denials with no cordon ends before the hold.
+- name: restart-echo-under-20m-is-quiet
+  interval: 1m
+  input_series:
+  - series: kube_node_spec_unschedulable{node="qua"}
+    values: '0x60'
+  - series: apiserver_admission_webhook_request_total{name="rancher.cattle.io.clusters.management.cattle.io",operation="CREATE",code="503",rejected="true",instance="a"}
+    values: '0x5 0+600x15 9000x40'
+  alert_rule_test:
+  - eval_time: 24m
+    groupname: admission-webhook-rejecting.rules
+    alertname: AdmissionWebhookRejecting
+    exp_alerts: []
+  - eval_time: 40m
+    groupname: admission-webhook-rejecting.rules
+    alertname: AdmissionWebhookRejecting
+    exp_alerts: []
+# 12-31 qua window: 30 min of denials while qua is cordoned stay held back.
+- name: rejections-during-a-node-window-are-quiet
+  interval: 1m
+  input_series:
+  - series: kube_node_spec_unschedulable{node="qua"}
+    values: '0x5 1x40 0x35'
+  - series: apiserver_admission_webhook_request_total{name="rancher.cattle.io.clusters.management.cattle.io",operation="CREATE",code="503",rejected="true",instance="a"}
+    values: '0x15 0+600x30 18000x35'
+  alert_rule_test:
+  - eval_time: 40m
+    groupname: admission-webhook-rejecting.rules
+    alertname: AdmissionWebhookRejecting
+    exp_alerts: []
+  - eval_time: 46m
+    groupname: admission-webhook-rejecting.rules
+    alertname: AdmissionWebhookRejecting
+    exp_alerts: []

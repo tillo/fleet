@@ -1,0 +1,142 @@
+# The public edge Envoy (eg-edge/edge, every :80/:443 since 2026-12-14) had no
+# availability rule of its own: on 2026-12-22 the qua replica OOM-looped 20:44-21:36Z
+# and only the coverage backstop (UncoveredWorkloadUnavailable) saw it (infra-qwet.9).
+rule_files:
+- monitoring-rules/73a-eg-edge.yml
+evaluation_interval: 1m
+tests:
+- name: one-replica-short-warns-after-10m
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="eg-edge",deployment="edge"}
+    values: 2x40
+  - series: kube_deployment_status_replicas_available{namespace="eg-edge",deployment="edge"}
+    values: 2x5 1x35
+  alert_rule_test:
+  - eval_time: 12m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyReplicaUnavailable
+    exp_alerts: []
+  - eval_time: 20m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyReplicaUnavailable
+    exp_alerts:
+    - exp_labels: {namespace: eg-edge, deployment: edge, service: edge, severity: warning, component: Platform, team: mdapi, statuspage: exclude}
+      exp_annotations:
+        summary: "eg-edge/edge has 1 unavailable replica(s)"
+        description: |
+          One public-edge Envoy is not available. With externalTrafficPolicy Local the VIP
+          .68 is still served by the other replica, but the next loss takes every public
+          host down. Check OOMKilled first (cold start loads every host chain's Coraza plugin).
+            kubectl --context mdapi-prod-direct -n eg-edge get pods -o wide
+            kubectl --context mdapi-prod-direct -n eg-edge describe deploy/edge
+  - eval_time: 20m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyDown
+    exp_alerts: []
+- name: a-rollout-surge-is-quiet
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="eg-edge",deployment="edge"}
+    values: 2x40
+  - series: kube_deployment_status_replicas_available{namespace="eg-edge",deployment="edge"}
+    values: 2x5 3x3 2x32
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyReplicaUnavailable
+    exp_alerts: []
+- name: none-available-is-critical-after-2m
+  interval: 1m
+  input_series:
+  - series: kube_deployment_spec_replicas{namespace="eg-edge",deployment="edge"}
+    values: 2x20
+  - series: kube_deployment_status_replicas_available{namespace="eg-edge",deployment="edge"}
+    values: 2x5 0x15
+  alert_rule_test:
+  - eval_time: 6m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyDown
+    exp_alerts: []
+  - eval_time: 9m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyDown
+    exp_alerts:
+    - exp_labels: {namespace: eg-edge, deployment: edge, service: edge, severity: critical, component: Platform, team: mdapi, statuspage: include}
+      exp_annotations:
+        summary: "eg-edge/edge has NO available Envoy: every public host is down"
+        description: |
+          All :80/:443 from the internet enters through eg-edge (VIP .68, bpi-r4 DNATs).
+          Global rollback: restore /etc/config/firewall.pre-eg-edge-2026-12-14 on bpi-r4.
+            kubectl --context mdapi-prod-direct -n eg-edge get pods -o wide
+# 2026-12-29 13:24-13:59Z: a Coraza wasm panic killed one worker's WAF VM on
+# edge-...-2pdj9 (qui). With failOpen false Envoy answered 503 wasm_fail_stream on
+# every stream that worker took, ~50% of that pod's traffic, for 35 min, while the
+# pod stayed Ready and no rule fired (infra-cavfq). Counters: ~5 req/s per pod.
+- name: one-replica-serving-local-503s-warns-after-10m
+  interval: 1m
+  input_series:
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-a",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="2"}
+    values: '0+300x40'
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-a",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="5"}
+    values: '0x10 0+150x30'
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-b",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="2"}
+    values: '0+300x40'
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-b",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="5"}
+    values: '0x40'
+  alert_rule_test:
+  - eval_time: 18m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyReplicaServing5xx
+    exp_alerts: []
+  - eval_time: 30m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyReplicaServing5xx
+    exp_alerts:
+    - exp_labels: {namespace: eg-edge, pod: edge-a, service: edge, severity: warning, component: Platform, team: mdapi, statuspage: exclude}
+      exp_annotations:
+        summary: "eg-edge/edge-a answers 33.33% of its requests with 5xx while its siblings do not"
+        description: |
+          One public-edge Envoy is failing requests while its siblings are not. Read
+          status_detail first:
+            SELECT status_detail, vhost, count(*) FROM "envoy_access" WHERE k8s_pod='edge-a' AND status >= 500 GROUP BY status_detail, vhost
+          wasm_fail_stream = a dead Coraza WAF VM (a wasm panic on one worker; the pod stays
+          Ready and fails every stream that worker takes, infra-cavfq): delete the pod.
+            kubectl --context mdapi-prod-direct -n eg-edge delete pod edge-a
+          upstream_* or via_upstream = a backend fault whose traffic happens to sit on this
+          pod (12-24, 12-27: one client's connection to a refusing backend): fix the backend,
+          deleting the pod does nothing.
+# Past per-pod 5xx blips (14 d before 12-29) were single 10-min windows on pods
+# taking < 0.1 req/s, at ~0.02 5xx/s: the rate floor keeps them quiet.
+- name: a-low-volume-5xx-blip-is-quiet
+  interval: 1m
+  input_series:
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-a",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="2"}
+    values: '0+3x40'
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-a",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="5"}
+    values: '0+2x40'
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-b",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="2"}
+    values: '0+300x40'
+  alert_rule_test:
+  - eval_time: 35m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyReplicaServing5xx
+    exp_alerts: []
+# A backend outage 5xxes through EVERY replica: that is not a pod fault, and the
+# backend's own rules page for it.
+- name: every-replica-serving-5xx-is-not-a-pod-fault
+  interval: 1m
+  input_series:
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-a",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="2"}
+    values: '0+300x40'
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-a",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="5"}
+    values: '0+150x40'
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-b",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="2"}
+    values: '0+300x40'
+  - series: envoy_http_downstream_rq_xx{namespace="eg-edge",pod="edge-b",envoy_http_conn_manager_prefix="https-443",envoy_response_code_class="5"}
+    values: '0+150x40'
+  alert_rule_test:
+  - eval_time: 35m
+    groupname: app-eg-edge.rules
+    alertname: EdgeEnvoyReplicaServing5xx
+    exp_alerts: []

@@ -1,0 +1,38 @@
+# SyntheticProbeSlowResponse means "succeeding but slow" (o2 infra-jaah2, 2027-01-01).
+# A blackbox module times out at ~5s, so a FAILED probe reports probe_duration_seconds
+# just over 5 and used to fire "slow". 7 d measured before the fix: 0 of 267 >5s minutes
+# on dns_upstream_nextdns_b were successes, 234 of 3115 estate-wide. Failure is
+# SyntheticProbeFailing's job; this rule must only see successful probes.
+rule_files:
+- monitoring-rules/11-blackbox-alerts.yml
+evaluation_interval: 1m
+tests:
+- name: timed-out-probe-is-not-slow-successful-slow-probe-is
+  interval: 1m
+  input_series:
+  - series: probe_duration_seconds{job="dns-upstream",instance="45.90.30.16:53",component="DNS",team="mdapi",probe="dns_upstream_nextdns_b",party="third"}
+    values: '5.02x30'
+  - series: probe_success{job="dns-upstream",instance="45.90.30.16:53",component="DNS",team="mdapi",probe="dns_upstream_nextdns_b",party="third"}
+    values: '0x30'
+  - series: probe_duration_seconds{job="websites",instance="https://slow.example",component="Websites",team="mdapi"}
+    values: '6x30'
+  - series: probe_success{job="websites",instance="https://slow.example",component="Websites",team="mdapi"}
+    values: '1x30'
+  alert_rule_test:
+  - eval_time: 20m
+    groupname: app-blackbox.synthetic
+    alertname: SyntheticProbeSlowResponse
+    exp_alerts:
+    - exp_labels:
+        job: websites
+        instance: https://slow.example
+        component: Websites
+        team: mdapi
+        service: https://slow.example
+        severity: warning
+        statuspage: include
+      exp_annotations:
+        summary: 'Websites: probe https://slow.example slow (6s)'
+        description: |
+          Probe is succeeding but response time >5s for >10m. Performance degradation
+          incoming. Statuspage component Websites → degraded_performance.

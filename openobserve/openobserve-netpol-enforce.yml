@@ -1,0 +1,126 @@
+# ENFORCING ingress fence for openobserve-0, the logs/traces store (bead infra-k1h9o;
+# infra-92dar baseline: every data store is fenced). Replaces learn.openobserve.
+# Learn window 2026-12-16 22Z -> 2026-12-26 04Z (213 h; journald suppression 0 on qui/quo/qua),
+# attributed with replayed node-hours dropped and short CronJob pods resolved at 30 s
+# (~/vmsingle-openobserve-netpol-analysis-20261226.md). Every caller is on :5080 (no gRPC on
+# :5081 in the window). Callers seen, each backed by config, the same set in both halves:
+#   own namespace (o2-sre-agent, o2-dbm(etrics)-collector, otel-collector, the vm-exporter
+#   and meta-export CronJobs), cribl logstream-leader (log shipping), windmill workers
+#   (probes, desk + heal jobs), the edge for logs.mdapi.ch (ingress-nginx, edge-pp-nginx,
+#   eg-edge; rke2-traefik for the 1.9 dual list), vmagent-mdapi (scrape),
+#   vmalertmanager-mdapi (O2 alert source), the jump seat, nextcloud-audit-log-ship,
+#   tv/plex-webhook-receiver, and akeyless-pg-bridge (CM-VM producers MASQUERADEd through
+#   the WireGuard bridge).
+# Left out on purpose: litellm (direct-to-O2 export moved to otel-collector 2026-12-18),
+# and one-hour bursts at pod moves (12-19 09Z, 12-22 20Z, 12-23 05Z), which were pod-IP reuse.
+# Kubelet probes are host -> local workload, not policed.
+# Order 500; ends in Log + Deny so a block is answerable in netpol_flows.
+# Revert: git revert (Fleet re-creates the object; a kubectl delete buys ~90 s).
+# Pinned by tests/test_every_database_has_an_ingress_fence.py.
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: enforce.openobserve
+  namespace: openobserve
+spec:
+  order: 500
+  selector: app == "openobserve"
+  types:
+    - Ingress
+  ingress:
+    # Everything in the openobserve namespace (collectors, sre-agent, exporters, otel-collector).
+    - action: Allow
+      protocol: TCP
+      source:
+        selector: all()
+      destination:
+        ports: [5080, 5081]
+    # Log shipping.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "cribl"
+        selector: app.kubernetes.io/instance == "logstream-leader"
+      destination:
+        ports: [5080]
+    # Windmill workers (every worker group).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "windmill"
+        selector: app == "windmill-workers"
+      destination:
+        ports: [5080]
+    # The edge for logs.mdapi.ch.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: app.kubernetes.io/name in {"rke2-ingress-nginx", "edge-pp-nginx", "rke2-traefik"}
+      destination:
+        ports: [5080]
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "eg-edge"
+        selector: gateway.envoyproxy.io/owning-gateway-name == "edge"
+      destination:
+        ports: [5080]
+    # vmagent scrape and the Alertmanager alert source.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "monitoring"
+        selector: app.kubernetes.io/instance == "mdapi" && app.kubernetes.io/name in {"vmagent", "vmalertmanager"}
+      destination:
+        ports: [5080]
+    # The jump seat.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "jump"
+        selector: app == "jump-bastion"
+      destination:
+        ports: [5080]
+    # Nextcloud audit log shipper (CronJob).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "nextcloud"
+        selector: job-name starts with "nextcloud-audit-log-ship-"
+      destination:
+        ports: [5080]
+    # Plex webhook receiver.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "tv"
+        selector: app == "plex-webhook-receiver"
+      destination:
+        ports: [5080]
+    # CM-VM producers through the WireGuard bridge (MASQUERADE to the bridge pod IP).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "akeyless-pg-bridge"
+        selector: app == "akeyless-pg-bridge"
+      destination:
+        ports: [5080]
+    # CI failure notifications: ci-templates .notify-failure posts a CiPipelineFailed incident
+    # event from the runner pod. It runs only when a protected-ref pipeline fails, so the learn
+    # window missed it (dropped 2027-01-01 00:11Z, mdapi/threadfin). mdapi projects only.
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "gitlab-ci-jobs"
+        selector: project.runner.gitlab.com/root-namespace == "mdapi"
+      destination:
+        ports: [5080]
+    # Edge DAST probes every data store port (user decision 2026-12-16: allow it everywhere).
+    - action: Allow
+      protocol: TCP
+      source:
+        namespaceSelector: kubernetes.io/metadata.name == "dast"
+        selector: app.kubernetes.io/name == "edge-dast"
+    - action: Log
+    - action: Deny

@@ -1,0 +1,74 @@
+# CephMclockCapacityDrift / CephMclockCapacityProbeFailing (infra-tmore.10):
+# a drifted OSD fires after 2h and names the OSD, a pinned one stays silent,
+# a failing check fires after 2h.
+rule_files:
+- monitoring-rules/30g-ceph-mclock-capacity.yml
+evaluation_interval: 1m
+tests:
+- name: drift-fires-pinned-stays-silent
+  interval: 1m
+  input_series:
+  - series: ceph_mclock_capacity_drift{job="pushgateway",exported_job="ceph_mclock_capacity",osd="osd.1"}
+    values: '1x150'
+  - series: ceph_mclock_capacity_drift{job="pushgateway",exported_job="ceph_mclock_capacity",osd="osd.0"}
+    values: '0x150'
+  alert_rule_test:
+  - eval_time: 110m
+    groupname: app-ceph-mclock-capacity
+    alertname: CephMclockCapacityDrift
+    exp_alerts: []
+  - eval_time: 130m
+    groupname: app-ceph-mclock-capacity
+    alertname: CephMclockCapacityDrift
+    exp_alerts:
+    - exp_labels:
+        job: pushgateway
+        exported_job: ceph_mclock_capacity
+        osd: osd.1
+        service: ceph
+        namespace: rook-ceph
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: 'Ceph osd.1 mClock capacity differs from its pinned value'
+        description: |
+          The mon config db or the running osd.1 no longer carries the osd_mclock_max_capacity_iops_ssd pinned in f/heal/ceph_mclock_capacity (TABLE, measured on the client path, infra-tmore.10). mClock then plans recovery against the wrong capacity again.
+          Check: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph config get osd.1 osd_mclock_max_capacity_iops_ssd  (and `ceph config show` for the running value).
+          Fix: if the OSD was rebuilt, re-measure it (~/mclock-bench/ladder.py) and update TABLE; otherwise run f/heal/ceph_mclock_capacity with mode=apply. The alert clears on the next hourly check.
+- name: probe-failure-fires-after-2h
+  interval: 1m
+  input_series:
+  - series: ceph_mclock_capacity_probe_success
+    values: '0x150'
+  alert_rule_test:
+  - eval_time: 110m
+    groupname: app-ceph-mclock-capacity
+    alertname: CephMclockCapacityProbeFailing
+    exp_alerts: []
+  - eval_time: 130m
+    groupname: app-ceph-mclock-capacity
+    alertname: CephMclockCapacityProbeFailing
+    exp_alerts:
+    - exp_labels:
+        service: ceph
+        namespace: rook-ceph
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: 'f/heal/ceph_mclock_capacity check failed for 2h: no mClock capacity guard'
+        description: |
+          The hourly check could not read the pinned OSDs' osd_mclock_max_capacity_iops_ssd from the rook-ceph-tools pod, so its drift gauges were cleared and CephMclockCapacityDrift is blind.
+          Usual causes: the toolbox pod is down (cluster alerts cover it), or the heal worker lost its rook-ceph pods/exec grant (heal-ceph-exec-pin allows `ceph config get|show osd.<N> osd_mclock_max_capacity_iops_ssd`).
+          Read the last job log in Windmill (script f/heal/ceph_mclock_capacity, mode check).
+- name: healthy-probe-is-silent
+  interval: 1m
+  input_series:
+  - series: ceph_mclock_capacity_probe_success
+    values: '1x150'
+  alert_rule_test:
+  - eval_time: 140m
+    groupname: app-ceph-mclock-capacity
+    alertname: CephMclockCapacityProbeFailing
+    exp_alerts: []

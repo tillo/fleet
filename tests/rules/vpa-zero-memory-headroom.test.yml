@@ -1,0 +1,137 @@
+# VpaZeroMemoryHeadroom (infra-1jxg): a running container under a non-Off VPA that also
+# controls its LIMITS (no controlledValues: RequestsOnly) and whose memory limit equals its
+# memory request. The VPA keeps the template's limit:request ratio, so a 1:1 ratio (template
+# sets a limit and no request -> request defaults to the limit) makes admission write
+# limit = request = target: zero headroom, OOM on the first spike above the target.
+# The 2026-10-27 windmill-app startup OOM (fleet !1482) is the case it must catch; the
+# same pod after !1482 (RequestsOnly) and Plex (RequestsOnly, request capped at the 10Gi
+# limit) are the cases it must leave alone.
+rule_files:
+- monitoring-rules/80-vpa-admission.yml
+evaluation_interval: 1m
+tests:
+- name: windmill-app-2026-10-27-shape-fires-after-30m
+  interval: 1m
+  input_series:
+  - series: kube_pod_owner{namespace="windmill",pod="windmill-app-5d9c7-abcde",owner_kind="ReplicaSet",owner_name="windmill-app-5d9c7"}
+    values: 1x60
+  - series: kube_pod_status_phase{namespace="windmill",pod="windmill-app-5d9c7-abcde",phase="Running"}
+    values: 1x60
+  - series: kube_pod_container_resource_requests{namespace="windmill",pod="windmill-app-5d9c7-abcde",container="windmill-app",resource="memory",unit="byte"}
+    values: 587799800x60
+  - series: kube_pod_container_resource_limits{namespace="windmill",pod="windmill-app-5d9c7-abcde",container="windmill-app",resource="memory",unit="byte"}
+    values: 587799800x60
+  - series: kube_verticalpodautoscaler_status_recommendation_containerrecommendations_lowerbound{namespace="windmill",verticalpodautoscaler="windmill-app",target_kind="Deployment",target_name="windmill-app",container="windmill-app",resource="memory",unit="byte",update_mode="Recreate"}
+    values: 400000000x60
+  alert_rule_test:
+  - eval_time: 25m
+    groupname: platform.vpa-admission
+    alertname: VpaZeroMemoryHeadroom
+    exp_alerts: []
+  - eval_time: 40m
+    groupname: platform.vpa-admission
+    alertname: VpaZeroMemoryHeadroom
+    exp_alerts:
+    - exp_labels:
+        namespace: windmill
+        pod: windmill-app-5d9c7-abcde
+        container: windmill-app
+        target_kind: Deployment
+        target_name: windmill-app
+        verticalpodautoscaler: windmill-app
+        service: vpa
+        severity: warning
+        team: mdapi
+        component: Platform
+        statuspage: exclude
+      exp_annotations:
+        summary: "windmill/windmill-app-5d9c7-abcde (windmill-app) has memory limit = request = 587.8M under VPA windmill-app: zero headroom"
+        description: |
+          VPA windmill/windmill-app also controls this container's limits (no
+          controlledValues: RequestsOnly) and the pod's memory limit equals its
+          request, so every admission sets limit = request = target and the first
+          spike above the target is an OOM kill. Usual cause: the template sets a
+          memory limit but no request (helm chart defaults), so the request defaults
+          to the limit and the VPA keeps that 1:1 ratio.
+          Fix: controlledValues: RequestsOnly on this container's VPA policy
+          (fleet !1482), or give the template an explicit request below its limit.
+          ⛔ Not RequestsOnly as a global default: other containers rely on the ratio
+          RAISING their limit above git (rule comment).
+- name: same-pod-after-1482-requestsonly-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_owner{namespace="windmill",pod="windmill-app-5d9c7-abcde",owner_kind="ReplicaSet",owner_name="windmill-app-5d9c7"}
+    values: 1x60
+  - series: kube_pod_status_phase{namespace="windmill",pod="windmill-app-5d9c7-abcde",phase="Running"}
+    values: 1x60
+  - series: kube_pod_container_resource_requests{namespace="windmill",pod="windmill-app-5d9c7-abcde",container="windmill-app",resource="memory",unit="byte"}
+    values: 2147483648x60
+  - series: kube_pod_container_resource_limits{namespace="windmill",pod="windmill-app-5d9c7-abcde",container="windmill-app",resource="memory",unit="byte"}
+    values: 2147483648x60
+  - series: kube_verticalpodautoscaler_status_recommendation_containerrecommendations_lowerbound{namespace="windmill",verticalpodautoscaler="windmill-app",target_kind="Deployment",target_name="windmill-app",container="windmill-app",resource="memory",unit="byte",update_mode="Recreate"}
+    values: 400000000x60
+  - series: kube_verticalpodautoscaler_spec_resourcepolicy_containerpolicies_info{namespace="windmill",verticalpodautoscaler="windmill-app",target_kind="Deployment",target_name="windmill-app",update_mode="Recreate",container="windmill-app",controlled_values="RequestsOnly"}
+    values: 1x60
+  alert_rule_test:
+  - eval_time: 50m
+    groupname: platform.vpa-admission
+    alertname: VpaZeroMemoryHeadroom
+    exp_alerts: []
+- name: wildcard-requestsonly-policy-silent
+  # Plex: containerName "*" RequestsOnly; the request is capped at maxAllowed = the 10Gi
+  # template limit, so limit == request there is the template ceiling, not VPA-made.
+  interval: 1m
+  input_series:
+  - series: kube_pod_owner{namespace="tv",pod="pms-docker-8567bc5cbb-jp844",owner_kind="ReplicaSet",owner_name="pms-docker-8567bc5cbb"}
+    values: 1x60
+  - series: kube_pod_status_phase{namespace="tv",pod="pms-docker-8567bc5cbb-jp844",phase="Running"}
+    values: 1x60
+  - series: kube_pod_container_resource_requests{namespace="tv",pod="pms-docker-8567bc5cbb-jp844",container="pms-docker",resource="memory",unit="byte"}
+    values: 10737418240x60
+  - series: kube_pod_container_resource_limits{namespace="tv",pod="pms-docker-8567bc5cbb-jp844",container="pms-docker",resource="memory",unit="byte"}
+    values: 10737418240x60
+  - series: kube_verticalpodautoscaler_status_recommendation_containerrecommendations_lowerbound{namespace="tv",verticalpodautoscaler="pms-docker",target_kind="Deployment",target_name="pms-docker",container="pms-docker",resource="memory",unit="byte",update_mode="InPlaceOrRecreate"}
+    values: 4743355816x60
+  - series: kube_verticalpodautoscaler_spec_resourcepolicy_containerpolicies_info{namespace="tv",verticalpodautoscaler="pms-docker",target_kind="Deployment",target_name="pms-docker",update_mode="InPlaceOrRecreate",container="*",controlled_values="RequestsOnly"}
+    values: 1x60
+  alert_rule_test:
+  - eval_time: 50m
+    groupname: platform.vpa-admission
+    alertname: VpaZeroMemoryHeadroom
+    exp_alerts: []
+- name: limit-above-request-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_owner{namespace="tv",pod="sonarr-aaa11-bbb",owner_kind="ReplicaSet",owner_name="sonarr-aaa11"}
+    values: 1x60
+  - series: kube_pod_status_phase{namespace="tv",pod="sonarr-aaa11-bbb",phase="Running"}
+    values: 1x60
+  - series: kube_pod_container_resource_requests{namespace="tv",pod="sonarr-aaa11-bbb",container="sonarr",resource="memory",unit="byte"}
+    values: 3221225472x60
+  - series: kube_pod_container_resource_limits{namespace="tv",pod="sonarr-aaa11-bbb",container="sonarr",resource="memory",unit="byte"}
+    values: 6442450944x60
+  - series: kube_verticalpodautoscaler_status_recommendation_containerrecommendations_lowerbound{namespace="tv",verticalpodautoscaler="sonarr",target_kind="Deployment",target_name="sonarr",container="sonarr",resource="memory",unit="byte",update_mode="InPlaceOrRecreate"}
+    values: 3221225472x60
+  alert_rule_test:
+  - eval_time: 50m
+    groupname: platform.vpa-admission
+    alertname: VpaZeroMemoryHeadroom
+    exp_alerts: []
+- name: off-mode-vpa-silent
+  interval: 1m
+  input_series:
+  - series: kube_pod_owner{namespace="db",pod="pg-1",owner_kind="StatefulSet",owner_name="pg"}
+    values: 1x60
+  - series: kube_pod_status_phase{namespace="db",pod="pg-1",phase="Running"}
+    values: 1x60
+  - series: kube_pod_container_resource_requests{namespace="db",pod="pg-1",container="pg",resource="memory",unit="byte"}
+    values: 1000000000x60
+  - series: kube_pod_container_resource_limits{namespace="db",pod="pg-1",container="pg",resource="memory",unit="byte"}
+    values: 1000000000x60
+  - series: kube_verticalpodautoscaler_status_recommendation_containerrecommendations_lowerbound{namespace="db",verticalpodautoscaler="pg",target_kind="StatefulSet",target_name="pg",container="pg",resource="memory",unit="byte",update_mode="Off"}
+    values: 900000000x60
+  alert_rule_test:
+  - eval_time: 50m
+    groupname: platform.vpa-admission
+    alertname: VpaZeroMemoryHeadroom
+    exp_alerts: []

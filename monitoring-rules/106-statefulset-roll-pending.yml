@@ -1,0 +1,69 @@
+## A StatefulSet pod that runs an older controller revision than its set's template
+## (infra-wvd5t).
+##
+## WHY. Under updateStrategy OnDelete the controller never rolls a pod and never advances
+## .status.currentRevision (openbao reported a June revision in December), so neither the
+## set's status nor a "current != update" rule can tell a pending roll from a done one. Until
+## 2026-12-25 nothing said so: openbao-0 ran 12-17's revision for days after a config
+## checksum change on 12-21, and the only accidental nudge was ZotCriticalImageNotPrepulled,
+## which sees image digests only.
+##
+## THE SHAPE. The pod's own `controller-revision-hash` label is the truth. kube-state-metrics
+## exports it as kube_pod_labels{label_controller_revision_hash} (allowlisted in
+## rancher-monitoring-config/rancher-monitoring-helmchartconfig.yml), kube_pod_owner names
+## the set, kube_statefulset_status_update_revision the template's revision. A pod whose
+## revision differs from its set's update revision for 24 h fires. RollingUpdate sets roll
+## within minutes, so they only show here when a roll is stuck (or a partition holds it).
+## `max without (instance)` on every input so a KSM move neither doubles nor splits it
+## (memory ksm_instance_churn_increase_false_fires_2026_12_16).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: statefulset-roll-pending
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: estate.statefulset-roll-pending
+    rules:
+    - alert: StatefulSetPodRollPending
+      expr: |
+        max by (namespace, statefulset, pod, revision, update_revision) (
+          label_replace(
+            label_replace(
+              max by (namespace, pod, label_controller_revision_hash) (
+                kube_pod_labels{label_controller_revision_hash!=""}
+              )
+              * on (namespace, pod) group_left (owner_name)
+              max by (namespace, pod, owner_name) (kube_pod_owner{owner_kind="StatefulSet"}),
+              "statefulset", "$1", "owner_name", "(.+)"
+            ),
+            "revision", "$1", "label_controller_revision_hash", "(.+)"
+          )
+          * on (namespace, statefulset) group_left (update_revision)
+          label_replace(
+            max by (namespace, statefulset, revision) (kube_statefulset_status_update_revision),
+            "update_revision", "$1", "revision", "(.+)"
+          )
+          unless on (namespace, statefulset, revision)
+          max by (namespace, statefulset, revision) (kube_statefulset_status_update_revision)
+        )
+      for: 24h
+      labels:
+        service: '{{ $labels.statefulset }}'
+        severity: warning
+        component: Platform
+        ## drift, nothing a visitor sees (README: statuspage)
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "{{ $labels.namespace }}/{{ $labels.pod }} still runs StatefulSet revision {{ $labels.revision }}, the template is {{ $labels.update_revision }} (24h+)"
+        description: |
+          The pod {{ $labels.namespace }}/{{ $labels.pod }} has run an older controller revision than its
+          StatefulSet's updateRevision for over a day, so a template change (image,
+          config checksum, env) is not live. Under updateStrategy OnDelete nothing
+          rolls it and .status.currentRevision never advances: delete the pod when it
+          is safe (a 1-replica set means a short outage). Under RollingUpdate a stuck
+          roll shows here too: `kubectl -n {{ $labels.namespace }} rollout status sts/{{ $labels.statefulset }}`.
+          Diff: `kubectl -n {{ $labels.namespace }} get controllerrevision {{ $labels.revision }} {{ $labels.update_revision }} -o yaml`.

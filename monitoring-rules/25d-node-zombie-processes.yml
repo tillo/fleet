@@ -1,0 +1,41 @@
+## Zombie build-up on a node (infra-nearh, 2026-12-23).
+##
+## longhorn_eio_autoheal exec'd `timeout 5 ls ...` into every Longhorn-mounting
+## pod every 5 min. BusyBox timeout leaves a watchdog to the container's PID 1;
+## an app as PID 1 never reaps it. qui reached ~13,800 zombies in 15 days, and
+## the first visible symptom was PodOOMKilled on the host-PID scanners
+## (etcd-priority, ceph-osd-priority) whose /proc walk is charged the procfs slab.
+## cAdvisor container_processes does not count zombies, so only the node-level
+## count (node-exporter --collector.processes) sees this.
+##
+## Baseline measured 2026-12-23 on the clean nodes: 0-2 zombies. 500 is a real
+## leak, far above any burst of unreaped short-lived children; the 1h `for`
+## keeps a transient storm from paging. One series per node; node-exporter series
+## carry only `instance` (node IP:9796), no node label, so do not aggregate it away.
+## It names the node by IP,
+## the owning pods are found with `ps -eo stat,ppid,comm | awk '$1~/^Z/'`.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-node-zombie-processes
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-node-zombie-processes
+    rules:
+    - alert: NodeZombieProcessesHigh
+      expr: |
+        node_processes_state{job="node-exporter",state="Z"} > 500
+      for: 1h
+      labels:
+        service: '{{ $labels.instance }}'
+        severity: warning
+        component: Platform
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "Node {{ $labels.instance }} holds {{ $value | printf \"%.0f\" }} zombie processes"
+        description: |
+          {{ $value | printf "%.0f" }} zombie processes on {{ $labels.instance }} for over an hour. A container whose PID 1 never reaps (an app, not an init) is inheriting orphans, usually from an exec'd command that forks (BusyBox timeout did it in infra-nearh). Find the parents: count zombies by PPid from a hostPID pod, map the PPid's cgroup to a pod. Restarting that pod clears them; fix whatever execs into it. Left alone it inflates procfs slab and OOM-kills the host-PID scanners (etcd-priority, ceph-osd-priority).

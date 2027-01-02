@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opennic-tier2
+  namespace: opennic
+spec:
+  selector:
+    matchLabels:
+      app: opennic-tier2
+  replicas: 1
+  # One static DMZ address: RollingUpdate would briefly run two pods claiming it.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: opennic-tier2
+      annotations:
+        # infra-l3q1: the pod's ONLY interface is its DMZ address 192.168.7.12 (NAD in
+        # dmz-egress), so bpi-r4 can DNAT the public resolver address straight at it and
+        # name it as a source. No cluster network, and Calico NetworkPolicy does not
+        # apply; fw4 (DMZ -> internet only) and the switch VLAN are the fence. named
+        # resolves for itself (127.0.0.1 below), so it needs no other DNS.
+        v1.multus-cni.io/default-network: dmz-egress/opennic-tier2
+    spec:
+      # infra-p6q07.6: the SA has no RBAC binding and the app has no Kubernetes client.
+      automountServiceAccountToken: false
+      containers:
+      - name: opennic-tier2
+        image: zot.mdapi.ch/mdapi/opennic-tier2:latest@sha256:669be21df8ce471fb3cd11769c59c908dc566113c0799f1dd74b2ff02e7bee88
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          privileged: true
+        ports:
+        - name: nameserver-udp
+          containerPort: 53
+          protocol: UDP
+        - name: nameserver-tcp
+          containerPort: 53
+          protocol: TCP
+        env:
+        - name: TZ
+          value: Europe/Zurich
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers:
+        - 127.0.0.1
+      imagePullSecrets:
+      - name: zot-pull

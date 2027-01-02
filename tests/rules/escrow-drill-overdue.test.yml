@@ -1,0 +1,74 @@
+# EscrowDrillOverdue (infra-360z): every (key, copy) pair of the two irreplaceable
+# keys needs a human proof-of-decrypt younger than 100 days. A pair that was never
+# proven fires through absent(); a stale one fires on age; a fresh set is quiet.
+# vmalert-tool's clock origin is 2000-01-01 (946684800): a sample of 946684800 is a
+# drill passed at t=0, 955238400 one passed at day 99.
+rule_files:
+- monitoring-rules/41-offsite-recoverability.yml
+evaluation_interval: 1h
+tests:
+- name: all-fresh-quiet
+  interval: 1h
+  input_series:
+  - series: escrow_drill_last_success_timestamp_seconds{key="openbao-age",copy="lastpass"}
+    values: 946684800x30
+  - series: escrow_drill_last_success_timestamp_seconds{key="openbao-age",copy="offline"}
+    values: 946684800x30
+  - series: escrow_drill_last_success_timestamp_seconds{key="rancher-backup-aescbc",copy="lastpass"}
+    values: 946684800x30
+  - series: escrow_drill_last_success_timestamp_seconds{key="rancher-backup-aescbc",copy="offline"}
+    values: 946684800x30
+  alert_rule_test:
+  - eval_time: 25h
+    groupname: app-backup.offsite-recoverability
+    alertname: EscrowDrillOverdue
+    exp_alerts: []
+- name: stale-pair-fires-missing-pair-fires
+  interval: 1h
+  input_series:
+  # proven at t=0, so 101 days old at eval time: stale
+  - series: escrow_drill_last_success_timestamp_seconds{key="openbao-age",copy="offline"}
+    values: 946684800x2500
+  # fresh: proven at day 99
+  - series: escrow_drill_last_success_timestamp_seconds{key="openbao-age",copy="lastpass"}
+    values: 955238400x2500
+  - series: escrow_drill_last_success_timestamp_seconds{key="rancher-backup-aescbc",copy="lastpass"}
+    values: 955238400x2500
+  # rancher-backup-aescbc/offline was never proven
+  alert_rule_test:
+  - eval_time: 101d
+    groupname: app-backup.offsite-recoverability
+    alertname: EscrowDrillOverdue
+    exp_alerts:
+    - exp_labels:
+        key: openbao-age
+        copy: offline
+        service: escrow-drill
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      exp_annotations:
+        summary: "Escrow drill overdue for openbao-age / offline: no proof-of-decrypt in 100 days"
+        description: >-
+          Nothing has proven within 100 days that this copy of an irreplaceable backup key
+          still exists and decrypts a real artifact. Run the drill in
+          ~/bootstrap/drills/escrow/README.md (verify-age-archive.sh for openbao-age,
+          rancher_backup_decrypt.py for rancher-backup-aescbc), then
+          `attest.py record --key openbao-age --copy offline --result PASS`.
+    - exp_labels:
+        key: rancher-backup-aescbc
+        copy: offline
+        service: escrow-drill
+        severity: warning
+        team: mdapi
+        component: Backups
+        statuspage: exclude
+      exp_annotations:
+        summary: "Escrow drill overdue for rancher-backup-aescbc / offline: no proof-of-decrypt in 100 days"
+        description: >-
+          Nothing has proven within 100 days that this copy of an irreplaceable backup key
+          still exists and decrypts a real artifact. Run the drill in
+          ~/bootstrap/drills/escrow/README.md (verify-age-archive.sh for openbao-age,
+          rancher_backup_decrypt.py for rancher-backup-aescbc), then
+          `attest.py record --key rancher-backup-aescbc --copy offline --result PASS`.

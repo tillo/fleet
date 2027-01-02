@@ -1,0 +1,69 @@
+## VolSync backup of vaultwarden-data to its own restic repo in B2 (per-repo password and
+## prefix-scoped B2 key, tests/test_volsync_restic_creds_are_per_repo.py). The three
+## /mdapi/volsync/repo/vaultwarden-data/* items are minted by ~/bin/volsync-repo-keys.py
+## once this bundle is on main; until then the ExternalSecret waits and nothing runs.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: volsync-ceph-backup-restic
+  namespace: vaultwarden
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: akeyless
+  target:
+    name: volsync-ceph-backup-restic
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      data:
+        RESTIC_REPOSITORY: "s3:https://s3.us-west-001.backblazeb2.com/saltminio/ceph-backup/vaultwarden-data"
+        RESTIC_PASSWORD: "{{ .restic_password }}"
+        AWS_ACCESS_KEY_ID: "{{ .b2_key_id }}"
+        AWS_SECRET_ACCESS_KEY: "{{ .b2_app_key }}"
+  data:
+    - secretKey: restic_password
+      remoteRef:
+        key: /mdapi/volsync/repo/vaultwarden-data/restic-password
+    - secretKey: b2_key_id
+      remoteRef:
+        key: /mdapi/volsync/repo/vaultwarden-data/b2-key-id
+    - secretKey: b2_app_key
+      remoteRef:
+        key: /mdapi/volsync/repo/vaultwarden-data/b2-key
+---
+## Hourly: a password saved on a phone should not wait a day for its first off-site copy.
+## The volume is a few MiB, so an hourly restic run costs seconds. The mover runs as the
+## pod's uid, which owns every file on the volume.
+apiVersion: volsync.backube/v1alpha1
+kind: ReplicationSource
+metadata:
+  name: vaultwarden-data
+  namespace: vaultwarden
+spec:
+  sourcePVC: vaultwarden-data
+  trigger:
+    schedule: "17 * * * *"
+  restic:
+    repository: volsync-ceph-backup-restic
+    copyMethod: Snapshot
+    volumeSnapshotClassName: ceph-block
+    cacheCapacity: 1Gi
+    cacheStorageClassName: volsync-cache-uid1000
+    pruneIntervalDays: 7
+    retain:
+      hourly: 24
+      daily: 14
+      weekly: 8
+      monthly: 12
+    ## The namespace enforces PSA restricted: without runAsNonRoot and a seccomp
+    ## profile the API server refuses every mover pod and the backup never runs
+    ## (tests/test_volsync_movers_pass_psa_restricted.py). The data is owned by uid 1000
+    ## (the server's own uid), so no fsGroup is needed.
+    moverSecurityContext:
+      runAsUser: 1000
+      runAsGroup: 1000
+      runAsNonRoot: true
+      seccompProfile:
+        type: RuntimeDefault

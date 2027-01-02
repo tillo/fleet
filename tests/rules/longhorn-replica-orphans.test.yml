@@ -1,0 +1,51 @@
+# LonghornReplicaOrphansLingering (infra-civ6c): every node window left that node's Longhorn
+# replica directories on disk (qui 12-10, quo 12-19, qua 12-23; 329 dirs) because
+# orphan-resource-auto-deletion held only `instance`. quo's batch filled fio2-quo to 86 %
+# and NodeDiskHigh fired for days. The setting now includes replica-data, which deletes
+# an orphan after a 300 s grace, so a count held for 2 h means auto-deletion is off again
+# (a Harvester upgrade resetting the ManagedChart value) or failing.
+# Gauge pushed hourly by f/probe/daily_infra_health.
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 5m
+tests:
+- name: a-node-window-batch-cleared-by-auto-deletion-is-silent
+  interval: 5m
+  input_series:
+  - series: longhorn_replica_orphans{job="daily_infra_health",node="quo"}
+    values: '0x24 109x12 0x36'
+  - series: longhorn_replica_orphans{job="daily_infra_health",node="qui"}
+    values: '0x72'
+  alert_rule_test:
+  - eval_time: 3h30m
+    groupname: app-batch-jobs.infra-health
+    alertname: LonghornReplicaOrphansLingering
+    exp_alerts: []
+- name: orphans-held-for-2h-fire-per-node
+  interval: 5m
+  input_series:
+  - series: longhorn_replica_orphans{job="daily_infra_health",node="quo"}
+    values: '0x12 109x60'
+  - series: longhorn_replica_orphans{job="daily_infra_health",node="qui"}
+    values: '0x72'
+  alert_rule_test:
+  - eval_time: 2h55m
+    groupname: app-batch-jobs.infra-health
+    alertname: LonghornReplicaOrphansLingering
+    exp_alerts: []
+  - eval_time: 4h
+    groupname: app-batch-jobs.infra-health
+    alertname: LonghornReplicaOrphansLingering
+    exp_alerts:
+    - exp_labels:
+        job: daily_infra_health
+        node: quo
+        service: longhorn
+        namespace: longhorn-system
+        severity: warning
+        component: Storage
+        statuspage: exclude
+        team: mdapi
+      exp_annotations:
+        summary: "quo holds 109 Longhorn replica orphans for 2 h"
+        description: "Longhorn replica directories with no Replica CR are not being auto-deleted on quo, so they keep filling its disks (infra-civ6c: 109 of them took fio2-quo to 86 %). Check that the setting orphan-resource-auto-deletion still contains replica-data. A Harvester upgrade can reset ManagedChart fleet-local/harvester, so re-set spec.values.longhorn.defaultSettings.orphanResourceAutoDeletion to \"replica-data;instance\" there. If the setting is right, read the longhorn-manager logs on quo for orphan deletion errors."

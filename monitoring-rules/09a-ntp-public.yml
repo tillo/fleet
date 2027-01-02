@@ -1,0 +1,86 @@
+## Public-facing NTP component. The chrony pod in the ntppool namespace
+## participates in pool.ntp.org — i.e. other people on the internet sync
+## their clocks from it. A failure here doesn't just affect us, it affects
+## anyone routed to our pool entry until the pool's monitoring observes the
+## drop and stops handing out our IP.
+##
+## Internal NTP health (chrony on the cluster nodes, etc.) is covered by
+## the existing 09-ntp.yml rules and intentionally stays on component
+## 'General' (admin-only). This file is the public-service angle only.
+
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: app-ntp-public
+  namespace: monitoring
+  labels:
+    monitoring-stack: mdapi
+spec:
+  groups:
+  - name: app-ntp-public.workload
+    rules:
+    ## NtppoolChronyDown removed (infra-3rm.8): the same replica arithmetic as
+    ## NtpChronyUnavailable (09-ntp.yml), which pages for it; its pool-impact text moved there.
+
+    - alert: NtppoolExternalScoreLow
+      ## Driven by Windmill probe f/probe/ntppool_external_score
+      ## (hits the public scoring API for our pool IPs). Pool monitoring
+      ## scores range -1000..20 with 10 being "in active rotation".
+      expr: ntppool_external_score < 10
+      for: 30m
+      labels:
+        service: 'chrony'
+        namespace: '{{ if or (eq $labels.namespace "") (eq $labels.namespace "monitoring") }}ntppool{{ else }}{{ $labels.namespace }}{{ end }}'
+        severity: warning
+        component: NTP
+        statuspage: include
+        team: mdapi
+      annotations:
+        summary: "ntp.pool.org score for {{ $labels.ip }} dropped to {{ $value }}"
+        description: |
+          The pool monitoring system's score for our advertised pool IP has
+          dropped below the in-rotation threshold (10). Below 10 means the
+          pool will stop handing out our IP to clients until the score
+          recovers. Drops are usually caused by sustained packet loss,
+          high stratum, or large offset.
+
+    - alert: NtppoolV6ClientsBlind
+      ## infra-yfshc: the v6 census (f/probe/ntppool_clients) reads the nat64 stream that
+      ## bpi-r4's jool-session-shipper fills. When the shipper dropped UDP/123 (12-18) the
+      ## v6 total sat at 0 for 11 days while NAT64 translated ~9k NTP sessions. NTP is
+      ## ~97% of the NAT64 table, so >1000 sessions with zero v6 clients = blind census.
+      ## Test: tests/rules/09a-ntp-public.test.yml.
+      expr: ntppool_clients_total{family="v6"} == 0 and on() max(bpi_r4_nat64_sessions) > 1000
+      for: 3h
+      labels:
+        service: 'chrony'
+        namespace: ntppool
+        severity: warning
+        component: NTP
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "ntppool v6 client census reads 0 while NAT64 holds {{ with query \"max(bpi_r4_nat64_sessions)\" }}{{ . | first | value | printf \"%.0f\" }}{{ end }} sessions"
+        description: |
+          f/probe/ntppool_clients counts 0 IPv6 pool clients, yet bpi-r4's Jool table is
+          busy, and NTP is nearly all of it. The census is blind, not idle: check that
+          /usr/local/bin/jool-session-shipper.sh on bpi-r4 still ships UDP/123 rows to
+          192.168.7.11 into the OpenObserve nat64 stream, and that the probe's NTP_DSTS
+          still matches where the router DNATs the pool's v6 clients.
+
+    - alert: NtppoolExternalScoreProbeStale
+      expr: time() - ntppool_external_score_last_run_timestamp_seconds > 3 * 3600
+      for: 1h
+      labels:
+        service: 'chrony'
+        namespace: '{{ if or (eq $labels.namespace "") (eq $labels.namespace "monitoring") }}ntppool{{ else }}{{ $labels.namespace }}{{ end }}'
+        severity: warning
+        component: NTP
+        statuspage: exclude
+        team: mdapi
+      annotations:
+        summary: "ntppool external-score probe stale ({{ $value | humanizeDuration }})"
+        description: |
+          Windmill ntppool_external_score probe hasn't pushed in >3h. The
+          NtppoolExternalScoreLow alert is silently broken until this
+          resolves.

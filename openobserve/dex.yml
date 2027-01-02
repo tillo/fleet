@@ -1,0 +1,226 @@
+# Dex for OpenObserve SSO (infra-3av5, RBAC Phase 2). O2 EE signs users in only through Dex;
+# Dex has one connector, Keycloak realm tilloch, client o2-dex.
+#
+#   browser -> https://logs.mdapi.ch/web/cb -> Dex https://logs.mdapi.ch/dex (path /dex on the
+#   O2 host, o2-ing.yml) -> idp.mdapi.ch client o2-dex -> /dex/callback -> O2 /config/redirect
+#
+# Who gets in: the Keycloak client o2-dex is kc-gated to realm role mdapi-o2, held only by
+# group /MDAPI/o2-admin. Family/Friends never reach Dex. The group also holds the o2-dex
+# CLIENT role "ou=default,role=admin", which a User Client Role mapper emits as the `groups`
+# claim. O2 (O2_MAP_GROUP_TO_ROLE=false) reads that DN as org=default, base role=admin.
+# Anyone else who reached O2 would get O2_DEX_DEFAULT_ROLE=viewer (second fence).
+#
+# Email: O2 refuses an SSO login whose email belongs to a native user, and the native root
+# IS the user's Keycloak email. o2-dex therefore emits a hardcoded claim o2_email
+# (hostmaster@mdapi.ch) and this connector takes the email from it. overrideClaimMapping is
+# required: without it Dex prefers the standard `email` claim whenever it is present.
+# ⚠️ The hardcoded claim fits a single member. A second o2-admin member needs a per-user
+# attribute mapper instead, or both would share one O2 account.
+#
+# Keycloak side (imperative, realm config is not in GitOps): client o2-dex, its client role,
+# the two mappers, group /MDAPI/o2-admin, `kc-gate add o2-dex mdapi-o2 --group ...`.
+# ⛔ Remove the realm default client scope `groups` from o2-dex. It also writes the `groups`
+# claim (every realm group the user is in), and O2 reads each non-DN string as an ORG name:
+# the first login on 12-28 created 12 orgs (Admin, Family, VPN, ...), which self-hosted O2
+# cannot delete (org deletion is cloud-only). Check with Keycloak's evaluate-scopes example
+# ID token: `groups` must hold exactly ["ou=default,role=admin"].
+#
+# Storage is memory, one replica: a restart drops Dex's refresh tokens and signing keys, so
+# the next O2 request re-runs the login. If Dex is down, root native login still works
+# (O2_DEX_NATIVE_LOGIN_ENABLED=true, the break-glass).
+#
+# Secrets (Akeyless, ns store reads /mdapi/openobserve/*):
+#   /mdapi/openobserve/dex/o2-client-secret        Dex static client <-> O2_DEX_CLIENT_SECRET
+#   /mdapi/openobserve/dex/keycloak-client-secret  Keycloak client o2-dex
+# Tests: tests/test_openobserve_dex_sso.py
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dex-config
+  namespace: openobserve
+  labels:
+    app: dex
+data:
+  config.yaml: |
+    issuer: https://logs.mdapi.ch/dex
+    storage:
+      type: memory
+    web:
+      http: 0.0.0.0:5556
+    telemetry:
+      http: 0.0.0.0:5558
+    logger:
+      level: info
+      format: json
+    frontend:
+      issuer: OpenObserve
+    expiry:
+      idTokens: 10m
+      refreshTokens:
+        validIfNotUsedFor: 24h
+    oauth2:
+      responseTypes: [code]
+      skipApprovalScreen: true
+    enablePasswordDB: false
+    staticClients:
+      - id: o2-client
+        name: OpenObserve
+        redirectURIs:
+          - https://logs.mdapi.ch/config/redirect
+        secretEnv: DEX_O2_CLIENT_SECRET
+    connectors:
+      - type: oidc
+        id: keycloak
+        name: MDAPI SSO
+        config:
+          issuer: https://idp.mdapi.ch/realms/tilloch
+          clientID: o2-dex
+          clientSecret: $DEX_KEYCLOAK_CLIENT_SECRET
+          redirectURI: https://logs.mdapi.ch/dex/callback
+          scopes: [openid, profile, email]
+          # o2-dex requires PKCE S256 (Keycloak client attribute); pinned rather than auto-detected.
+          pkceChallenge: S256
+          insecureEnableGroups: true
+          overrideClaimMapping: true
+          claimMapping:
+            email: o2_email
+            groups: groups
+          userNameKey: preferred_username
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: dex
+  namespace: openobserve
+spec:
+  refreshInterval: 5m0s
+  secretStoreRef:
+    kind: SecretStore
+    name: akeyless
+  target:
+    name: dex
+    creationPolicy: Owner
+  data:
+  - remoteRef: { key: /mdapi/openobserve/dex/o2-client-secret }
+    secretKey: DEX_O2_CLIENT_SECRET
+  - remoteRef: { key: /mdapi/openobserve/dex/keycloak-client-secret }
+    secretKey: DEX_KEYCLOAK_CLIENT_SECRET
+---
+# The same Akeyless item as DEX_O2_CLIENT_SECRET above, under O2's name: one item, so the two
+# sides cannot drift. Rotate by writing the item; Reloader restarts Dex and openobserve-0.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: openobserve-dex
+  namespace: openobserve
+spec:
+  refreshInterval: 5m0s
+  secretStoreRef:
+    kind: SecretStore
+    name: akeyless
+  target:
+    name: openobserve-dex
+    creationPolicy: Owner
+  data:
+  - remoteRef: { key: /mdapi/openobserve/dex/o2-client-secret }
+    secretKey: O2_DEX_CLIENT_SECRET  # gitleaks:allow (key name, not a value)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dex
+  namespace: openobserve
+  labels:
+    app: dex
+  annotations:
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: dex
+  template:
+    metadata:
+      labels:
+        app: dex
+    spec:
+      # Restartable, and root native login covers an outage.
+      priorityClassName: mdapi-low
+      # Memory storage: Dex calls no Kubernetes API.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      # zot requires auth; the namespace's zot-pull Secret is o2-zot-pull-es.yml.
+      imagePullSecrets:
+      - name: zot-pull
+      containers:
+      - name: dex
+        # Through zot (Kyverno require-zot-registry); ghcr.io/dexidp/dex, same tag and digest.
+        image: zot.mdapi.ch/dexidp/dex:v2.46.1@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
+        imagePullPolicy: IfNotPresent
+        # Skip the image's gomplate entrypoint: the config is final as mounted.
+        command: ["/usr/local/bin/dex", "serve", "/etc/dex/cfg/config.yaml"]
+        envFrom:
+        - secretRef:
+            name: dex
+        ports:
+        - name: http
+          containerPort: 5556
+        - name: telemetry
+          containerPort: 5558
+        readinessProbe:
+          httpGet:
+            path: /healthz/ready
+            port: telemetry
+          periodSeconds: 10
+        ## Liveness reads storage: /dex/keys loads the signing keys. On 12-28 Dex wedged with
+        ## /dex/keys and /dex/auth hanging, while /healthz/ready (a cached result) and
+        ## /healthz/live still answered. The pod stayed Ready, and SSO hung until a hand
+        ## restart. Memory storage, so a restart costs only a re-login.
+        livenessProbe:
+          httpGet:
+            path: /dex/keys
+            port: http
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 3
+        resources:
+          requests:
+            cpu: 10m
+            memory: 48Mi
+          limits:
+            memory: 192Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        volumeMounts:
+        - name: config
+          mountPath: /etc/dex/cfg
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: dex-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dex
+  namespace: openobserve
+  labels:
+    app: dex
+spec:
+  selector:
+    app: dex
+  ports:
+  - name: http
+    port: 5556
+    targetPort: http

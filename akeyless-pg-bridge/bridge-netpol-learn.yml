@@ -1,0 +1,47 @@
+# LEARN MODE: logs every new OUTBOUND flow from the akeyless-pg-bridge pod and blocks
+# NOTHING (infra-j4em, user decision 2026-12-26 option A).
+# Why: the bridge FORWARD-accepts and MASQUERADEs everything the CM-VM Akeyless gateway
+# sends down wg_csm, and bpi-r4 routes the whole Service CIDR (10.53.0.0/16) into the
+# tunnel, so cm can reach any ClusterIP. Forwarded packets leave the pod with the pod IP,
+# so this egress policy sees all of them. Measured need (2026-12-26): CoreDNS, the cribl
+# HEC, the API server (gateway k8s auth for the ESO per-namespace stores) and 5432 on
+# paperless-pg, gitlab-pg and the ha-recorder pg (hourly producers), plus the WireGuard
+# dial to 192.168.1.254:51822. The API server appears only as post-DNAT node IPs:6443,
+# which is why this window runs before the enforcing fence. After >= 7 days:
+# /netpol-learn-analyse akeyless-pg-bridge, then replace this file with enforce.* ending
+# in Log + Deny (security-surface MR: ask, then merge).
+# Pre-allowed unlogged: DNS, and the cribl leader's HEC 8088 (the gateway opens a new
+# connection per batch, ~16/s measured on the bpi-r4 conntrack 2026-12-29).
+# ⛔ MUST NOT BLOCK: keep Log then the trailing unconditional Allow.
+# Test: tests/test_akeyless_pg_bridge_learn_never_blocks.py
+apiVersion: crd.projectcalico.org/v1
+kind: NetworkPolicy
+metadata:
+  name: learn.akeyless-pg-bridge-egress
+  namespace: akeyless-pg-bridge
+spec:
+  order: 500
+  selector: app == "akeyless-pg-bridge"
+  types:
+    - Egress
+  egress:
+    - action: Allow
+      protocol: UDP
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: k8s-app == "kube-dns"
+        ports: [53]
+    - action: Allow
+      protocol: TCP
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == "kube-system"
+        selector: k8s-app == "kube-dns"
+        ports: [53]
+    - action: Allow
+      protocol: TCP
+      destination:
+        namespaceSelector: kubernetes.io/metadata.name == "cribl"
+        selector: app.kubernetes.io/instance == "logstream-leader"
+        ports: [8088]
+    - action: Log
+    - action: Allow

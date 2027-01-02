@@ -1,0 +1,78 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pms-docker
+  namespace: tv
+spec:
+  selector:
+    matchLabels:
+      app: pms-docker
+  replicas: 1
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: pms-docker
+        ## Background library work (analysis, thumbnails, intro/credit detection)
+        ## saturates the 8-CPU limit by design; measured 2026-12-07, the throttle
+        ## peaks had no playback session. The viewer-facing signal is
+        ## plex_transcode_slow instead (openobserve/scripts/oo-plex-alerts.py).
+        monitoring.mdapi.ch/cpu-throttle-exempt: "true"
+    spec:
+      ## SA tv/default holds no Role and the app has no Kubernetes client:
+      ## the token is unused (infra-p6q07.6).
+      automountServiceAccountToken: false
+      ## mdapi-default, not the tv namespace's mdapi-low (user, 2026-12-09,
+      ## infra-r9mzd.169). As mdapi-low (preemptionPolicy Never) Plex was the first
+      ## victim of every node window and could not preempt its way back: down
+      ## 5-55 min per window (media_plex_down, o2 infra-ccglp). The 4Gi request is
+      ## real (30 d RSS max 3.2 GiB). paperless, nextcloud fulltextsearch,
+      ## dependency-track and backstage moved to mdapi-low in exchange.
+      priorityClassName: mdapi-default
+      containers:
+      - name: pms-docker
+        image: plexinc/pms-docker:latest@sha256:78be67b5a53da4ca21c9c78614486b9e54a39715f2c4eb558b451c7ff49e02ff
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 32400
+        resources:
+          requests:
+            cpu: 100m
+            memory: 4Gi
+          # 2026-06-06: limits.cpu 4 -> 8 to absorb Plex transcoding /
+          # library-scan bursts that were CFS-throttled >50% of periods.
+          # VPA maxAllowed.cpu raised to 8000m in lockstep (vpa-objects).
+          # 2026-11-04 (infra-r9mzd.9): with the VPA on RequestsOnly these limits
+          # are the REAL ceiling (no more 80:1 ratio scaling to 111 cores).
+          # memory 6Gi -> 10Gi = VPA maxAllowed, so the VPA request (~9.4Gi
+          # target) never exceeds the limit; above the 30 d working-set peak
+          # (7.9Gi, RSS ~2Gi) and below the 14.1Gi limit the ratio had applied.
+          limits:
+            cpu: 8
+            memory: 10Gi
+        env:
+        - name: TZ
+          value: Europe/Zurich
+        - name: PLEX_CLAIM
+          value: claim-V9R4xvBixsJK6GbbjPkn
+        - name: ADVERTISE_IP
+          value: http://31.3.128.62:32400/
+        volumeMounts:
+        - name: pms-docker-config
+          mountPath: /config
+        - name: pms-docker-transcode
+          mountPath: /transcode
+        - name: tv
+          mountPath: /data
+      volumes:
+      - name: pms-docker-config
+        persistentVolumeClaim:
+          claimName: pms-docker-config
+      - name: pms-docker-transcode
+        persistentVolumeClaim:
+          # Fio Longhorn scratch since 2026-11-04 (infra-r9mzd.9), off Ceph.
+          claimName: pms-docker-transcode-fio
+      - name: tv
+        persistentVolumeClaim:
+          claimName: tv-v3-ceph

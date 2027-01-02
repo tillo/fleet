@@ -1,0 +1,80 @@
+# FioCardPowerGoverning (infra-m42.22): the power-budget alarm on qua's Duo paged
+# FioCardWarningRaised as critical. f/probe/fio_card_wear now pushes it as
+# fio_card_power_governing and leaves fio_card_warning at 0, so it warns instead.
+#
+# infra-umf24: the VSL4 cards (qui/quo, 24.75 W limit, ~9 W average draw) log
+# momentary power-monitor spikes, and now and then a 6-hourly probe run lands on one.
+# quo fct0 12-26/12-28/12-31 and qui fct1 01-01 were each ONE sample, held 6 h by the
+# Pushgateway. Only the Duo (override, threshold Disabled) fires on one sample; any
+# other card needs two consecutive runs (7 h).
+rule_files:
+- monitoring-rules/batch-jobs/12-batch-jobs.yml
+evaluation_interval: 15m
+tests:
+- name: governing-warns-and-does-not-page-critical
+  interval: 15m
+  input_series:
+  - series: fio_card_power_governing{job="fio_card_wear",node="qua",card="fct1",model="F01-001-2T41-CS-0001"}
+    values: '1x40'
+  - series: fio_card_warning{job="fio_card_wear",node="qua",card="fct1",model="F01-001-2T41-CS-0001"}
+    values: '0x40'
+  alert_rule_test:
+  - eval_time: 30m
+    groupname: app-batch-jobs.fio-card-wear
+    alertname: FioCardPowerGoverning
+    exp_alerts: []
+  - eval_time: 2h
+    groupname: app-batch-jobs.fio-card-wear
+    alertname: FioCardPowerGoverning
+    exp_alerts:
+    - exp_labels: {job: fio_card_wear, node: qua, card: fct1, model: F01-001-2T41-CS-0001, service: fusionio, severity: warning, component: Storage, team: mdapi}
+      exp_annotations:
+        summary: "fio card qua/fct1 throttles writes to its PCIe power budget"
+        description: "fio-status reports write governing (or the \"Over PCIe power budget\nalarm\") on this card. Data is safe; writes are slower. On qua's Duo\ncheck `cat /sys/module/iomemory_vsl/parameters/external_power_override`\n(want 1347D0A61) and the insmod line in /oem/96b_iomemory_vsl3.yaml,\nthen `fio-status -a /dev/fct1` for \"PCIe Power limit threshold\".\n"
+  - eval_time: 2h
+    groupname: app-batch-jobs.fio-card-wear
+    alertname: FioCardWarningRaised
+    exp_alerts: []
+- name: a-quiet-card-stays-silent
+  interval: 15m
+  input_series:
+  - series: fio_card_power_governing{job="fio_card_wear",node="qua",card="fct1",model="F01-001-2T41-CS-0001"}
+    values: '0x40'
+  alert_rule_test:
+  - eval_time: 9h
+    groupname: app-batch-jobs.fio-card-wear
+    alertname: FioCardPowerGoverning
+    exp_alerts: []
+- name: one-vsl4-sample-is-a-spike-not-an-alert
+  # qui fct1 2027-01-01: the 11:20 run read governing, the 17:20 run did not.
+  interval: 15m
+  input_series:
+  - series: fio_card_power_governing{job="fio_card_wear",node="qui",card="fct1",model="763838-B21"}
+    values: '0x4 1x23 0x20'
+  alert_rule_test:
+  - eval_time: 3h
+    groupname: app-batch-jobs.fio-card-wear
+    alertname: FioCardPowerGoverning
+    exp_alerts: []
+  - eval_time: 6h45m
+    groupname: app-batch-jobs.fio-card-wear
+    alertname: FioCardPowerGoverning
+    exp_alerts: []
+- name: vsl4-governing-two-runs-in-a-row-warns
+  interval: 15m
+  input_series:
+  - series: fio_card_power_governing{job="fio_card_wear",node="quo",card="fct0",model="775670-B21"}
+    values: '1x40'
+  alert_rule_test:
+  - eval_time: 6h45m
+    groupname: app-batch-jobs.fio-card-wear
+    alertname: FioCardPowerGoverning
+    exp_alerts: []
+  - eval_time: 7h15m
+    groupname: app-batch-jobs.fio-card-wear
+    alertname: FioCardPowerGoverning
+    exp_alerts:
+    - exp_labels: {job: fio_card_wear, node: quo, card: fct0, model: 775670-B21, service: fusionio, severity: warning, component: Storage, team: mdapi}
+      exp_annotations:
+        summary: "fio card quo/fct0 write-governs across two probe runs"
+        description: "fio-status read write governing (or the \"Over PCIe power budget\nalarm\") on two consecutive 6-hourly runs. One run is a momentary\npower-monitor spike and does not fire (infra-umf24). Check\n`fio-status -a` on quo: \"PCIe Bus power\" average against \"PCIe\nPower limit threshold\", and what is writing to the card.\n"

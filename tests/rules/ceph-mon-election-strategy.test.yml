@@ -1,0 +1,88 @@
+# CephMonElectionStrategyNotConnectivity / CephMonElectionStrategyProbeFailing
+# (infra-r9mzd.253): a monmap back at classic (1)
+# and disallow (2) fire, connectivity (3) stays silent; a failing probe fires after 2h.
+rule_files:
+- monitoring-rules/30f-ceph-mon-election-strategy.yml
+evaluation_interval: 1m
+tests:
+- name: classic-fires-connectivity-stays-silent
+  interval: 1m
+  input_series:
+  - series: ceph_mon_election_strategy{job="pushgateway",exported_job="ceph_mon_election_strategy"}
+    values: '1x150'
+  # disallow (2) is not connectivity either: must fire too
+  - series: ceph_mon_election_strategy{job="pushgateway",exported_job="ceph_mon_election_strategy_b"}
+    values: '2x150'
+  alert_rule_test:
+  - eval_time: 110m
+    groupname: app-ceph-mon-election-strategy
+    alertname: CephMonElectionStrategyNotConnectivity
+    exp_alerts: []
+  - eval_time: 130m
+    groupname: app-ceph-mon-election-strategy
+    alertname: CephMonElectionStrategyNotConnectivity
+    exp_alerts:
+    - exp_labels:
+        job: pushgateway
+        exported_job: ceph_mon_election_strategy
+        service: ceph
+        namespace: rook-ceph
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: 'Ceph mon election strategy is 1, not connectivity (3)'
+        description: |
+          The monmap election_strategy is 1 (1 classic, 2 disallow, 3 connectivity). Under classic, a partial cut between two mon nodes lets each of them lead a quorum with the third: that split the mons on 2026-12-23 (CephMonDownQuorumAtRisk, infra-r9mzd.252). Connectivity was set by hand on 2026-12-24; Rook does not manage it outside stretch mode, and a monmap rebuilt from scratch comes back at classic.
+          Check: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph mon dump -f json  (election_strategy).
+          Fix: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph mon set election_strategy connectivity  (the mons re-elect once, a few seconds). The alert clears on the next hourly probe run (f/probe/ceph_mon_election_strategy).
+    - exp_labels:
+        job: pushgateway
+        exported_job: ceph_mon_election_strategy_b
+        service: ceph
+        namespace: rook-ceph
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: 'Ceph mon election strategy is 2, not connectivity (3)'
+        description: |
+          The monmap election_strategy is 2 (1 classic, 2 disallow, 3 connectivity). Under classic, a partial cut between two mon nodes lets each of them lead a quorum with the third: that split the mons on 2026-12-23 (CephMonDownQuorumAtRisk, infra-r9mzd.252). Connectivity was set by hand on 2026-12-24; Rook does not manage it outside stretch mode, and a monmap rebuilt from scratch comes back at classic.
+          Check: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph mon dump -f json  (election_strategy).
+          Fix: kubectl -n rook-ceph exec deploy/rook-ceph-tools -- ceph mon set election_strategy connectivity  (the mons re-elect once, a few seconds). The alert clears on the next hourly probe run (f/probe/ceph_mon_election_strategy).
+- name: connectivity-is-silent
+  interval: 1m
+  input_series:
+  - series: ceph_mon_election_strategy
+    values: '3x150'
+  alert_rule_test:
+  - eval_time: 140m
+    groupname: app-ceph-mon-election-strategy
+    alertname: CephMonElectionStrategyNotConnectivity
+    exp_alerts: []
+- name: probe-failure-fires-after-2h
+  interval: 1m
+  input_series:
+  - series: ceph_mon_election_strategy_probe_success
+    values: '0x150'
+  alert_rule_test:
+  - eval_time: 110m
+    groupname: app-ceph-mon-election-strategy
+    alertname: CephMonElectionStrategyProbeFailing
+    exp_alerts: []
+  - eval_time: 130m
+    groupname: app-ceph-mon-election-strategy
+    alertname: CephMonElectionStrategyProbeFailing
+    exp_alerts:
+    - exp_labels:
+        service: ceph
+        namespace: rook-ceph
+        severity: warning
+        component: Storage
+        team: mdapi
+      exp_annotations:
+        summary: 'f/probe/ceph_mon_election_strategy failed for 2h: no election-strategy guard'
+        description: |
+          The hourly probe could not read `ceph mon dump -f json` from the rook-ceph-tools pod, so no strategy reading exists (its gauge was cleared) and CephMonElectionStrategyNotConnectivity is blind.
+          Usual causes: the toolbox pod is down (cluster alerts cover it), or the heal worker SA lost its rook-ceph pods/exec grant (heal-ceph-exec-pin allows `ceph mon dump -f json`).
+          Read the last job log in Windmill (script f/probe/ceph_mon_election_strategy).

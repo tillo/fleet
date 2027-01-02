@@ -1,0 +1,92 @@
+# Prune autobrr's pre-migration DB backups (infra-ejkp1).
+#
+# Before each schema migration autobrr copies its whole SQLite DB to
+# /config/autobrr.db_sv0_<YYYY-MM-DD.HH-MM-SS>.backup and never deletes one. The DB is
+# ~1.3 GB and the volume 10 Gi: on 2026-12-26 three copies held half of it. Each day this
+# keeps the newest KEEP by name (the fixed-width timestamp sorts in time order) and
+# deletes the older ones. The live DB, its -wal/-shm and every other file are left alone.
+#
+# The volume is Longhorn RWO, so the pod must land on autobrr's node (required
+# podAffinity); a pod on another node would hang on a multi-attach error. It runs as root
+# because the files and /config are root-owned; fsGroup is deliberately unset, since it
+# would chown autobrr's files. No network is needed.
+#
+# Schedule is UTC with no spec.timeZone: the KSM image has no tzdata (see
+# transmission-restart-cron.yml). Pinned by tests/test_autobrr_backup_prune.py.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: autobrr-backup-prune
+  namespace: tv
+spec:
+  schedule: "30 4 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 600
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels:
+            app: autobrr-backup-prune
+        spec:
+          restartPolicy: Never
+          priorityClassName: mdapi-low
+          automountServiceAccountToken: false
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app: autobrr
+                  topologyKey: kubernetes.io/hostname
+          securityContext:
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: prune
+              image: docker.io/busybox:1.38.0@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: PRUNE_DIR
+                  value: /config
+                - name: KEEP
+                  value: "2"
+                - name: LC_ALL
+                  value: C
+              command:
+                - sh
+                - -c
+                - |
+                  set -eu
+                  cd "$PRUNE_DIR"
+                  set -- autobrr.db_sv0_*.backup
+                  if [ ! -e "$1" ]; then echo "no backups"; exit 0; fi
+                  excess=$(( $# - KEEP ))
+                  for f in "$@"; do
+                    [ "$excess" -gt 0 ] || break
+                    echo "delete $f ($(wc -c < "$f") bytes)"
+                    rm -f -- "$f"
+                    excess=$(( excess - 1 ))
+                  done
+                  echo "kept:"; ls -l autobrr.db_sv0_*.backup
+              resources:
+                requests: { cpu: 10m, memory: 16Mi }
+                limits: { memory: 64Mi }
+              securityContext:
+                runAsUser: 0
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: autobrr-config
+                  mountPath: /config
+          volumes:
+            - name: autobrr-config
+              persistentVolumeClaim:
+                claimName: autobrr-config

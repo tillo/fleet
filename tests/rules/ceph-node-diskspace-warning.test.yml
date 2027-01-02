@@ -1,0 +1,73 @@
+# CephNodeDiskspaceWarning (o2 infra-6n0ft, 2026-12-28): the 2d predict_linear read a
+# Longhorn replica rebuild as a fill trend. On 12-26 at 23:09Z twelve replicas were rebuilt
+# onto quo's extra disk fio2-quo (/dev/fioa3). About 890 GiB landed in 1.5 h, then the
+# disk stayed flat at 58% used, and the alert fired for two days. Over 30 days, 274 of the
+# rule's 428 firing-hours were on /var/lib/harvester/extra-disks/* mounts, all of them
+# rebuild or orphan-cleanup steps. Longhorn disks are judged by absolute level in
+# LonghornDiskCapacityHigh (>85%), so this trend rule covers only the host's own
+# filesystems.
+#
+# Both series fill at the same steady rate (1e8 B/min from 1e12 B, 1 m samples so the
+# 48 h coverage guard passes): the OS disk must fire and the extra disk must not.
+#
+# 2027-01-02 (o2 infra-6n0ft, fix-not-holding): the rule also needs a LEVEL guard, the
+# one the node-exporter mixin's NodeFilesystemSpaceFillingUp warning carries (free
+# below 40%). quo /dev/sda5 (537 GiB) fired 01-01 15:20Z and again from 21:50Z at
+# 42-44% used: node_opt_image_prune holds the OS disks under 50% (it fired 12-30 10Z,
+# 49.5% -> 23%), and the image re-pulls after the infra-4ozem windows regrew ~50
+# GiB/day, which a 2d predict_linear projects past zero. Over 30 days the guard keeps
+# all 21.5 h on quarto sdh5 (83-87% used, real, infra-9932m) and drops the OS-disk
+# hours from 107.5 to 25.5; all 25.5 are from before 12-21, when the prune still
+# triggered at 60%.
+rule_files:
+- monitoring-rules/30-ceph.yml
+evaluation_interval: 1m
+tests:
+- name: steady-fill-fires-on-the-os-disk-never-on-a-longhorn-extra-disk
+  interval: 1m
+  input_series:
+  - series: node_filesystem_free_bytes{instance="192.168.1.192:9796",pod="ne-1",device="/dev/sda5",mountpoint="/opt"}
+    values: '1000000000000-100000000x4400'
+  - series: node_filesystem_free_bytes{instance="192.168.1.192:9796",pod="ne-1",device="/dev/fioa3",mountpoint="/var/lib/harvester/extra-disks/fio2-quo"}
+    values: '1000000000000-100000000x4400'
+  - series: node_filesystem_size_bytes{instance="192.168.1.192:9796",pod="ne-1",device="/dev/sda5",mountpoint="/opt"}
+    values: '2000000000000x4400'
+  - series: node_filesystem_size_bytes{instance="192.168.1.192:9796",pod="ne-1",device="/dev/fioa3",mountpoint="/var/lib/harvester/extra-disks/fio2-quo"}
+    values: '2000000000000x4400'
+  - series: node_uname_info{instance="192.168.1.192:9796",nodename="quo"}
+    values: '1x4400'
+  alert_rule_test:
+  - eval_time: 3d
+    groupname: nodes
+    alertname: CephNodeDiskspaceWarning
+    exp_alerts:
+    - exp_labels:
+        instance: 192.168.1.192:9796
+        device: /dev/sda5
+        nodename: quo
+        service: ceph
+        namespace: rook-ceph
+        oid: 1.3.6.1.4.1.50495.1.2.1.8.4
+        severity: warning
+        type: ceph_default
+        team: mdapi
+        component: Storage
+      exp_annotations:
+        description: Filesystem /dev/sda5 on quo will be full in less than 5 days based on the 48 hour trailing fill rate (projected free space in 5d -141.6GiB).
+        summary: 'Host filesystem free space is getting low on cluster '
+- name: fast-fill-with-more-than-40-percent-free-stays-quiet
+  # Same fill as above on a 1.2e12 B disk: 568 GB (47%) free at 3d, projected
+  # negative in 5 d, but the prune owns this range and the level guard keeps it quiet.
+  interval: 1m
+  input_series:
+  - series: node_filesystem_free_bytes{instance="192.168.1.192:9796",pod="ne-1",device="/dev/sda5",mountpoint="/opt"}
+    values: '1000000000000-100000000x4400'
+  - series: node_filesystem_size_bytes{instance="192.168.1.192:9796",pod="ne-1",device="/dev/sda5",mountpoint="/opt"}
+    values: '1200000000000x4400'
+  - series: node_uname_info{instance="192.168.1.192:9796",nodename="quo"}
+    values: '1x4400'
+  alert_rule_test:
+  - eval_time: 3d
+    groupname: nodes
+    alertname: CephNodeDiskspaceWarning
+    exp_alerts: []
